@@ -340,19 +340,23 @@ def chat(req: ChatRequest):
         # ---- 4) 生成（或回放） ----
         prompt = _session.tokens + pending
         if req.recorded_reply is not None:
-            # 回放：1-token 探测测量命中 + 预热缓存，探测 token 丢弃
-            _, cached, gen_s = _gen(prompt, 1)
-            reply_text = req.recorded_reply
-            _session.tokens = prompt + _tok.encode(
-                reply_text, add_special_tokens=False) + _tok.encode(
-                    TURN_CLOSER, add_special_tokens=False)
+            # 回放：探测必须覆盖 prompt+录制回复+收尾 —— 整条会话真正 prefill
+            # 入缓存。否则录制回复区域的块从未计算 KV，当回复把会话顶过块
+            # 边界时，删除手术查源块会失败（"original block N not in prefix
+            # cache"），且下一请求本就要重算该尾区——一次算完更省。
+            reply_ids = _tok.encode(req.recorded_reply,
+                                    add_special_tokens=False)
+            closer_ids = _tok.encode(TURN_CLOSER, add_special_tokens=False)
+            full = prompt + reply_ids + closer_ids
+            _, cached, gen_s = _gen(full, 1)
+            _session.tokens = full
             return {
-                "reply": reply_text,
+                "reply": req.recorded_reply,
                 "replayed": True,
-                "prompt_tokens": len(prompt),
+                "prompt_tokens": len(full),
                 "cached_tokens": cached,
-                "recomputed_tokens": len(prompt) - cached,
-                "total_tokens": len(_session.tokens),
+                "recomputed_tokens": len(full) - cached,
+                "total_tokens": len(full),
                 "declared": [d["ref"] for d in declared],
                 "cache_deleted_input_tokens": sum(d["tokens"] for d in deleted),
                 "deleted": deleted,

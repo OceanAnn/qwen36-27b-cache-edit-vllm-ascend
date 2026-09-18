@@ -76,14 +76,20 @@ class SurgeryPlanner:
         h_C = self.chain_hashes(C)
         F_orig, F_C = len(h_orig), len(h_C)
 
-        # 源块定位（full-attn 组）
+        # 源块定位（full-attn 组）：止于连续可用前缀。缺失的块（录制回复
+        # 尾区未入缓存 / LRU 逐出）不硬性报错——手术注入深度自动受限
+        # （行级检查按 avail 深度判定可溯源），mamba 源本就取最深可用。
         src_block_ids = []
+        avail = 0
         for k in range(F_orig):
             blk = self.cached_block(h_orig[k], self.fa_group_id)
             if blk is None:
-                raise RuntimeError(
-                    f"original block {k} not in prefix cache (evicted?)")
+                break
             src_block_ids.append(blk.block_id)
+            avail += 1
+        if avail == 0:
+            raise RuntimeError(
+                "original chain fully evicted; nothing to operate on")
 
         # ---- C 的注入块（full-attn）----
         copies, reg, new_blocks = [], [], []
@@ -93,7 +99,7 @@ class SurgeryPlanner:
             ok = True
             for p in range(j * bs, (j + 1) * bs):
                 sp = p if p < A else p + delta
-                if sp >= F_orig * bs:   # 源行在原链未缓存尾部
+                if sp >= avail * bs:      # 源行超出连续可用前缀（尾区/逐出）
                     ok = False
                     break
                 src_abs.append(sp)
@@ -170,6 +176,7 @@ class SurgeryPlanner:
             "cache_deleted_input_tokens": delta,
             "orig_len": len(orig_ids),
             "compact_len": len(C),
+            "src_blocks_available": avail,
             "blocks_injected": len(copies),
             "blocks_skipped": skip_blocks,
             "mamba_groups_injected": len(mamba_specs),

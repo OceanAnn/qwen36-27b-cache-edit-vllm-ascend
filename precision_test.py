@@ -96,8 +96,17 @@ def collect_tool_results(msgs):
     return out
 
 
-def assemble(record, keep_recent):
-    """终态记录 → (system, 注入块, 录制回复, 问题块, 待删 ref 列表)。"""
+def assemble(record, keep_recent, reask=False, delete_count=None):
+    """终态记录 → (system, 注入块, 录制回复, 问题块, 待删 ref 列表)。
+
+    reask=False（默认）：历史 = 最后 assistant 轮之前；问题 = 其后的 user 消息
+    （复现生产最终轮）。适合多轮轨迹的末轮重放。
+    reask=True（单记录终态）：全部消息入缓存（含最终 user 消息里的
+    tool_result，全部打标可删）；问题 = 原始用户问题（msg[0] 最后一个
+    text 块）重问。适合"一条记录就是完整终态"的文件——4 个 tool_result
+    全部成为可删对象。
+    delete_count=K：删最老 K 个 tool_result（优先于 keep_recent）。
+    """
     req = record.get("request", {})
     s = req.get("system", "")
     sys_txt = s if isinstance(s, str) else \
@@ -111,12 +120,15 @@ def assemble(record, keep_recent):
               if m.get("role") == "assistant"), default=-1)
 
     trs = collect_tool_results(msgs)
-    keep = {tid for tid, _ in (trs[-keep_recent:] if keep_recent > 0 else [])}
-    # 待删 = 全部 tool_result 中除保留集（成对保留位置信息）
+    if delete_count is not None:
+        # 删最老 K 个 → 保留最新 len(trs)-K 个
+        n_keep = max(0, len(trs) - delete_count)
+        keep = {tid for tid, _ in trs[-n_keep:]} if n_keep else set()
+    else:
+        keep = {tid for tid, _ in (trs[-keep_recent:] if keep_recent > 0 else [])}
     deletable = [(tid, i) for tid, i in trs if tid not in keep]
-    deletable_in_history = [tid for tid, i in deletable if i < la] if la >= 0 else []
 
-    def blocks_of(msgs_, label=True):
+    def blocks_of(msgs_, label=True, deletable_set=None):
         blocks = []
         for m in msgs_:
             c = m.get("content")
@@ -134,43 +146,61 @@ def assemble(record, keep_recent):
                 elif t == "tool_result":
                     txt = _serialize_tool_result(b)
                     tid = b.get("tool_use_id")
-                    if label and tid in deletable_in_history:
+                    if label and deletable_set and tid in deletable_set:
                         blocks.append({"type": "cache_reference",
                                        "cache_reference": tid, "content": txt})
                     else:
                         blocks.append({"type": "text", "content": txt})
-                # thinking 等忽略
         return blocks
 
-    if la >= 0:
-        history = blocks_of(msgs[:la])
-        recorded = _serialize_assistant(msgs[la])
-        question = blocks_of(msgs[la + 1:], label=False)
+    if reask:
+        # 全部消息入缓存；删除目标不受 la 限制
+        deletable_in_history = {tid for tid, _ in deletable}
+        history = blocks_of(msgs, deletable_set=deletable_in_history)
+        recorded = ""
+        c0 = msgs[0].get("content") if msgs else None
+        if isinstance(c0, str):
+            texts = [c0]
+        else:
+            texts = [b.get("text", "") for b in c0 or []
+                     if b.get("type") == "text"]
+        q0 = texts[-1].strip() if texts else "请根据以上工具数据总结当前情况。"
+        question = [{"type": "text", "content": q0}]
     else:
-        history, recorded = [], ""
-        question = blocks_of(msgs, label=False)
+        deletable_in_history = {tid for tid, i in deletable if i < la} \
+            if la >= 0 else set()
+        if la >= 0:
+            history = blocks_of(msgs[:la], deletable_set=deletable_in_history)
+            recorded = _serialize_assistant(msgs[la])
+            question = blocks_of(msgs[la + 1:], label=False)
+        else:
+            history, recorded = [], ""
+            question = blocks_of(msgs, label=False)
 
     ref_answer = _serialize_assistant(record.get("response", {}))
     return {"system": sys_txt, "history": history, "recorded": recorded,
             "question": question,
-            "deletable_refs": deletable_in_history,
+            "deletable_refs": sorted(deletable_in_history),
             "tool_results_total": len(trs),
             "ref_answer": ref_answer}
 
 
-def run_file(cli, path, keep_recent, gen_tokens, window):
+def run_file(cli, path, keep_recent, gen_tokens, window, reask=False,
+             delete_count=None):
     records = load_records(path)
     if not records:
         return {"file": os.path.basename(path), "status": "empty"}
     last = records[-1]
-    plan = assemble(last, keep_recent)
+    plan = assemble(last, keep_recent, reask=reask, delete_count=delete_count)
     result = {"file": os.path.basename(path),
               "records": len(records),
+              "mode": "reask" if reask else "final-turn",
+              "delete_count": delete_count,
               "tool_results_total": plan["tool_results_total"]}
     # 可删数为 0 → 跳过（轨迹太短，删除不触发）
     if not plan["deletable_refs"]:
         result["status"] = "skipped"
-        result["reason"] = (f"历史内无可删 tool_result（全轨迹共 "
+        result["reason"] = (f"无可删 tool_result（全轨迹共 "
                             f"{plan['tool_results_total']} 个，keep_recent="
                             f"{keep_recent}；需历史内出现超过保留数的 "
                             f"tool_result 才会触发删除）")
@@ -243,6 +273,12 @@ def main():
     ap.add_argument("--base-url", default="http://localhost:8000")
     ap.add_argument("--keep-recent", type=int, default=5,
                     help="保留最近 K 个 tool_result（代用策略），其余删")
+    ap.add_argument("--delete-count", type=int, default=None,
+                    help="精确删最老 K 个 tool_result（优先于 keep-recent）")
+    ap.add_argument("--reask", action="store_true",
+                    help="重问模式：全部消息入缓存（含最终消息的 tool_result，"
+                         "全部可删），用原始用户问题做测试问题。"
+                         "适合单记录终态文件")
     ap.add_argument("--gen-tokens", type=int, default=512)
     ap.add_argument("--window", type=int, default=0, help="W 窗口（默认 0=纯 AMORTIZE）")
     ap.add_argument("--max-files", type=int, default=0)
@@ -267,12 +303,14 @@ def main():
             if not records:
                 print(f"== {os.path.basename(p)}: 空文件")
                 continue
-            plan = assemble(records[-1], args.keep_recent)
+            plan = assemble(records[-1], args.keep_recent, reask=args.reask,
+                            delete_count=args.delete_count)
             hchars = sum(len(b.get("content") or "") for b in plan["history"])
             qchars = sum(len(b.get("content") or "") for b in plan["question"])
             nlab = sum(1 for b in plan["history"]
                        if b["type"] == "cache_reference")
             print(f"== {os.path.basename(p)}: {len(records)} records, "
+                  f"mode={'reask' if args.reask else 'final-turn'}, "
                   f"system {len(plan['system'])}c, 历史 {hchars}c "
                   f"(打标块 {nlab}), 问题 {qchars}c")
             if plan["deletable_refs"]:
@@ -295,7 +333,9 @@ def main():
     for p in paths:
         print(f"== {os.path.basename(p)}", flush=True)
         try:
-            r = run_file(cli, p, args.keep_recent, args.gen_tokens, args.window)
+            r = run_file(cli, p, args.keep_recent, args.gen_tokens,
+                         args.window, reask=args.reask,
+                         delete_count=args.delete_count)
         except Exception as e:
             r = {"file": os.path.basename(p), "status": "error",
                  "error": repr(e)}
