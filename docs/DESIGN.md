@@ -1,0 +1,200 @@
+# 设计文档：Qwen3.6-27B Cache Edit 插件（vLLM-Ascend）
+
+> 目标：在 vLLM-Ascend（NPU）上对 Qwen3.6-27B 的**前缀缓存链**实现打标段删除
+> ——上下文真缩短、KV 窗口真释放、后缀零重算（AMORTIZE）或受控重算（W 窗口）。
+> 约束：**零 vLLM / vllm-ascend 源码修改**，以插件形式注入。
+> 完整数学推导见 [position-calibration-math.md](position-calibration-math.md)。
+
+## 1. 背景与架构事实
+
+Qwen3.6-27B（qwen3_5 混合架构，实测确认）：
+
+| 层 | 数量 | 缓存形态 | 位置编码 |
+|---|---|---|---|
+| full attention（Qwen3_5Attention）| 16 | 逐 token paged KV | partial RoPE：rotary_dim=64 / head_dim=256（25% 维度承载位置），interleaved mRoPE sections [11,11,10]（text 下 t=h=w=p，退化为标量），θ=1e7，NeoX half-split |
+| linear attention（Qwen3_5GatedDeltaNet）| 48 | 递推状态（conv + ssm），无逐 token KV | 无 RoPE（位置只通过数据依赖衰减隐式存在）|
+
+vLLM v1 引擎侧（实测，block_size=1536 由 mamba 对齐模式强制）：
+
+- cache 组 = 1 个 FullAttentionSpec + 3 个 MambaSpec（AscendMambaManager）；
+- attention 层 `kv_caches[li] = [K, V]`，各 `[num_blocks*12, 128, 1, 256]` bf16
+  ——1536-token 块 = 12 个 kernel 子页（128 token），**flat 页号 = 物理块号×12 + 子页**；
+- GDN 层 `[conv [444,3,2560] bf16, ssm [444,12,128,128] fp32]`，槽号 = mamba 组块号；
+- 前缀缓存 = 块哈希链（`request_block_hasher`）+ `cached_block_hash_to_block` 映射
+  + 右到左最长匹配；`KVCacheBlock.block_hash` 为 write-once（清除须 `reset_hash()`）。
+
+## 2. 语义定义
+
+删除区间 [A, B)（Δ = B−A），压缩流 C = ids[:A] + ids[B:]：
+
+```
+attention 层 ×16:  后缀 K ← R₆₄(−Δ)·K   （位置校准，群逆运算，数学精确）
+                    K/V 行 [A,B) 移除    （后缀不再直接 attend 被删段）
+GDN 层 ×48:        状态原样复用          （残影：被删段 (k,v) 关联残留，
+                                           随衰减自然消退——衰减半群无逆元，
+                                           不可校准，见数学文档 §4）
+W 窗口 k:          接缝后 k 个块不注入，mini-prefill 精确重算
+                    （k=0 纯 AMORTIZE；k ≥ 后缀块数 = EXACT 真遗忘）
+```
+
+**为什么 GDN 不动是设计而非妥协**：AMORTIZE 的定义就是"后缀保持原样"。
+32B 参照实现的 δ-rotation 也从不修正后缀 V 中已被被删段污染的值；GDN 状态
+没有需要校准的位置编码，删除留下的误差是"内容残留"而非"位置错误"，
+性质与后缀 V 污染同类。实测该残留把端到端 argmax 压到 97.5%（W=0），
+对删除点后 512 token 精确重算可恢复 100%（即 W 窗口的依据）。
+
+## 3. 数学基础（摘要）
+
+RoPE 编码是群同态：位置 p 的 K(p) = exp(pΩ)·K_raw，Ω 为分块反对称频率矩阵。
+由闭包性 exp(−ΔΩ)·exp(pΩ) = exp((p−Δ)Ω)：
+
+```
+K(p−Δ) = R(−Δ) · K(p)     —— 缓存中的已编码 K 左乘一次群元素即等于新位置重编码
+```
+
+Qwen3.6-27B 的三层"包装"逐层剥开后均不破坏闭包性：
+
+1. **partial RoPE** → 块对角 `R(p) = R₆₄(p) ⊕ I₁₉₂`，校准只碰前 64 维；
+2. **interleaved mRoPE** → text token t=h=w=p，三 section 角度同为 p·ω_j，
+   交错置换成 no-op，整体塌缩为单个 64 维旋转，平移均匀 (−Δ,−Δ,−Δ)；
+3. **混合层** → 校准只覆盖 16/64 层，计算量比 32B 低一个数量级。
+
+多 span 可组合：R(−Δ₁)·R(−Δ₂) = R(−(Δ₁+Δ₂))——多段删除的校准可任意顺序叠加
+（服务端右到左逐段手术即此性质的应用）。
+
+数值路径：一步法（角度 −Δ·ω_j 直接旋转，fp32 计算后回写）比 32B 的两步
+fused 内核精确两个数量级（abs_max ~5×10⁻⁴ vs 0.0625）。
+
+## 4. 系统架构（零源码修改的插件注入）
+
+```
+┌─ 进程 0（engine core 进程内，VLLM_ENABLE_V1_MULTIPROCESSING=0）────────┐
+│ vllm_service.py (FastAPI)                                              │
+│   └─ LLM → llm_engine.engine_core → scheduler.kv_cache_manager / block_pool │
+│        SurgeryPlanner（cache_edit_plugin/surgery_planner.py）          │
+│          · chain_hashes(ids)：request_block_hasher + SimpleNamespace 垫片 │
+│          · delete_span(...)：压缩流哈希链 → 块分配 → 行级手术计划        │
+│          · 哈希注册（block_hash + map.insert + free_blocks）→ 可逐出    │
+└──────────────┬─────────────────────────────────────────────────────────┘
+               │ executor.collective_rpc("cache_edit_surgery", spec)
+               │ （vLLM 通用 RPC 派发，multiproc_executor.py:978）
+┌──────────────┴─────────────┬────────────┬────────────┬────────────────┐
+│ NPUWorker rank 0           │ rank 1     │ rank 2     │ rank 3         │
+│ worker_ops.py（补丁注入）  │  同左       │  同左       │  同左           │
+│  · paged K δ-rotation      │            │            │                │
+│  · K/V 行拷贝（行级计划）   │            │            │                │
+│  · GDN conv/ssm 槽拷贝     │            │            │                │
+│  · snapshot/compare（审计） │            │            │                │
+└────────────────────────────┴────────────┴────────────┴────────────────┘
+```
+
+**插件加载**：`pyproject.toml` 声明 `vllm.general_plugins` entry point
+（`cache_edit_plugin:register`）；vLLM 启动时在**所有进程**（engine core +
+4 个 spawn worker）执行 `register()`，给 `NPUWorker` 类打方法补丁
+（`cache_edit_probe / cache_edit_surgery / cache_edit_snapshot / ...`）。
+环境变量 `CACHE_EDIT_PLUGIN=1` 为总开关。
+
+**进程模型**：`VLLM_ENABLE_V1_MULTIPROCESSING=0` 使 engine core 与服务同进程
+（planner 可直连 `block_pool`），worker 仍为 4 个 spawn 子进程
+（`VLLM_WORKER_MULTIPROC_METHOD=spawn`，NPU 要求）。
+⚠ 服务模块的引擎构造必须在 `if __name__ == "__main__"` 守卫内——spawn 的
+worker 会 re-import 主模块。
+
+## 5. 手术算法（delete_span）
+
+对已注入哈希链的会话流删除 [A, B)：
+
+1. **哈希链复算**：用引擎自带 `core.request_block_hasher` + SimpleNamespace
+   垫片（`block_hashes=[], all_token_ids, num_tokens, mm_*/lora_request/
+   cache_salt/prompt_embeds=None`）复算原链与压缩链 C 的逐块哈希——
+   不需要知道引擎内部如何构造请求对象。
+2. **块分配**：为 C 的每个可整块溯源的块 `j ≥ ⌈A/bs⌉`（接缝块起）从
+   `block_pool` 分配新物理块；`j < ⌈A/bs⌉` 的块是纯前缀，无需处理
+   （原链块自动命中）。
+3. **行级拷贝计划**：C 块 j 的第 p 行（全局行 r = j·bs + p）：
+   - r < A → 源行 = r（前缀，原样拷贝）；
+   - r ≥ A → 源行 = r + Δ（后缀），K 的前 64 维（32 旋转对）施加 R(−Δ)
+     ——一步旋转，θ=1e7，NeoX 半分；V 与 K 的后 192 维纯拷贝；
+   - 源行须可整块溯源（源块在原链上已缓存），否则停止注入。
+   ⚠ **物理块号 ≠ 链块号**（块池分配顺序决定）——必须经 `src_blocks`
+   映射表（链块号 → 物理块号）定位源页。此处踩过坑：曾直接用链块号当
+   物理块号，产生 −1536 页偏移，靠样本值对拍定位。
+4. **GDN 状态**：新槽整槽拷贝最深可用快照（conv + ssm）——残影语义。
+   多次删除后末块未必注册，故取"最深可用"。
+5. **哈希注册**：`blk.block_hash = make_block_hash_with_group_id(hash, gid)`
+   （block_hash 是 write-once，重用块前须 `reset_hash()`）→ `map.insert`
+   → `free_blocks`（成"已缓存可逐出"态，参与正常逐出）→ mamba 末块注册
+   使右到左搜索命中。
+6. **客户端效果**：下一请求发 C（服务端自动），走**普通 prefix-cache 路径**
+   命中注入块——引擎完全无感知。
+
+**多段删除**：右到左逐段手术（左侧 span 不失效），旋转群复合
+R(−Δ₁)·R(−Δ₂) 数学成立；每段独立回执。
+
+**W 窗口**：`skip_blocks=k` 时接缝后 k 个块不注入（跳过），由服务端对
+`C[: (⌈A/bs⌉+k)·bs]` 做一次 mini-prefill 精确重算，fresh KV 按链哈希
+自动注册（引擎自带机制）。
+
+## 6. 接口契约
+
+（完整 curl 示例见 [../README.md](../README.md)）
+
+- **打标**：chat content 块 `{type: cache_reference|tool_result,
+  cache_reference, content}`，content 兼容字符串与 text 块数组；
+- **删除**：独立 `POST /v1/cache_edits {edits, window_blocks}` 或 chat 内联
+  `{type:"edit", edits:[...]}`（先删后答，一次请求）；
+- **原子性**：全有或全无；批内重复 → 409；未知引用 → 404；已删 → 409；
+- **回执**：`cache_deleted_input_tokens`（本请求删除总数）+ `deleted[]`
+  （逐段 tokens / surgery_ms / blocks_injected / blocks_skipped）。
+
+## 7. 验证方法学与结果
+
+### 方法论（踩坑记录，复现必读）
+
+- **NPU prefill 跨 batch 形状数值发散**：同 tokens 不同长度 batch 的两次
+  prefill，深层 K 可差 O(10)（GEMM/GDN 分块舍入不同 + 深度混沌放大）；
+  同形状重跑近乎逐位（bad 5e-6）。→ **张量对账用浅层**（拷贝/旋转精度），
+  **语义一致性用生成对比**（与基线分叉点一致 = 合格），且基线必须 D0/D1
+  双算取平台噪声地板，否则会把平台噪声误判为手术误差。
+- 验证黄金组合：写回自检（注入块回读对拍）+ 浅层 K 对账（前缀精确/
+  旋转达 bf16 地板）+ 生成对比（分叉点）+ A/B 同流双算（token 级）。
+
+### 实测结果（910B×4 TP=4，2026-09-18）
+
+**引擎级 e2e**（test_surgery_e2e.py）：
+
+| 判据 | 结果 |
+|---|---|
+| 命中 | cached=3072/3072（= expected_hit，注入块精确命中）|
+| 手术耗时 | 193ms（删 2256 token：哈希+分配+4 rank 张量手术）|
+| 写回自检 | 1536 行 0 mismatch |
+| K 对账（浅层）| 前缀 max\|ΔK\|=0.11 / bad **0**（拷贝精确）；后缀（旋转）bad **0.4%**（bf16 地板）；V 全 0 |
+| 生成 vs 全量重算 | 49/96 token 一致，**分叉点与平台基线（D0 vs D1）完全相同**——手术路径 ≡ 确定性重跑 |
+
+**服务级**（test_vllm_service.py）：**22 PASS / 0 FAIL**
+（API 契约 6、功能场景 8、inspect/多段/W 窗口 4、并发/竞态 3、健康 1；
+亮点：删中段 3391 tok 下轮命中 3072+/重算 <50%；verify A/B **96/96 token
+逐位一致**；W 窗口 skip=1 注入其余块；并发 chat+delete 竞态无损坏）。
+
+**性能**（test_perf_vllm.py，会话 10.8K tok 删中段 3311 tok，同删除双策略）：
+
+| 指标 | AMORTIZE (W=0) | EXACT (W=99) |
+|---|---|---|
+| 删除耗时（含 mini-prefill）| **287ms**（手术 285ms，注入 3 块）| 331ms（手术 2.3ms + 重算 3 块）|
+| 下轮命中 / 重算 | 6144 / 1430 | 6144 / 1430 |
+| 下轮墙钟 | 5.82s | 5.80s |
+
+解读：EXACT 的 mini-prefill 重算块按链哈希自动注册，故下轮命中两路收敛；
+差异在删除时——手术是**纯数据搬运**（无前向 FLOPs，不与在线推理争算力），
+本规模下 ~15% 更快；手术吞吐 ~95ms/块（含 4-rank RPC 广播）。
+两路生成回复逐字一致。
+
+## 8. 限制与后续
+
+- 服务内全局锁串行化请求（max_num_seqs=4 引擎可并发，但手术与账本需互斥）；
+  多请求真并行的逐出竞争（手术中新块被逐出）待加固。
+- `vllm serve` 官方 OpenAI API 直接挂接待做（当前为内嵌引擎的自有 REST）。
+- 手术源块依赖原链仍被缓存——若原链已被逐出，planner 停止注入，压缩流
+  自然回退为部分重算（安全降级，不报错）。
+- text-only：vision token 的 mRoPE 平移不均匀（t≠h≠w），本插件不处理
+  （数学文档 §3.2 边界说明）。

@@ -1,0 +1,206 @@
+# Qwen3.6-27B Cache Edit 插件（vLLM-Ascend 版）
+
+> 面向 Qwen3.6-27B（qwen3_5 混合架构：16 层 full attention + 48 层 GatedDeltaNet）
+> 的 **KV Cache 删除**插件：对已完成请求的**前缀缓存链**做原地手术——删除打标段
+> （如 tool_result）、上下文真缩短、KV 窗口真释放，后缀**零重算**（AMORTIZE 语义，
+> attention 层 δ-rotation 位置校准 + GDN 状态保留）。
+>
+> **零 vLLM / vllm-ascend 源码修改**，纯插件（`vllm.general_plugins` entry point）。
+> 已在 Ascend 910B × 4（TP=4）、vLLM 0.23.0 + vllm-ascend 上端到端验证。
+
+设计文档见 [docs/DESIGN.md](docs/DESIGN.md)，位置校准数学见
+[docs/position-calibration-math.md](docs/position-calibration-math.md)，
+**请求体严格规范（各场景 body/响应/错误码）见 [docs/API.md](docs/API.md)**。
+
+---
+
+## 目录结构
+
+```
+qwen36-27b-cache-edit-vllm-ascend/
+├── README.md                    # 本文件（使用说明）
+├── docs/
+│   ├── DESIGN.md                # 设计文档（语义/架构/算法/验证）
+│   ├── API.md                   # 请求体严格规范（全部场景的 body/响应/错误码）
+│   └── position-calibration-math.md   # δ-rotation 数学（完整推导与实测锚点）
+├── cache_edit_plugin/           # ★ 插件本体（pip install -e 安装）
+│   ├── __init__.py              #   register()：所有进程给 NPUWorker 打补丁
+│   ├── surgery_planner.py       #   engine-core 侧：哈希链复算/块分配/行级手术计划/
+│   │                            #   哈希注册/W 窗口/uncache
+│   └── worker_ops.py            #   worker 侧（collective_rpc 触达 TP ranks）：
+│                                #   paged K δ-rotation + K/V 行拷贝 + GDN 槽拷贝
+├── pyproject.toml               # vllm.general_plugins entry point 注册
+├── vllm_service.py              # ★ REST 服务（FastAPI :8000，内嵌引擎）
+├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc）
+├── test_vllm_service.py         # 服务级测试（API 契约/功能/并发，22 项）
+├── test_perf_vllm.py            # AMORTIZE vs EXACT 性能对照（同删除双策略 A/B）
+├── run_bg.sh                    # 后台运行器（TARGET=脚本名；自动清孤儿 worker）
+├── run_service_bg.sh            # 服务启动器（清旧服务+孤儿 → 后台起服务）
+└── run_perf_vllm.sh             # 压测运行器
+```
+
+---
+
+## 环境要求
+
+| 项 | 要求 |
+|---|---|
+| 硬件 | Ascend 910B × 4（27B 权重 54GB，TP=4；单卡 ≥29GB 可用）|
+| 软件 | vLLM 0.23.0（源码或包）、vllm-ascend、CANN 运行时 |
+| 模型 | Qwen3.6-27B（默认路径 `/models/Qwen3.6-27B`，改 `vllm_service.py` 的 `MODEL`）|
+| 说明 | 引擎以 `max_model_len=16384, enable_prefix_caching=True, enforce_eager=True, max_num_seqs=4` 构造（见 `vllm_service.py:_init_engine`）|
+
+## 安装与启动
+
+```bash
+# 1) 安装插件（注册 vllm.general_plugins entry point）
+pip install -e /path/to/qwen36-27b-cache-edit-vllm-ascend --no-deps
+
+# 2) 启动 REST 服务（自动清旧进程/孤儿 worker；日志 /tmp/vllm_service.log）
+bash run_service_bg.sh
+# 引擎加载约 1-8 分钟，就绪标志：engine ready (block_size=1536)
+# 环境变量：QWEN36_DEVICES（默认 0,1,2,3）选 NPU 卡
+
+# 3) 健康检查
+curl -s http://localhost:8000/v1/session
+```
+
+关键环境变量（脚本已内置，手动运行需自设）：
+
+```bash
+export CACHE_EDIT_PLUGIN=1                    # 插件开关（0 = 纯 vLLM，不加载）
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3      # TP=4 四卡
+export VLLM_WORKER_MULTIPROC_METHOD=spawn     # NPU worker 必须 spawn
+export VLLM_ENABLE_V1_MULTIPROCESSING=0       # engine core 进程内（planner 直连）
+```
+
+> ⚠ 注意：`vllm_service.py` 的引擎构造在 `if __name__ == "__main__"` 守卫内
+> （spawn 的 worker 子进程会 re-import 主模块，模块级构造会重复建引擎）。
+
+---
+
+## 使用：三个动作
+
+### ① 打标注入（chat 请求里包住 tool_result）
+
+```bash
+curl -s http://localhost:8000/v1/chat -H 'Content-Type: application/json' -d '{
+  "content": [
+    {"type": "cache_reference", "cache_reference": "toolu_001",
+     "content": "<tool_result 全文>"},
+    {"type": "text", "content": "数据已入库，稍后提问。"}
+  ],
+  "max_tokens": 64
+}'
+```
+
+- `type` 支持 `cache_reference` 与 `tool_result`（等价）；`content` 兼容纯字符串
+  与 `[{"type":"text","text":...}]` 块数组。
+- `cache_reference` 全局唯一（建议复用 tool_use_id），删除后即作废，不可复用。
+- 打标不影响推理——内容照常参与计算。
+
+### ② 删除（独立端点或 chat 内联）
+
+独立端点（可一次删多段，原子）：
+
+```bash
+curl -s http://localhost:8000/v1/cache_edits -H 'Content-Type: application/json' -d '{
+  "edits": [
+    {"type": "delete", "cache_reference": "toolu_001"},
+    {"type": "delete", "cache_reference": "toolu_002"}
+  ],
+  "window_blocks": 0
+}'
+```
+
+chat 内联（**先删后答，一次请求**）：
+
+```bash
+curl -s http://localhost:8000/v1/chat -H 'Content-Type: application/json' -d '{
+  "content": [
+    {"type": "edit", "edits": [{"type": "delete", "cache_reference": "toolu_001"}]},
+    {"type": "text", "content": "销售数据删掉了，现在总销售额最高的区域是？"}
+  ],
+  "max_tokens": 384
+}'
+```
+
+**W 窗口旋钮 `window_blocks=k`**：删除时跳过接缝后 k 个块的手术注入，改为一次
+mini-prefill 精确重算（重算块的 fresh KV 按链哈希自动注册）。k=0 纯 AMORTIZE
+（零重算、保留残影）；k ≥ 后缀块数 = EXACT（真遗忘）。
+
+### ③ 回执与审计
+
+chat 响应关键字段：
+
+```jsonc
+{
+  "reply": "...",
+  "prompt_tokens": 4926,            // 本轮 prompt 总长
+  "cached_tokens": 3072,            // 前缀命中（零重算证据）
+  "recomputed_tokens": 1854,        // 本轮实际新算
+  "cache_deleted_input_tokens": 3391,  // 本请求内联删除的 token 数
+  "deleted": [ {"cache_reference": "toolu_001", "tokens": 3391,
+                "surgery_ms": 110.0, "blocks_injected": 2, "blocks_skipped": 0} ]
+}
+```
+
+其余端点：
+
+| 端点 | 用途 |
+|---|---|
+| `POST /v1/session/reset` `{"system": "..."}` | 重置会话 |
+| `GET /v1/session` | 会话账本（段落 span/是否已删/预览）|
+| `GET /v1/cache/inspect` | 块级审计（链块号/空闲块/哈希表规模/段落块映射）|
+| `POST /v1/verify` `{"text": "...", "max_tokens": 96}` | A/B 同流双算：手术链命中续算 vs 从零重算 |
+
+错误码：`400` 参数错/未知块 type/引用重复声明；`404` 引用未声明过；
+`409` 引用已删过（批内重复同理）。**原子性**：任何校验失败则整批不生效。
+
+### 最小流程
+
+```
+1. tool_result → cache_reference 打标注入（正常对话，缓存积累）
+2. 某段没用了 → /v1/cache_edits 删除（W=0，毫秒级，零重算）
+3. 下一问自动命中压缩后前缀（响应 cached_tokens 为证）
+4. 需要真遗忘（删错误内容）→ 同一接口 window_blocks 给大值
+```
+
+---
+
+## 运行测试
+
+```bash
+# 服务级测试（需服务已启动；约 10 分钟）
+python3 test_vllm_service.py        # 期望末行：VLLM_SERVICE_TEST_RESULT: PASS
+
+# 性能对照（需服务已启动；约 8 分钟）
+bash run_perf_vllm.sh               # 输出 AMORTIZE vs EXACT 对照表，末行 PERF_DONE
+
+# 引擎级端到端（离线 in-proc，独占 NPU；先停服务）
+TARGET=test_surgery_e2e bash run_bg.sh   # 日志 /tmp/surgery_e2e.log
+```
+
+### 实测结果（2026-09-18，910B×4 TP=4）
+
+- **引擎级 e2e**（`test_surgery_e2e.py`）：命中 `3072/3072` 精确；手术 193ms
+  （删 2256 token）；写回自检 1536 行 0 mismatch；浅层 K 前缀 bad=0 /
+  后缀（旋转）bad 0.4%（bf16 地板）/ V 精确；生成 49/96 token 与确定性重跑
+  **分叉点完全一致**（手术路径 ≡ 平台自身重跑噪声）。
+- **服务级**（`test_vllm_service.py`）：**22 PASS / 0 FAIL**——API 契约 6 项、
+  功能场景 8 项（删中段 3391 tok 后下轮命中 3072+、verify A/B 96/96 token
+  逐位一致）、多段原子删除、W 窗口（skip=1/injected=2）、并发+竞态 3 项。
+- **性能**（`test_perf_vllm.py`，会话 10.8K tok 删中段 3311 tok）：
+  删除耗时 AMORTIZE **287ms** vs EXACT 331ms；下轮命中/重算两路收敛
+  （6144/1430）；手术为纯数据搬运（无前向 FLOPs），两路生成回复逐字一致。
+
+---
+
+## 语义边界（重要）
+
+- **AMORTIZE（W=0）**：模型仍"记得"被删内容（GDN 状态残影 + 后缀 V 携带
+  被删段影响）。适合"删正确内容腾窗口"，不适合"遗忘错误内容"。
+- **EXACT（W 覆盖全部后缀块）**：接缝后全部重算，真遗忘。
+- 中间 k 值 = 混合（接缝邻域精确、远处残影）。
+- 打标段必须与已有段不交叉；块大小 1536 token（mamba 对齐模式决定），
+  手术注入以整块为单位，跨段行级映射由 planner 自动处理。

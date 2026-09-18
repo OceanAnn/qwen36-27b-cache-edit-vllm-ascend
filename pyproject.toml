@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cache-edit-plugin"
+version = "0.1.0"
+description = "AMORTIZE cache edit plugin for vLLM-Ascend (Qwen3.6-27B hybrid)"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+cache_edit = "cache_edit_plugin:register"
