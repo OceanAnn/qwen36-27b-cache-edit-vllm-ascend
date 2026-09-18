@@ -40,9 +40,13 @@ from transformers import AutoTokenizer  # noqa: E402
 from vllm import LLM, SamplingParams  # noqa: E402
 
 MODEL = "/models/Qwen3.6-27B"
+MAX_LEN = int(os.environ.get("QWEN36_MAX_LEN", "16384"))
 DEFAULT_SYSTEM = "You are a helpful assistant."
 GEN_MAX = 256
-STOP_SUBSTRS = ("\nUser", "[tool", "<tool")
+# 停止串只保留 "\nUser"（防幻觉新用户轮）。
+# ⚠ 不能加 "<tool"/"[tool"：会掐断 <tool_call> 的第一个 token —— 工具调用
+#   型轨迹的响应以 tool_call 为主（生产 stop_reason=tool_use），掐了就全空。
+STOP_SUBSTRS = ("\nUser",)
 
 USER_PREFIX = "<|im_start|>user\n"
 USER_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n"
@@ -62,10 +66,12 @@ _lock = threading.Lock()
 
 def _init_engine():
     global _tok, _llm, _core, _planner, _bs
-    print("loading vLLM engine (TP=4, prefix caching on) ...", flush=True)
+    eager = os.environ.get("QWEN36_EAGER", "1") == "1"
+    print(f"loading vLLM engine (TP=4, prefix caching on, "
+          f"enforce_eager={eager}) ...", flush=True)
     _tok = AutoTokenizer.from_pretrained(MODEL)
-    _llm = LLM(model=MODEL, max_model_len=16384, gpu_memory_utilization=0.85,
-               enable_prefix_caching=True, enforce_eager=True,
+    _llm = LLM(model=MODEL, max_model_len=MAX_LEN, gpu_memory_utilization=0.85,
+               enable_prefix_caching=True, enforce_eager=eager,
                tensor_parallel_size=4, max_num_seqs=4, trust_remote_code=True)
     from cache_edit_plugin.surgery_planner import SurgeryPlanner
     _core = getattr(_llm.llm_engine.engine_core, "engine_core",
@@ -207,6 +213,10 @@ class Block(BaseModel):
 class ChatRequest(BaseModel):
     content: Union[str, List[Block]]
     max_tokens: int = 128
+    # 轨迹回放模式：给定时跳过生成，灌入录制的 assistant 回复
+    # （仍做 1-token 探测以测量前缀命中并预热缓存；探测 token 丢弃，
+    #   其 KV 落在未注册的部分尾块，下一轮自然重算，无污染）
+    recorded_reply: Optional[str] = None
 
 
 class CacheEditsRequest(BaseModel):
@@ -327,8 +337,27 @@ def chat(req: ChatRequest):
             pending += _tok.encode(USER_SUFFIX, add_special_tokens=False)
         _session.segments.extend(declared)
 
-        # ---- 4) 生成 ----
+        # ---- 4) 生成（或回放） ----
         prompt = _session.tokens + pending
+        if req.recorded_reply is not None:
+            # 回放：1-token 探测测量命中 + 预热缓存，探测 token 丢弃
+            _, cached, gen_s = _gen(prompt, 1)
+            reply_text = req.recorded_reply
+            _session.tokens = prompt + _tok.encode(
+                reply_text, add_special_tokens=False) + _tok.encode(
+                    TURN_CLOSER, add_special_tokens=False)
+            return {
+                "reply": reply_text,
+                "replayed": True,
+                "prompt_tokens": len(prompt),
+                "cached_tokens": cached,
+                "recomputed_tokens": len(prompt) - cached,
+                "total_tokens": len(_session.tokens),
+                "declared": [d["ref"] for d in declared],
+                "cache_deleted_input_tokens": sum(d["tokens"] for d in deleted),
+                "deleted": deleted,
+                "timing": {"gen_s": round(gen_s, 2)},
+            }
         reply_ids, cached, gen_s = _gen(prompt, req.max_tokens)
         _session.tokens = prompt + reply_ids + _tok.encode(
             TURN_CLOSER, add_special_tokens=False)

@@ -110,9 +110,20 @@ class SurgeryPlanner:
             reg.append((self._mkkey(h_C[j], self.fa_group_id), blk))
 
         # ---- mamba 状态注入（残影：复用最深可用快照）----
-        mamba_specs = []
+        # hybrid 前缀命中被 mamba 门控：C 链上若无任何已注册的 mamba 状态，
+        # 下一请求零命中——即使 full-attn 纯前缀块全部在缓存（实测：
+        # 删除靠会话尾部的段时 start_j ≥ F_C → copies=0 → 旧代码跳过
+        # mamba 注册 → 压缩流完全丢失前缀命中）。因此 copies=0 且非
+        # W 窗口（mini-prefill 会自行注册）时，也必须在 C 链最深块
+        # 注册一份 mamba 快照（源取原链最深可用快照 = 残影语义）。
         if copies:
             j_deep = start_j + skip_blocks + len(copies) - 1  # C 侧最深注入块
+        elif skip_blocks == 0 and F_C > 0:
+            j_deep = F_C - 1  # 纯前缀场景兜底：C 链最深整块
+        else:
+            j_deep = None  # W 窗口：mini-prefill 重算并自行注册
+        mamba_specs = []
+        if j_deep is not None:
             for gid, layer_idxs in self.mamba_groups:
                 src_blk = None
                 # 深者优先：多次删除后当前链末块未必注册（上次手术的
@@ -122,7 +133,9 @@ class SurgeryPlanner:
                     if src_blk is not None:
                         break
                 if src_blk is None:
-                    raise RuntimeError(f"mamba state block missing (g{gid})")
+                    if copies:
+                        raise RuntimeError(f"mamba state block missing (g{gid})")
+                    continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
                 dst = self.bp.get_new_blocks(1)[0]
                 mamba_specs.append({"layer_indices": layer_idxs,
                                     "src_slot": src_blk.block_id,
@@ -160,8 +173,10 @@ class SurgeryPlanner:
             "blocks_injected": len(copies),
             "blocks_skipped": skip_blocks,
             "mamba_groups_injected": len(mamba_specs),
-            "expected_hit_tokens": (start_j + skip_blocks + len(copies)) * bs
-            if copies else start_j * bs,
+            "expected_hit_tokens": (
+                (start_j + skip_blocks + len(copies)) * bs if copies
+                else min(start_j + skip_blocks, F_C) * bs if skip_blocks
+                else F_C * bs),
             "verify": verify,
             "compact_ids": C,
         }

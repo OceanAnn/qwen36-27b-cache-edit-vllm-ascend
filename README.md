@@ -31,7 +31,12 @@ qwen36-27b-cache-edit-vllm-ascend/
 │                                #   paged K δ-rotation + K/V 行拷贝 + GDN 槽拷贝
 ├── pyproject.toml               # vllm.general_plugins entry point 注册
 ├── vllm_service.py              # ★ REST 服务（FastAPI :8000，内嵌引擎）
-├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc）
+├── replay_trajectory.py         # ★ 生产轨迹回放工具（伪 JSON 修复/打标/删除策略/指标）
+├── precision_test.py            # ★ 精度测试（终态快照 + 删除/不删除双臂对照）
+├── dataset/                     # 真实轨迹样例（example.json，2 条记录）
+├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc，eager）
+├── test_surgery_e2e_graph.py    # 引擎级 e2e —— 图模式（入图）变体
+├── test_surgery_e2e_graph2.py   # 图模式 EXACT 归因实验（W 窗口逐位复现）
 ├── test_vllm_service.py         # 服务级测试（API 契约/功能/并发，22 项）
 ├── test_perf_vllm.py            # AMORTIZE vs EXACT 性能对照（同删除双策略 A/B）
 ├── run_bg.sh                    # 后台运行器（TARGET=脚本名；自动清孤儿 worker）
@@ -72,6 +77,9 @@ export CACHE_EDIT_PLUGIN=1                    # 插件开关（0 = 纯 vLLM，�
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3      # TP=4 四卡
 export VLLM_WORKER_MULTIPROC_METHOD=spawn     # NPU worker 必须 spawn
 export VLLM_ENABLE_V1_MULTIPROCESSING=0       # engine core 进程内（planner 直连）
+# QWEN36_EAGER=1（缺省，eager）/ 0（入图：ACLGraph FULL+PIEWISE，decode ~5x；
+#                首次启动多 ~55s 编译，有缓存）—— 两种模式均已全套验证
+# QWEN36_MAX_LEN=32768 —— max_model_len（缺省 16384；真实轨迹回放建议 ≥32768）
 ```
 
 > ⚠ 注意：`vllm_service.py` 的引擎构造在 `if __name__ == "__main__"` 守卫内
@@ -168,6 +176,98 @@ chat 响应关键字段：
 
 ---
 
+## 真实轨迹回放测试（replay_trajectory.py）
+
+针对生产 Agent（Claude 风格请求/响应 JSONL 日志，每行一条完整会话状态记录）
+的回放压测工具。内置**伪 JSON 修复解析器**（生产日志字符串含未转义引号/
+裸反斜杠——上下文感知状态机修复），自动处理：messages 前缀增长、assistant
+录制回复、**动态 tools 增量**（load_tools 场景）、cache_control 标记差异。
+
+映射：`tool_result` 块 → `cache_reference` 打标（ref=tool_use_id）；
+大文本块可选打标（`--label-text-over N`）；录制回复经 `recorded_reply`
+灌入（1-token 探测测命中，不生成）；tools 增量与 system 拼入稳定前缀。
+
+```bash
+# 0) 先验证解析/转换（不调服务，便携排查）
+python3 replay_trajectory.py dataset/*.json --dry-run --label-text-over 3000
+
+# 1) 基线：只测前缀缓存（无删除）
+python3 replay_trajectory.py traj/*.jsonl --probe --out report_base.json
+
+# 2) 删除策略：段注入 N 轮后删（age）/ 超阈值删最老（size）
+python3 replay_trajectory.py traj/*.jsonl --delete-policy age:3 \
+    --label-text-over 3000 --probe --out report_del.json
+
+# 对比两份 report 的 aggregate（hit% / recomputed / deleted）与 probe 答案
+```
+
+其他：`--window K`（W 旋钮）、`--max-turns N`、`--probe-tokens`、
+`--base-url`。每个文件独立会话（自动 reset），多文件自动汇总。
+
+**实测（真实生产轨迹 2 记录样例，图模式，32K 上下文）**：
+基线命中 29.5%；`age:1` 删除 2040 token 后命中 52.5%、重算 -31%、
+会话缩短 2040 token，探针问题两路回答语义一致（排障流程同一阶段起步）。
+
+### 测试方法论：全量轨迹 vs 最后一条？
+
+**用全量轨迹（每个 jsonl 的全部记录），不要只用最后一条。** 理由：
+
+1. 每条记录的 `messages` 是**到该轮为止的完整状态**——最后一条只够做
+   一次性大 prefill 的冒烟测试，**完全无法演练**逐轮缓存增长、删除时机、
+   手术命中这些 cache edit 的核心行为；
+2. 指标都在轮间产生：逐轮 hit%、删除后下一轮的命中恢复、重算节省；
+3. 质量探针（`--probe`）在回放结束时重问原始问题（真生成），对比
+   删除/不删除两路的回答——这是语义正确性的最终判据。
+
+**注意**：服务默认 `max_model_len=16384`；真实轨迹单轮即可超 20K token，
+回放前用 `QWEN36_MAX_LEN=32768`（或更大）启动服务。跨 max_model_len
+配置的回复内容不可逐字对比（chunked prefill 分块形状不同 → NPU 跨形状
+数值发散，已知现象；机制层指标不受影响）。
+
+---
+
+## 精度测试（precision_test.py）——客户端无删除策略时的标准姿势
+
+定位：**删除哪些 tool_result 由客户端（agent）决定**；本工具验证推理侧
+"给定任意删除集合，删除后回答不劣化"。无策略时用代用策略：**保留最近
+K 个 tool_result，其余全删**（历史内多段中段删除，最狠情形）。
+
+每个 jsonl 文件取**最后一条记录**（完整会话终态），组装三件套：
+注入历史（旧 tool_result 打标）+ 最后 assistant 轮（录制灌入）+ 测试问题。
+然后跑双臂：
+
+```
+臂 A（基线）：注入 → 问最终问题（真生成）
+臂 B（删除）：重注入（命中 A 的缓存）→ [内联删除旧 tool_result] + 问（真生成）
+判据：回答含 <tool_call> 则比工具名+参数（客观）；纯文本则相似度 + 人工复核
+```
+
+```bash
+# 1) 启动服务（长上下文 + 图模式默认；按最大轨迹调 MAX_LEN）
+bash run_precision_service.sh                    # 默认 QWEN36_MAX_LEN=32768
+QWEN36_MAX_LEN=65536 bash run_precision_service.sh
+
+# 2) 先 dry-run 验证数据组装（不调服务，看每文件待删清单）
+python3 precision_test.py traj_dir/ --dry-run --keep-recent 5
+
+# 3) 跑测试（结果存 results/：precision_report.json + precision_summary.txt + 运行日志）
+bash run_precision_test.sh traj_dir/ results          # KEEP_RECENT/GEN_TOKENS/WINDOW 可调
+python3 precision_test.py a.jsonl b.jsonl --keep-recent 5 --out-dir results  # 等价
+```
+
+**判读**：`tool_names_match / tool_call_cases` 为主判据（工具选对了=任务
+行为未变）；`args_match` 次之（参数顺序/结构抖动属正常，语义等价需人工
+抽查）；文本型看 `text_similarity_avg` + 并排复核。**轨迹需含 >
+keep_recent 个 tool_result** 才会触发删除（短轨迹自动跳过并注明）。
+
+**实测（合成 3 记录夹具，图模式 32K）**：删 66 token（手术 113~200ms，
+删除后请求仍命中 91~98%）；两臂工具名一致、参数同级语义（A/B 差异与
+跨轮数值发散同量级）。验证过程中修复两个真问题：服务停止串 `"<tool"`
+会掐断 `<tool_call>` 首 token（已改为只保留 `"\nUser"`）；工具调用响应
+无 `</tool_call>` 闭合标签（解析器已兼容）。
+
+---
+
 ## 运行测试
 
 ```bash
@@ -193,6 +293,10 @@ TARGET=test_surgery_e2e bash run_bg.sh   # 日志 /tmp/surgery_e2e.log
 - **性能**（`test_perf_vllm.py`，会话 10.8K tok 删中段 3311 tok）：
   删除耗时 AMORTIZE **287ms** vs EXACT 331ms；下轮命中/重算两路收敛
   （6144/1430）；手术为纯数据搬运（无前向 FLOPs），两路生成回复逐字一致。
+- **图模式（入图）**（`test_surgery_e2e_graph*.py` + 服务级 22/22）：
+  手术机制与 eager 完全一致（布局不变、命中精确、逐位对账通过）；
+  EXACT 归因实验 **A ≡ D0 96/96 逐位**；decode 性能 **~5×**
+  （96 token 17.4s→3.1s，并发套件 17.5s→4.2s）。生产建议 `QWEN36_EAGER=0`。
 
 ---
 

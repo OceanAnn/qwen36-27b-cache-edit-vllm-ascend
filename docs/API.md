@@ -55,6 +55,7 @@ system 轮编码后的 token 数。服务启动时已用默认 system 初始化�
 |---|---|---|---|---|
 | `content` | string 或 Block[] | **是** | — | 纯文本快捷方式，或内容块数组 |
 | `max_tokens` | int | 否 | `128` | 生成上限。注意模型是 thinking 型，问答建议 ≥384 |
+| `recorded_reply` | string | 否 | 无 | **轨迹回放模式**：给定时跳过生成，灌入录制的 assistant 回复（仍做 1-token 探测测量前缀命中并预热缓存；探测 token 丢弃，其 KV 落在未注册的部分尾块，下一轮自然重算，无污染）。响应多一个 `"replayed": true` |
 
 `content` 为字符串时等价于单个 text 块：`[{"type":"text","content":"..."}]`。
 
@@ -204,7 +205,7 @@ user 内容 → 生成**。即提问文本追加时，删除已生效（位置�
 
 | 字段 | 说明 |
 |---|---|
-| `reply` | 生成文本（已裁剪：停止串 `\nUser`/`[tool`/`<tool`、`<think>` 标签、首尾空白）|
+| `reply` | 生成文本（已裁剪：停止串 `\nUser`、`<think>` 标签、首尾空白；**保留 `<tool_call>`**——工具调用型响应是主要判据）|
 | `prompt_tokens` | 本轮实际喂入的 prompt 总长（= 会话 + 本轮 user 轮）|
 | `cached_tokens` | **前缀命中数（零重算证据）**，来自引擎 `num_cached_tokens` |
 | `recomputed_tokens` | `prompt_tokens − cached_tokens`，本轮实际新算 |

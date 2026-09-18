@@ -20,5 +20,7 @@ export CACHE_EDIT_PLUGIN=1
 export ASCEND_RT_VISIBLE_DEVICES=${QWEN36_DEVICES:-0,1,2,3}
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_ENABLE_V1_MULTIPROCESSING=0
+# QWEN36_EAGER=1（默认，eager 已验证）/ 0（入图：FULL+PIECEWISE ACLGraph）
+export QWEN36_EAGER=${QWEN36_EAGER:-1}
 nohup python3 -u vllm_service.py > /tmp/vllm_service.log 2>&1 &
-echo "service starting pid $!"
+echo "service starting pid $! (QWEN36_EAGER=$QWEN36_EAGER)"
