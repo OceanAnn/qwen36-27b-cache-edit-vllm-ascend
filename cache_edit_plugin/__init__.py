@@ -30,10 +30,19 @@ def register():
     """vllm.general_plugins entry point —— 在每个进程的 vllm import 时调用。"""
     if not _ENABLED:
         return
+    # 1) vllm serve 集成（lmcache 风格）：API 进程挂路由/chat 中间件，
+    #    EngineCore 子进程起 ZMQ 命令通道。离线 LLM() 用法下两者均不生效。
+    try:
+        from . import serving
+        serving.register_serving()
+    except Exception as e:
+        print(f"[cache-edit-plugin] serving patch skipped: {e}", flush=True)
+    # 2) worker 侧补丁（NPUWorker.cache_edit_* RPC 方法）
     try:
         from vllm_ascend.worker import worker as npu_worker_mod
     except Exception as e:  # pragma: no cover
-        print(f"[cache-edit-plugin] skip (no vllm_ascend): {e}", flush=True)
+        print(f"[cache-edit-plugin] skip worker patch (no vllm_ascend): {e}",
+              flush=True)
         return
     cls = getattr(npu_worker_mod, "NPUWorker", None)
     if cls is None:  # pragma: no cover

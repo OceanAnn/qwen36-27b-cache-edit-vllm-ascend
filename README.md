@@ -24,16 +24,19 @@ qwen36-27b-cache-edit-vllm-ascend/
 │   ├── API.md                   # 请求体严格规范（全部场景的 body/响应/错误码）
 │   └── position-calibration-math.md   # δ-rotation 数学（完整推导与实测锚点）
 ├── cache_edit_plugin/           # ★ 插件本体（pip install -e 安装）
-│   ├── __init__.py              #   register()：所有进程给 NPUWorker 打补丁
+│   ├── __init__.py              #   register()：NPUWorker 补丁 + serve 模式注册
+│   ├── serving.py               #   serve 模式集成层（路由/中间件/链注册表/
+│   │                            #   ZMQ 命令通道/无状态 cache_labels 协议）
 │   ├── surgery_planner.py       #   engine-core 侧：哈希链复算/块分配/行级手术计划/
 │   │                            #   哈希注册/W 窗口/uncache
 │   └── worker_ops.py            #   worker 侧（collective_rpc 触达 TP ranks）：
 │                                #   paged K δ-rotation + K/V 行拷贝 + GDN 槽拷贝
 ├── pyproject.toml               # vllm.general_plugins entry point 注册
-├── vllm_service.py              # ★ REST 服务（FastAPI :8000，内嵌引擎）
+├── vllm_service.py              # ★ REST 服务（FastAPI :8000，内嵌引擎，单会话）
 ├── replay_trajectory.py         # ★ 生产轨迹回放工具（伪 JSON 修复/打标/删除策略/指标）
 ├── precision_test.py            # ★ 精度测试（终态快照 + 删除/不删除双臂对照）
 ├── dataset/                     # 真实轨迹样例（example.json，2 条记录）
+├── test_serve_mode.py           # serve 模式冒烟（9 项：透传/打标/删除/审计/verify）
 ├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc，eager）
 ├── test_surgery_e2e_graph.py    # 引擎级 e2e —— 图模式（入图）变体
 ├── test_surgery_e2e_graph2.py   # 图模式 EXACT 归因实验（W 窗口逐位复现）
@@ -41,6 +44,7 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── test_perf_vllm.py            # AMORTIZE vs EXACT 性能对照（同删除双策略 A/B）
 ├── run_bg.sh                    # 后台运行器（TARGET=脚本名；自动清孤儿 worker）
 ├── run_service_bg.sh            # 服务启动器（清旧服务+孤儿 → 后台起服务）
+├── run_vllm_serve.sh            # ★ vllm serve 模式启动器（标准 CLI + 插件）
 └── run_perf_vllm.sh             # 压测运行器
 ```
 
@@ -84,6 +88,68 @@ export VLLM_ENABLE_V1_MULTIPROCESSING=0       # engine core 进程内（planner 
 
 > ⚠ 注意：`vllm_service.py` 的引擎构造在 `if __name__ == "__main__"` 守卫内
 > （spawn 的 worker 子进程会 re-import 主模块，模块级构造会重复建引擎）。
+
+---
+
+## vllm serve 模式（lmcache 风格，推荐）
+
+**标准 `vllm serve` 启动 + 插件自动生效**：原生 OpenAI 接口保持不变，仅通过
+**请求体扩展字段**声明 cache edit 语义；无扩展字段的请求 100% 走原生路径。
+
+```bash
+bash run_vllm_serve.sh
+# vllm serve /models/Qwen3.6-27B --served-model-name qwen36-27b \
+#   --tensor-parallel-size 4 --enable-prefix-caching ...（脚本内已含）
+# 环境变量：QWEN36_MAX_LEN=32768（默认）/ QWEN36_EAGER=1 回 eager /
+#           CACHE_EDIT_RPC_PORT=25890（API↔EngineCore 命令通道）
+# 就绪标志：curl -s http://localhost:8000/v1/cache/edit/health → {"ok":true,...}
+```
+
+架构：API 进程给 app 挂 cache-edit 路由与 `/v1/chat/completions` 中间件；
+EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行，忙时等待）。
+
+### 扩展字段（无状态协议）
+
+客户端每轮发送**全量 messages**（标准 OpenAI），另加可选字段：
+
+```jsonc
+{
+  "model": "qwen36-27b",
+  "messages": [
+    {"role": "user", "content": "<tool_result 全文>\n数据入库。简短确认。"}
+  ],
+  "max_tokens": 384, "temperature": 0,
+  "cache_labels": [                          // 打标（可多个）
+    {"cache_reference": "toolu_001", "content": "<tool_result 全文>"}
+  ],
+  "cache_edits": [                           // 内联删除（先删后答）
+    {"type": "delete", "cache_reference": "toolu_000"}
+  ],
+  "window_blocks": 0                         // W 窗口旋钮
+}
+```
+
+规则：① `cache_labels[].content` 必须在渲染后的 prompt 里**逐字出现**
+（tool_result 全文放在 messages 里，标签 content 与之完全一致即可）；
+② 删除后客户端重发的 messages 应是**去掉已删段后**的形态（与压缩链
+逐字对齐，前缀才能命中）；③ 打标请求暂不支持 `stream=true`（v1）。
+
+响应在标准字段之外附加：`usage.cached_tokens / recomputed_tokens /
+cache_deleted_input_tokens`、`deleted[]`（手术回执）、`cache_labels_registered`。
+
+专属端点：`POST /v1/cache_edits`（独立删除，同 standalone 协议）、
+`GET /v1/cache/inspect`（链账本+引擎审计）、`POST /v1/cache/verify`
+（自包含 A/B 命中验证，debug）、`GET /v1/cache/edit/health`。
+
+冒烟测试（9 项，约 8 分钟）：
+
+```bash
+python3 test_serve_mode.py    # 期望末行：SUMMARY: 9 PASS / 0 FAIL
+```
+
+实测（2026-09-19，图模式 32K）：原生透传 ✓；打标二轮命中 4608/5625；
+内联删除 3020 tok（手术 190.9ms、注入 1 块）后下轮命中压缩链 ✓；
+独立删除/重复删除 409/inspect ✓；verify A 命中 1536 vs B 命中 0 ✓。
 
 ---
 
