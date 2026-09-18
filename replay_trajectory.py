@@ -35,7 +35,7 @@ import urllib.request
 KEY_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$.\-]{0,63}$")
 
 
-def _repair_json(s):
+def _repair_json(s, force_literal=frozenset()):
     """修复字符串值内未转义引号与裸反斜杠（上下文感知状态机）。
 
     判定规则（跟踪真实括号栈，字符串内字符不影响栈）：
@@ -43,12 +43,18 @@ def _repair_json(s):
     - `"` + `,`     → 对象语境：其后必须是 `"key":` 模式；数组语境：其后是值开头
     - `"` + `}`/`]` → 其后（跳空白）是 , } ] 或行尾 → 真
     - 其他（汉字/字母/数字等紧跟）→ 字面引号，转义
+    - **内嵌 JSON 保护**：字符串体以 `{`/`[` 开头且括号计数未平衡（结构
+      未闭合）时，疑似提前终止 → 字面量。实测必要：menuNavigation 的
+      tool_result content 内嵌整段 JSON，其 `","key":"` 模式会伪装成
+      真终止符
     裸反斜杠（非 \"\\/bfnrtu 之一）→ 双写转义。
+    返回 (修复后的字符串, 判定为真终止符的原串位置列表)。
     """
     out = []
     i, n = 0, len(s)
     in_str, str_start = False, 0
     stack = []
+    reals = []
     while i < n:
         c = s[i]
         if not in_str:
@@ -106,20 +112,43 @@ def _repair_json(s):
                 k += 1
             after = s[k] if k < n else ""
             real = after in ",}]" or after == "" or keyish
+        if real and i not in force_literal and body[:1] in "{[":
+            bal = (body.count("{") + body.count("[")
+                   - body.count("}") - body.count("]"))
+            if bal > 0:
+                real = False  # 内嵌 JSON 未闭合，拒绝提前终止
         if real:
+            reals.append(i)
             in_str = False
             out.append(c)
         else:
             out.append('\\"')
         i += 1
-    return "".join(out)
+    return "".join(out), reals
 
 
 def lenient_loads(line):
     try:
         return json.loads(line, strict=False)
     except json.JSONDecodeError:
-        return json.loads(_repair_json(line), strict=False)
+        pass
+    # 修复 + 解析；失败则翻转失败点之前最后一个"真终止符"判定为字面量，
+    # 有界回退（处理未知伪 JSON 模式）
+    force = set()
+    last_err = None
+    for _ in range(100):
+        repaired, reals = _repair_json(line, force_literal=force)
+        try:
+            return json.loads(repaired, strict=False)
+        except json.JSONDecodeError as e:
+            last_err = e
+            cands = [p for p in reals if p < e.pos]
+            if not cands:
+                break
+            force.add(cands[-1])
+    raise ValueError(
+        f"lenient parse failed at pos {last_err.pos if last_err else '?'}"
+        f" ({last_err.msg if last_err else 'unknown'})")
 
 
 def load_records(path):
