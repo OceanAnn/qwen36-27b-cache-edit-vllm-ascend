@@ -151,6 +151,22 @@ python3 test_serve_mode.py    # 期望末行：SUMMARY: 9 PASS / 0 FAIL
 内联删除 3020 tok（手术 190.9ms、注入 1 块）后下轮命中压缩链 ✓；
 独立删除/重复删除 409/inspect ✓；verify A 命中 1536 vs B 命中 0 ✓。
 
+### serve 模式真实轨迹精度矩阵（example3，15 tool_result）
+
+```bash
+bash run_example3_serve.sh dataset/example3.json results_serve_matrix
+#   KS="1 2 3 4" 删除档位；GEN_TOKENS=512
+# 内部：precision_test_serve.py --reask --delete-count K
+#   （无状态协议的 A/B 对照：复用 precision_test 的组装与对比逻辑）
+```
+
+实测（2026-09-19，serve 模式图模式 32K，删最老 K 个 tool_result）：
+K=1 删 67 tok（手术 913ms）B 命中 26112/28416；K=2 删 243 tok 命中
+24576/28240；K=3 删 2783 tok 命中 21504/25700；K=4 删 3081 tok 命中
+19968/25402。**四档 A/B 核心数字全部一致**（终端总数/在线/离线/私接
+数/已阻断数，含 menuNavigation formatPath 全文），B 无幻觉，差异仅
+thinking 行文结构——与 standalone 矩阵结论一致（AMORTIZE 残影保答案）。
+
 ---
 
 ## 使用：三个动作
