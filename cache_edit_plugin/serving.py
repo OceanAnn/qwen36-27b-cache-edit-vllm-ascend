@@ -230,6 +230,9 @@ async def _chat_with_cache_edit(request, body):
             return _err(409 if "already deleted" in msg else 404, msg)
         except ValueError as e:
             return _err(400, str(e))
+        except RuntimeError as e:
+            # 手术目标不在缓存（链块被逐出/链不足一个块）——冲突态而非内部错误
+            return _err(409, str(e))
 
     # 2) 渲染 prompt（标准 messages → chat template）
     tok = _get_tokenizer(model)
@@ -250,8 +253,17 @@ async def _chat_with_cache_edit(request, body):
             return _err(400, "cache_label needs cache_reference and content")
         pos = text.find(content, search_from)
         if pos < 0:
+            # chat template 会 trim 消息尾随空白——标签恰为消息末段时其
+            # 尾部 \n 不在渲染文本里；降级用 rstrip 内容再找一次
+            stripped = content.rstrip()
+            if stripped and stripped != content:
+                pos = text.find(stripped, search_from)
+                if pos >= 0:
+                    content = stripped
+        if pos < 0:
             return _err(400, f"label {ref!r} content not found verbatim in "
-                             "rendered prompt (messages 必须含该 tool_result 全文)")
+                             "rendered prompt (messages 必须含该 tool_result "
+                             "全文)")
         a = len(tok.encode(text[:pos], add_special_tokens=False))
         b = len(tok.encode(text[:pos + len(content)],
                            add_special_tokens=False))
@@ -335,6 +347,9 @@ def _build_router():
                                 else 404, content={"error": msg})
         except ValueError as e:
             return JSONResponse(status_code=400, content={"error": str(e)})
+        except RuntimeError as e:
+            # 手术目标不在缓存（链块被逐出/链不足一个块）——冲突态而非内部错误
+            return JSONResponse(status_code=409, content={"error": str(e)})
         return {"cache_deleted_input_tokens": sum(d["tokens"]
                                                   for d in deleted),
                 "deleted": deleted,
