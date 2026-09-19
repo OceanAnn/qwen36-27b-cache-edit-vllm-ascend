@@ -169,6 +169,47 @@ thinking 行文结构——与 standalone 矩阵结论一致（AMORTIZE 残影�
 
 ---
 
+## 真实场景批量测试（轨迹文件夹 → A/B 对照 + HTML 可视化）
+
+对一个文件夹下的全部轨迹（每文件一条生产轨迹，伪 JSON 自动修复解析）
+批量执行"删除 vs 不删除"对照，产出可视化报告。当前删除策略（未定，
+代用）：**保留最近 K 个 tool_result（默认 5），其余全删**。
+
+```bash
+# 一键：服务未运行会自动启动 → 批量测试 → 生成 HTML
+bash run_real_scenario.sh <轨迹文件夹> <结果目录>
+#   KEEP_RECENT=5 GEN_TOKENS=640 可调；默认 dataset/ results_real/
+
+# 分步等价：
+python3 real_scenario_test.py traj_folder/ --dry-run          # 先验证解析/组装
+python3 real_scenario_test.py traj_folder/ --out-dir results_real
+python3 visualize_real_results.py results_real
+
+# 拉回本地看报告（服务器的 8000 端口外网不通，HTML 直接下载）
+scp -P 20002 root@<server>:<容器外路径>/real_report.html .
+```
+
+每条轨迹的流程：提取终态（messages/tools/system + 伪 JSON 修复）→
+臂 A（不删除）：注入 + 问原始问题（真生成）；臂 B（删除）：注入（命中
+A 缓存）→ 内联删除旧 tool_result + 问同一问题 → A/B 对比
+（tool_call 比工具名+参数 / 文本比相似度）。
+
+**产出**（`results_real/`）：
+- `real_report.html` —— 可视化总报告：总览卡片（删除量/手术耗时/
+  命中率/判定分布）+ 每条轨迹的收益条形图（A/B 命中 vs 重算、
+  删除 token）+ **A/B 回答逐条并排对照**（删除和不删除的结果分别
+  是什么一目了然）；
+- `real_report.txt` / `real_report.json` —— 控制台汇总 / 原始数据。
+
+**实测（dataset/ 3 文件，keep_recent=5）**：example/example2 因
+tool_result ≤5 自动跳过 B 臂（只跑 A 基线）；example3（15 个）删 10
+段 4863 tok（手术 1331.8ms，平均 133ms/段），A/B 核心数字全保留
+（1297167/68722/1218445/10005/formatPath），B 命中 12288/23620。
+注意：删除段数多时命中恢复率下降（10 段手术的 mamba 快照门控缺口
+累积）——这是 keep-5 策略在此轨迹上的真实代价，报告如实呈现。
+
+---
+
 ## 使用：三个动作
 
 ### ① 打标注入（chat 请求里包住 tool_result）
