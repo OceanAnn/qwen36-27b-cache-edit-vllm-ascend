@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""真实场景批量测试：轨迹文件夹 → 每条轨迹"删除 vs 不删除"A/B 对照 + 收益指标。
+"""真实场景批量测试：轨迹文件夹 → 每条轨迹"删除 vs 不删除 vs 无插件"A/B/C 对照 + 收益指标。
 
 删除策略（当前未定，代用）：**保留最近 K 个 tool_result**（--keep-recent，
 默认 5），其余全删（历史多段中段删除，最狠情形）。
@@ -9,9 +9,14 @@
   提取：伪 JSON 修复解析 → messages/tools/system → 打标块组装
         （旧 tool_result → cache_reference，保留段转纯文本）
   臂 A（不删除）：注入（max_tokens=1）→ 问原始问题（真生成）
-  臂 B（删除）  ：注入（命中 A 缓存，很快）→ 内联删除旧 tool_result
+  臂 C（无插件基线）：手动裁剪（删除同样内容）后的普通请求。
+        在 B 之前跑（B 的手术会逐出原始链块，C 须对原始链测命中）；
+        带 cache_labels 但**无 edits**——labels 仅作计量探针（让响应
+        报告 cached_tokens），不改变缓存行为，等效原生请求。
+  臂 B（插件删除）  ：注入（命中 A 缓存，很快）→ 内联删除旧 tool_result
                   + 问同一问题（真生成，被测对象）
-  对比：tool_call 比工具名+参数（客观）；纯文本比相似度；另与生产录制答案参考对比。
+  对比：A vs B = 删除对回答的影响；B vs C = 插件的净收益（命中/重算/耗时）；
+        tool_call 比工具名+参数（客观）；纯文本比相似度。
 
 产出：out/real_report.json（原始数据）+ real_report.txt（控制台汇总）
 可视化：python3 visualize_real_results.py out/  → out/real_report.html
@@ -85,6 +90,31 @@ def run_one(base, path, keep_recent, gen_tokens, window):
         "inject_s": t_inj, "gen_s": dt_a,
     }
 
+    # ---- 臂 C：无插件基线（手动裁剪，普通请求）----
+    # 在 B 之前跑——B 的手术会逐出原始链块，C 须对着原始链测命中。
+    # 带 cache_labels 但无 edits：labels 仅是计量探针（报告 cached_tokens），
+    # 不改变缓存行为，等效原生请求。
+    if plan["deletable_refs"]:
+        msgs_c, labels_c, _ = build_msgs(plan,
+                                         drop_refs=plan["deletable_refs"])
+        t0 = time.time()
+        st, rc = chat(base, msgs_c + [{"role": "user", "content": q}],
+                      labels=labels_c, max_tokens=gen_tokens)
+        dt_c = round(time.time() - t0, 1)
+        if st == 200:
+            uc = rc.get("usage", {})
+            result["arm_C"] = {
+                "reply": rc["choices"][0]["message"]["content"],
+                "prompt": uc.get("prompt_tokens"),
+                "cached": uc.get("cached_tokens") or 0,
+                "recomputed": (uc.get("prompt_tokens") or 0)
+                - (uc.get("cached_tokens") or 0),
+                "gen_s": dt_c,
+            }
+        else:
+            result["arm_C"] = {"error": f"HTTP {st}: "
+                                        f"{json.dumps(rc, ensure_ascii=False)[:150]}"}
+
     # ---- 臂 B：删除（保留最近 keep_recent 个）----
     if not plan["deletable_refs"]:
         result["status"] = "skipped"
@@ -142,6 +172,13 @@ def run_one(base, path, keep_recent, gen_tokens, window):
     return result
 
 
+def verdict(r):
+    c = r.get("compare") or {}
+    if c.get("kind") == "tool_call":
+        return f"tool_match={c['names_match']}/{c['args_match']}"
+    return f"text_sim={c.get('similarity')}"
+
+
 def summarize(results):
     ok = [r for r in results if r.get("status") == "ok"]
     agg = {
@@ -170,6 +207,26 @@ def summarize(results):
             r["arm_A"]["recomputed"] for r in ok) / len(ok))
         agg["avg_recomputed_B"] = round(sum(
             r["arm_B"]["recomputed"] for r in ok) / len(ok))
+        okc = [r for r in ok if (r.get("arm_C") or {}).get("prompt")]
+        if okc:
+            agg["avg_hit_rate_C"] = round(sum(
+                (r["arm_C"]["cached"] / r["arm_C"]["prompt"])
+                for r in okc) / len(okc), 3)
+            agg["avg_recomputed_C"] = round(sum(
+                r["arm_C"]["recomputed"] for r in okc) / len(okc))
+            agg["total_recomputed_C"] = sum(
+                r["arm_C"]["recomputed"] for r in okc)
+            agg["total_recomputed_B"] = sum(
+                r["arm_B"]["recomputed"] for r in okc)
+            # 插件净收益：B(手术缝合) vs C(手动裁剪自然分叉)
+            agg["plugin_benefit"] = {
+                "hit_gain": round(agg["avg_hit_rate_B"]
+                                  - agg["avg_hit_rate_C"], 3),
+                "recompute_saved_avg": agg["avg_recomputed_C"]
+                - agg["avg_recomputed_B"],
+                "recompute_saved_total": agg["total_recomputed_C"]
+                - agg["total_recomputed_B"],
+            }
         verdicts = {}
         for r in ok:
             c = r["compare"]
@@ -246,15 +303,14 @@ def main():
         results.append(r)
         if r.get("status") == "ok":
             b = r["arm_B"]
-            c = r["compare"]
-            verdict = (f"tool_match={c['names_match']}/{c['args_match']}"
-                       if c["kind"] == "tool_call"
-                       else f"text_sim={c['similarity']}")
-            print(f"   [{verdict}] 删 {b['deleted_tokens']}tok/"
+            c = r.get("arm_C") or {}
+            cinfo = (f" C命中 {c['cached']}/{c['prompt']}"
+                     if c.get("prompt") else "")
+            print(f"   [{verdict(r)}] 删 {b['deleted_tokens']}tok/"
                   f"{b['deleted_segments']}段 手术 {b['surgery_ms']}ms "
                   f"B命中 {b['cached']}/{b['prompt']} "
-                  f"(A {r['arm_A']['cached']}/{r['arm_A']['prompt']})",
-                  flush=True)
+                  f"(A {r['arm_A']['cached']}/{r['arm_A']['prompt']}"
+                  f"{cinfo})", flush=True)
         elif r.get("status") == "skipped":
             print(f"   [跳过] {r.get('reason')}", flush=True)
         else:
@@ -282,10 +338,21 @@ def main():
     if agg.get("ok"):
         lines += [
             f"平均命中率  A(不删): {agg['avg_hit_rate_A']:.1%}   "
-            f"B(删除后本轮): {agg['avg_hit_rate_B']:.1%}",
+            f"B(插件删除): {agg['avg_hit_rate_B']:.1%}"
+            + (f"   C(无插件基线): {agg['avg_hit_rate_C']:.1%}"
+               if "avg_hit_rate_C" in agg else ""),
             f"平均重算 token  A: {agg['avg_recomputed_A']}   "
-            f"B: {agg['avg_recomputed_B']}",
-            f"A/B 判定分布: {json.dumps(agg['verdicts'], ensure_ascii=False)}"]
+            f"B: {agg['avg_recomputed_B']}"
+            + (f"   C: {agg['avg_recomputed_C']}"
+               if "avg_recomputed_C" in agg else "")]
+        if "plugin_benefit" in agg:
+            pb = agg["plugin_benefit"]
+            lines += [
+                f"插件净收益（B vs C）: 命中率 +{pb['hit_gain']:.1%}   "
+                f"重算节省 平均 {pb['recompute_saved_avg']} tok / "
+                f"总计 {pb['recompute_saved_total']} tok"]
+        lines.append(f"A/B 判定分布: "
+                     f"{json.dumps(agg['verdicts'], ensure_ascii=False)}")
     lines.append("=" * 72)
     for r in results:
         tag = r.get("status")

@@ -68,7 +68,7 @@ pip install -e /path/to/qwen36-27b-cache-edit-vllm-ascend --no-deps
 # 2) 启动 REST 服务（自动清旧进程/孤儿 worker；日志 /tmp/vllm_service.log）
 bash run_service_bg.sh
 # 引擎加载约 1-8 分钟，就绪标志：engine ready (block_size=1536)
-# 环境变量：QWEN36_DEVICES（默认 0,1,2,3）选 NPU 卡
+# 环境变量：QWEN36_DEVICES（默认 4,5,6,7=后四卡；0-3 被其他租户占用时切回）
 
 # 3) 健康检查
 curl -s http://localhost:8000/v1/session
@@ -78,7 +78,7 @@ curl -s http://localhost:8000/v1/session
 
 ```bash
 export CACHE_EDIT_PLUGIN=1                    # 插件开关（0 = 纯 vLLM，不加载）
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3      # TP=4 四卡
+export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7      # TP=4 后四卡（默认）
 export VLLM_WORKER_MULTIPROC_METHOD=spawn     # NPU worker 必须 spawn
 export VLLM_ENABLE_V1_MULTIPROCESSING=0       # engine core 进程内（planner 直连）
 # QWEN36_EAGER=1（缺省，eager）/ 0（入图：ACLGraph FULL+PIEWISE，decode ~5x；

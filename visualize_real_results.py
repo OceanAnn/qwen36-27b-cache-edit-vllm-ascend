@@ -44,10 +44,11 @@ th{background:#f0f2f7}
 .bar-miss{background:#e8c268;height:100%}
 .bar-del{background:#d94848;height:100%}
 .bar-num{width:120px;font-family:monospace;flex-shrink:0}
-.ans{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}
+.ans{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:10px}
+@media(max-width:900px){.ans{grid-template-columns:1fr}}
 .ans .box{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}
 .ans .hd{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}
-.hd-a{background:#5b7c99}.hd-b{background:#b0653a}
+.hd-a{background:#5b7c99}.hd-b{background:#b0653a}.hd-c{background:#6b6f7d}
 .qbox{border:1px solid #d7dce8;border-left:4px solid #4a6cf7;background:#f4f6fd;
       border-radius:8px;margin-top:10px;overflow:hidden}
 .qbox .qh{padding:5px 12px;font-size:12px;font-weight:600;color:#4a6cf7}
@@ -88,8 +89,8 @@ def verdict_badge(r):
 
 
 def bars_html(r):
-    """A/B 命中 vs 重算 + 删除量条形图。"""
-    a, b = r.get("arm_A"), r.get("arm_B")
+    """A/B/C 命中 vs 重算 + 删除量条形图。"""
+    a, b, c = r.get("arm_A"), r.get("arm_B"), r.get("arm_C")
     rows = []
 
     def hit_bar(label, cached, prompt):
@@ -106,24 +107,26 @@ def bars_html(r):
 
     if a:
         hit_bar("A 不删·提问轮", a.get("cached"), a.get("prompt"))
+    if c and c.get("prompt"):
+        hit_bar("C 无插件·手动裁剪", c.get("cached"), c.get("prompt"))
     if b:
-        hit_bar("B 删除·提问轮", b.get("cached"), b.get("prompt"))
+        hit_bar("B 插件·删除当轮", b.get("cached"), b.get("prompt"))
         hit_bar("B 注入轮(复用A缓存)", b.get("inject_cached"),
                 a.get("prompt"))
-        d = b.get("deleted_tokens", 0)
-        if d:
+        del_tok = b.get("deleted_tokens", 0)
+        if del_tok:
             rows.append(
                 f'<div class="bar-row"><div class="bar-label">'
                 f'删除 token（会话缩短）</div>'
                 f'<div class="bar-track">'
                 f'<div class="bar-del" style="width:100%"></div></div>'
-                f'<div class="bar-num">{d}</div></div>')
+                f'<div class="bar-num">{del_tok}</div></div>')
     return "".join(rows)
 
 
 def file_html(r, idx):
     cls, txt = verdict_badge(r)
-    a, b = r.get("arm_A"), r.get("arm_B")
+    a, b, c = r.get("arm_A"), r.get("arm_B"), r.get("arm_C")
     parts = [f'<div class="file"><h3>#{idx} {esc(r["file"])}'
              f'<span class="badge {cls}">{esc(txt)}</span></h3>']
     parts.append(f'<div class="meta">tool_result 共 '
@@ -133,18 +136,35 @@ def file_html(r, idx):
                  f'{"" if r.get("status") == "ok" else " · " + esc((r.get("reason") or r.get("error") or "")[:90])}'
                  f'</div>')
     if r.get("status") == "ok" and a and b:
-        parts.append(
-            f'<table><tr><th></th><th>A 不删除</th><th>B 删除</th></tr>'
-            f'<tr><td>提问轮 prompt / 命中</td>'
-            f'<td>{a["prompt"]} / {a["cached"]}</td>'
-            f'<td>{b["prompt"]} / {b["cached"]}</td></tr>'
-            f'<tr><td>重算 token</td><td>{a["recomputed"]}</td>'
-            f'<td>{b["recomputed"]}</td></tr>'
-            f'<tr><td>生成耗时</td><td>{a["gen_s"]}s</td>'
-            f'<td>{b["gen_s"]}s（含手术 {b["surgery_ms"]}ms）</td></tr>'
-            f'<tr><td>回答判定</td>'
-            f'<td colspan="2">{esc(json.dumps(r["compare"], ensure_ascii=False))}'
-            f'</td></tr></table>')
+        head = ('<tr><th></th><th>A 不删除</th><th>B 插件删除</th>'
+                + ('<th>C 无插件基线</th>' if c and c.get("prompt")
+                   else '') + '</tr>')
+        rows = [head,
+                f'<tr><td>提问轮 prompt / 命中</td>'
+                f'<td>{a["prompt"]} / {a["cached"]}</td>'
+                f'<td>{b["prompt"]} / {b["cached"]}</td>'
+                + (f'<td>{c["prompt"]} / {c["cached"]}</td>'
+                   if c and c.get("prompt") else '') + '</tr>',
+                f'<tr><td>重算 token</td><td>{a["recomputed"]}</td>'
+                f'<td>{b["recomputed"]}</td>'
+                + (f'<td>{c["recomputed"]}</td>'
+                   if c and c.get("prompt") else '') + '</tr>',
+                f'<tr><td>生成耗时</td><td>{a["gen_s"]}s</td>'
+                f'<td>{b["gen_s"]}s（含手术 {b["surgery_ms"]}ms）</td>'
+                + (f'<td>{c["gen_s"]}s</td>' if c and c.get("prompt")
+                   else '') + '</tr>',
+                f'<tr><td>回答判定</td>'
+                f'<td colspan="3">{esc(json.dumps(r["compare"], ensure_ascii=False))}'
+                f'</td></tr></table>']
+        parts.append("".join(rows))
+        if c and c.get("prompt") and c.get("cached") is not None:
+            gain = (b["cached"] or 0) - (c["cached"] or 0)
+            saved = (c.get("recomputed", 0) - b.get("recomputed", 0))
+            parts.append(
+                f'<div class="meta"><b>插件净收益</b>：命中 +{gain} tok'
+                f'（{(b["cached"] or 0) / max(1, b["prompt"]):.0%} vs '
+                f'{(c["cached"] or 0) / max(1, c["prompt"]):.0%}）'
+                f'　重算节省 {saved} tok</div>')
         parts.append(bars_html(r))
         parts.append(
             f'<div class="qbox"><div class="qh">提问（该轨迹的原始用户问题）'
@@ -154,8 +174,14 @@ def file_html(r, idx):
             f'<div class="box"><div class="hd hd-a">A · 不删除的回答</div>'
             f'<pre>{esc(a["reply"])}</pre></div>'
             f'<div class="box"><div class="hd hd-b">'
-            f'B · 删除{b["deleted_tokens"]}tok 后的回答</div>'
-            f'<pre>{esc(b["reply"])}</pre></div></div>')
+            f'B · 插件删除{b["deleted_tokens"]}tok 后的回答</div>'
+            f'<pre>{esc(b["reply"])}</pre></div>'
+            + (f'<div class="box"><div class="hd hd-c">'
+               f'C · 无插件手动裁剪后的回答</div>'
+               f'<pre>{esc(c.get("reply", ""))}</pre></div>'
+               if c else
+               '<div class="box"><div class="hd hd-c">C · 未执行</div>'
+               '<pre></pre></div>') + '</div>')
         refc = r.get("ref_compare") or {}
         if refc:
             parts.append(
@@ -199,11 +225,20 @@ def main():
     ]
     if ok:
         cards += [
-            (f"{agg.get('avg_hit_rate_A', 0):.0%}", "A 平均命中率"),
-            (f"{agg.get('avg_hit_rate_B', 0):.0%}", "B 删除后命中率"),
-            (f"{agg.get('avg_recomputed_A', 0)}→{agg.get('avg_recomputed_B', 0)}",
-             "平均重算 token A→B"),
+            (f"{agg.get('avg_hit_rate_A', 0):.0%}", "A 不删除 平均命中"),
+            (f"{agg.get('avg_hit_rate_B', 0):.0%}", "B 插件删除 平均命中"),
+            (f"{agg.get('avg_hit_rate_C', 0):.0%}", "C 无插件 平均命中")
+            if "avg_hit_rate_C" in agg else ("—", "C 无插件 平均命中"),
         ]
+        pb = agg.get("plugin_benefit") or {}
+        if pb:
+            cards += [
+                (f"+{pb.get('hit_gain', 0):.0%}", "插件净收益：命中率提升"),
+                (f"{pb.get('recompute_saved_total', 0)}", "插件净收益：重算节省 tok"),
+            ]
+        cards.append(
+            (f"{agg.get('avg_recomputed_A', 0)}→{agg.get('avg_recomputed_B', 0)}",
+             "平均重算 token A→B"))
     cards_html = "".join(f'<div class="card"><div class="v">{esc(v)}</div>'
                          f'<div class="k">{esc(k)}</div></div>'
                          for v, k in cards)

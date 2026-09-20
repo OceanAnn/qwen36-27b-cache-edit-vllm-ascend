@@ -26,16 +26,24 @@ for pid in $(ps aux | grep -E "python3|vllm" | grep -vE "grep" | awk '{print $2}
       kill -9 $pid 2>/dev/null && echo "killed $pid";;
   esac
 done
-# 等 NPU 显存释放完（SIGKILL 后驱动异步回收；进程名含 setproctitle 改名的 VLLM::）
+# 等 NPU 显存释放完（SIGKILL 后驱动异步回收）。
+# ⚠ 共享机器：npu-smi 会列出其他容器的进程——只数**本容器**的 vLLM
+#   相关进程（bash 脚本/tail 不会误匹配），本容器干净后额外等 15s 给驱动
 for i in $(seq 1 36); do
-  N=$(npu-smi info 2>/dev/null | sed -n '/Process id/,$p' | grep -cE "python|VLLM::")
-  if [ "${N:-0}" = "0" ]; then echo "npu clear"; break; fi
+  N=$(ps aux | grep -E "spawn_main|resource_tracker|VLLM::|vllm\.entrypoints|vllm serve|vllm_service\.py" \
+      | grep -v grep | wc -l)
+  if [ "${N:-0}" = "0" ]; then
+    sleep 15
+    echo "npu clear (本容器)"
+    break
+  fi
   echo "waiting npu release (${N} procs)..."
   sleep 5
 done
 
 export CACHE_EDIT_PLUGIN=1
-export ASCEND_RT_VISIBLE_DEVICES=${QWEN36_DEVICES:-0,1,2,3}
+# 默认后四卡（0-3 已被其他租户占用；改卡用 QWEN36_DEVICES=0,1,2,3）
+export ASCEND_RT_VISIBLE_DEVICES=${QWEN36_DEVICES:-4,5,6,7}
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export CACHE_EDIT_RPC_PORT=${CACHE_EDIT_RPC_PORT:-25890}
 EAGER_FLAG=""
