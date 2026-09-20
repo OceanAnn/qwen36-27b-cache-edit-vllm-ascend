@@ -11,7 +11,7 @@ cd "$(dirname "$(readlink -f "$0")")" || exit 1
 DATA=${1:-${DATA_DIR:-dataset}}
 OUT=${2:-${OUT_DIR:-results_real}}
 KEEP_RECENT=${KEEP_RECENT:-5}
-GEN=${GEN_TOKENS:-640}
+GEN=${GEN_TOKENS:-2048}
 PORT=${VLLM_PORT:-8000}
 
 mkdir -p "$OUT"

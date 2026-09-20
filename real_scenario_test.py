@@ -246,9 +246,9 @@ def main():
     ap.add_argument("--base-url", default="http://localhost:8000")
     ap.add_argument("--keep-recent", type=int, default=5,
                     help="保留最近 K 个 tool_result（默认 5），其余删")
-    ap.add_argument("--gen-tokens", type=int, default=640,
-                    help="生成上限；0 = 不限制（输出到 EOS 或上下文上限，"
-                         "thinking 模型可能每条数千 token，批次耗时显著变长）")
+    ap.add_argument("--gen-tokens", type=int, default=2048,
+                    help="生成上限（默认 2048，thinking 模型需留足推理+回答）；"
+                         "0 = 不限制（输出到 EOS 或上下文上限，批次耗时显著变长）")
     ap.add_argument("--window", type=int, default=0)
     ap.add_argument("--out-dir", default="results_real")
     ap.add_argument("--max-files", type=int, default=0)
