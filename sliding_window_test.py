@@ -430,7 +430,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("data")
     ap.add_argument("--base-url", default="http://localhost:8000")
-    ap.add_argument("--keep-recent", type=int, default=5)
+    ap.add_argument("--keep-recent", type=int,
+                    default=int(os.environ.get("KEEP_RECENT", "5")))
     ap.add_argument("--gen-tokens", type=int, default=GEN)
     ap.add_argument("--out-dir", default="results_sw")
     ap.add_argument("--max-files", type=int, default=0)
