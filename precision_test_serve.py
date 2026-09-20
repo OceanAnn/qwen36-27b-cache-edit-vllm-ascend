@@ -31,8 +31,9 @@ MODEL = os.environ.get("SERVE_MODEL", "qwen36-27b")
 
 
 def chat(base, messages, labels=None, edits=None, max_tokens=512, window=0):
-    body = {"model": MODEL, "messages": messages,
-            "max_tokens": max_tokens, "temperature": 0}
+    body = {"model": MODEL, "messages": messages, "temperature": 0}
+    if max_tokens:      # 0/None = 不限制（服务端默认：生成到 EOS 或上下文上限）
+        body["max_tokens"] = max_tokens
     if labels:
         body["cache_labels"] = labels
     if edits:

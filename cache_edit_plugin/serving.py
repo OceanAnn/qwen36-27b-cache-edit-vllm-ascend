@@ -214,7 +214,9 @@ async def _chat_with_cache_edit(request, body):
     edits = body.get("cache_edits") or []
     window = int(body.get("window_blocks") or 0)
     model = body.get("model") or "default"
-    max_tokens = int(body.get("max_tokens") or 512)
+    # 未传 max_tokens = 不限制（SamplingParams 默认：生成到 EOS/上下文上限）
+    mt = body.get("max_tokens")
+    max_tokens = int(mt) if mt else None
     temperature = float(body.get("temperature", 0.0))
     if body.get("stream"):
         return _err(400, "stream=true not supported with cache_labels/"

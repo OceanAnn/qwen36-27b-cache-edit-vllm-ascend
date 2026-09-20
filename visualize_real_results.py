@@ -270,7 +270,7 @@ def main():
 <h1>Cache Edit 真实场景测试报告</h1>
 <div class="meta">时间 {esc(data.get('ts', ''))} · 策略 保留最近
 {esc(data.get('keep_recent', '?'))} 个 tool_result · 生成上限
-{esc(data.get('gen_tokens', '?'))} tok · 总耗时 {esc(data.get('total_s', '?'))}s
+{('不限制' if not data.get('gen_tokens') else str(data.get('gen_tokens')) + ' tok')} · 总耗时 {esc(data.get('total_s', '?'))}s
 · A/B 判定分布 {esc(verdicts)}</div>
 <h2>总览</h2><div class="cards">{cards_html}</div>
 <h2>删除收益（每条轨迹删除的 token / 会话缩短量）</h2>{gain_html}
