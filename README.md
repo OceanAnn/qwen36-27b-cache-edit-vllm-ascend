@@ -210,6 +210,34 @@ tool_result ≤5 自动跳过 B 臂（只跑 A 基线）；example3（15 个）�
 
 ---
 
+## 两种删除测试方法（都保留，按需选用）
+
+| | 终态批删（`run_real_scenario.sh`） | 滑动窗口（`run_sliding_window.sh`） |
+|---|---|---|
+| 脚本 | `real_scenario_test.py` | `sliding_window_test.py` |
+| 删除时机 | 终态一次删完所有旧 tool_result | 逐轮回放中**边走边删**（存活 > K 即删最老） |
+| 模拟的场景 | "会话攒到最后一次性清理" | **真实 agent 节奏**：新 tool_result 到达 → 旧的腾位置 |
+| 臂设计 | A 不删 / B 批删 / C 无插件基线 | A 不删 / B 滑窗 / C 批删（同场对比） |
+| 指标侧重 | 删除正确性 + 插件净收益（B vs C） | 逐轮命中曲线（删除轮 dip→下一轮愈合）+ 全会话总重算（滑窗摊销 vs 批删爆发） |
+| 报告 | `real_report.html` | `sw_report.html`（红条=删除轮） |
+| 适合回答 | "删了之后答案还对吗、值不值" | "什么时机删最优、边走边删能省多少" |
+
+```bash
+# 方法一：终态批删（A/B/C 三臂）
+VLLM_PORT=8915 bash run_real_scenario.sh dataset/ results_real
+
+# 方法二：滑动窗口（A 基线/B 滑窗/C 批删 三臂同场）
+VLLM_PORT=8915 bash run_sliding_window.sh dataset/ results_sw
+#   两者的 KEEP_RECENT/GEN_TOKENS 默认一致（5/2048），结果可横向对比
+```
+
+机制提示：批删的命中损失随段数累积（链式传导 ~0.4 块/段）；滑窗每条
+缝后有"愈合轮"（下一轮重算尾部并注册完整新链），缺口不累积——预期
+滑窗的全会话总重算显著低于批删，sw_report 的"滑窗 vs 批删 每条节省
+tok"卡片即此差值。
+
+---
+
 ## 使用：三个动作
 
 ### ① 打标注入（chat 请求里包住 tool_result）
