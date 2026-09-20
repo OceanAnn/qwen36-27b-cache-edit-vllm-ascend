@@ -35,6 +35,7 @@ echo "== serve 就绪: $HEALTH"
 # ---------- 2) 批量 A/B 测试 ----------
 echo "== 批量测试：DATA=$DATA KEEP_RECENT=$KEEP_RECENT GEN=$GEN OUT=$OUT"
 python3 -u real_scenario_test.py "$DATA" \
+    --base-url "http://localhost:$PORT" \
     --keep-recent "$KEEP_RECENT" --gen-tokens "$GEN" \
     --out-dir "$OUT" 2>&1 | tee "$OUT/run.log"
 st=${PIPESTATUS[0]}
