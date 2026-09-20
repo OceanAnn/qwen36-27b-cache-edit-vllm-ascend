@@ -119,20 +119,33 @@ def reply_text(r):
         return ""
 
 
+def sliding_deletions(visible_prev, visible_now, dropped, keep):
+    """滑窗策略：本轮可删的段（只能删上一轮已注册的）。
+
+    新到达的 tool_result 本轮还没注册进链（链是上一轮请求注册的），
+    不可删——否则 404。政策目标：本轮结束后存活数 ≤ keep。
+    """
+    registered = [t for t in visible_prev if t not in dropped]
+    arrivals = [t for t in visible_now if t not in visible_prev]
+    to_del, live_reg = [], list(registered)
+    while live_reg and len(live_reg) + len(arrivals) > keep:
+        to_del.append(live_reg.pop(0))
+    return to_del
+
+
 # ---------------- 回放 ----------------
 def replay(base, record, n_turns, keep, sliding, ck, tag):
-    """逐轮回放。sliding=True：每轮发送前若存活 TR > K，内联删最老的。
+    """逐轮回放。sliding=True：每轮按滑窗策略内联删除（仅删已注册段）。
     返回 (turns 指标列表, dropped 集合)。"""
     refs = record["_refs"]
     dropped, turns = set(), []
+    prev_upto = 0
     for i in range(1, n_turns + 1):
         upto = 2 * i - 1
-        visible = [tid for tid, idx in refs if idx < upto]
-        live = [t for t in visible if t not in dropped]
-        to_del = []
-        if sliding:
-            while len(live) > keep:
-                to_del.append(live.pop(0))
+        visible_now = [tid for tid, idx in refs if idx < upto]
+        visible_prev = [tid for tid, idx in refs if idx < prev_upto]
+        to_del = sliding_deletions(visible_prev, visible_now, dropped,
+                                   keep) if sliding else []
         msgs, labels = build_msgs(record, upto,
                                   drop_ids=dropped | set(to_del))
         edits = [{"type": "delete", "cache_reference": t}
@@ -144,33 +157,40 @@ def replay(base, record, n_turns, keep, sliding, ck, tag):
         if st != 200:
             ck and ck(f"{tag}t{i} HTTP {st}", False)
             turns.append({"err": st})
+            prev_upto = upto
             continue
         u = usage_of(r)
-        turn = {"turn": i, "prompt": u.get("prompt_tokens"),
-                "cached": u.get("cached_tokens") or 0,
-                "deleted": u.get("cache_deleted_input_tokens", 0),
-                "deleted_segs": len(to_del),
-                "surgery_ms": round(sum(d.get("surgery_ms", 0)
-                                        for d in u.get("deleted", [])), 1),
-                "s": dt}
-        turns.append(turn)
+        turns.append({"turn": i, "prompt": u.get("prompt_tokens"),
+                      "cached": u.get("cached_tokens") or 0,
+                      "deleted": u.get("cache_deleted_input_tokens", 0),
+                      "deleted_segs": len(to_del),
+                      "surgery_ms": round(sum(d.get("surgery_ms", 0)
+                                              for d in u.get("deleted", [])),
+                                          1),
+                      "s": dt})
         dropped |= set(to_del)
         if ck:
             ck(f"{tag}t{i} 200", True)
+        prev_upto = upto
     return turns, dropped
 
 
-def ask(base, record, upto, dropped, question, gen, labels_needed=True):
-    msgs, labels = build_msgs(record, upto, drop_ids=dropped)
+def ask(base, record, upto, dropped, question, gen, extra_dels=None):
+    """终态提问。extra_dels：滑窗在提问轮补删的段（并行到达场景的余量）。"""
+    drop_all = set(dropped) | set(extra_dels or [])
+    msgs, labels = build_msgs(record, upto, drop_ids=drop_all)
+    edits = [{"type": "delete", "cache_reference": t}
+             for t in (extra_dels or [])] or None
     st, r = chat(base, msgs + [{"role": "user", "content": question}],
-                 labels=labels or None, max_tokens=gen)
+                 labels=labels or None, edits=edits, max_tokens=gen)
     if st != 200:
         return {"err": st, "body": json.dumps(r, ensure_ascii=False)[:200]}
     u = usage_of(r)
     return {"reply": reply_text(r), "prompt": u.get("prompt_tokens"),
             "cached": u.get("cached_tokens") or 0,
             "recomputed": (u.get("prompt_tokens") or 0)
-            - (u.get("cached_tokens") or 0)}
+            - (u.get("cached_tokens") or 0),
+            "deleted": u.get("cache_deleted_input_tokens", 0)}
 
 
 # ---------------- 单文件 ----------------
@@ -213,9 +233,12 @@ def run_one(base, path, keep, gen):
     # ---- 臂 C：批删（A 的链上一次删完再问）----
     batch_drop = {tid for tid, _ in record["_refs"][:-keep]}
     c = ask(base, record, n_msgs, batch_drop, q, gen)
-    # ---- 臂 B：滑窗回放 + 提问 ----
+    # ---- 臂 B：滑窗回放 + 提问（含并行到达余量的补删）----
     turns_b, dropped_b = replay(base, record, n_turns, keep, True, ck, "B-")
-    b = ask(base, record, n_msgs, dropped_b, q, gen)
+    all_refs = [tid for tid, _ in record["_refs"]]
+    live_b = [t for t in all_refs if t not in dropped_b]
+    ask_dels = live_b[:-keep] if len(live_b) > keep else []
+    b = ask(base, record, n_msgs, dropped_b, q, gen, extra_dels=ask_dels)
     if "err" in b or errs:
         result["status"] = "error"
         result["error"] = f"{errs} {b.get('body', '')}"
@@ -226,6 +249,10 @@ def run_one(base, path, keep, gen):
 
     ra = sum(miss(t) for t in turns_a if "err" not in t)
     rb = sum(miss(t) for t in turns_b if "err" not in t)
+    sw_del = sum(t.get("deleted", 0) for t in turns_b if "err" not in t) \
+        + b.get("deleted", 0)
+    sw_segs = sum(t.get("deleted_segs", 0)
+                  for t in turns_b if "err" not in t) + len(ask_dels)
     result.update({
         "status": "ok",
         "arm_A": {**a, "replay_recompute": ra,
@@ -236,13 +263,12 @@ def run_one(base, path, keep, gen):
                   "replay_surgery_ms": sum(t.get("surgery_ms", 0)
                                            for t in turns_b
                                            if "err" not in t),
+                  "ask_deleted": b.get("deleted", 0),
                   "total_recompute": rb + b["recomputed"]},
         "arm_C": {**c, "total_recompute": ra + c.get("recomputed", 0)},
         "turns_A": turns_a, "turns_B": turns_b,
-        "sw_del_tokens": sum(t.get("deleted", 0)
-                             for t in turns_b if "err" not in t),
-        "sw_del_segs": sum(t.get("deleted_segs", 0)
-                           for t in turns_b if "err" not in t),
+        "sw_del_tokens": sw_del,
+        "sw_del_segs": sw_segs,
     })
     result["compare_AB"] = compare_answers(a["reply"], b["reply"])
     result["compare_AC"] = compare_answers(a["reply"], c.get("reply", ""))
