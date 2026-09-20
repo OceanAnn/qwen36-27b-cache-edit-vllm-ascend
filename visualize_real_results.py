@@ -48,6 +48,11 @@ th{background:#f0f2f7}
 .ans .box{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}
 .ans .hd{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}
 .hd-a{background:#5b7c99}.hd-b{background:#b0653a}
+.qbox{border:1px solid #d7dce8;border-left:4px solid #4a6cf7;background:#f4f6fd;
+      border-radius:8px;margin-top:10px;overflow:hidden}
+.qbox .qh{padding:5px 12px;font-size:12px;font-weight:600;color:#4a6cf7}
+.qbox pre{margin:0;padding:10px 12px;font-size:13px;line-height:1.6;
+          white-space:pre-wrap;word-break:break-word;background:#fff}
 .ans pre{margin:0;padding:12px;max-height:340px;overflow:auto;
          font-size:12.5px;line-height:1.55;white-space:pre-wrap;
          word-break:break-word;background:#fff}
@@ -142,6 +147,9 @@ def file_html(r, idx):
             f'</td></tr></table>')
         parts.append(bars_html(r))
         parts.append(
+            f'<div class="qbox"><div class="qh">提问（该轨迹的原始用户问题）'
+            f'</div><pre>{esc(r.get("question", ""))}</pre></div>')
+        parts.append(
             f'<div class="ans">'
             f'<div class="box"><div class="hd hd-a">A · 不删除的回答</div>'
             f'<pre>{esc(a["reply"])}</pre></div>'
@@ -158,11 +166,15 @@ def file_html(r, idx):
     elif a:
         parts.append(
             f'<div class="meta">A 基线已生成（prompt {a["prompt"]} / 命中 '
-            f'{a["cached"]}）；B 臂未执行</div>'
+            f'{a["cached"]}）；B 臂未执行</div>')
+        parts.append(
+            f'<div class="qbox"><div class="qh">提问（该轨迹的原始用户问题）'
+            f'</div><pre>{esc(r.get("question", ""))}</pre></div>')
+        parts.append(
             f'<div class="ans"><div class="box">'
             f'<div class="hd hd-a">A · 不删除的回答</div>'
             f'<pre>{esc(a["reply"])}</pre></div>'
-            f'<div class="box"><div class="hd hd-skip" '
+            f'<div class="box"><div class="hd" '
             f'style="background:#8a8fa3">B · 跳过</div>'
             f'<pre>{esc(r.get("reason") or "")}</pre></div></div>')
     parts.append("</div>")

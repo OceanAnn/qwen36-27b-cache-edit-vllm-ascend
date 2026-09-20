@@ -49,7 +49,7 @@ def run_one(base, path, keep_recent, gen_tokens, window):
         "records": len(records),
         "tool_results_total": plan["tool_results_total"],
         "keep_recent": keep_recent,
-        "question": q[:200],
+        "question": q,
         "deletable_count": len(plan["deletable_refs"]),
     }
     if not q:
