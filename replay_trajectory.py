@@ -2,6 +2,13 @@
 # -*- coding: utf-8 -*-
 """生产轨迹 → Cache Edit 服务回放工具（便携版，仅标准库）。
 
+⚠ 本文件现在是**库**：`load_records()`（伪 JSON 修复解析）、
+`_serialize_tool_result/_serialize_assistant/_tools_text`（消息序列化）
+被全部 serve 测试工具（precision_test_serve / real_scenario_test /
+sliding_window_test / test_agent_flow）引用。本文件自身的 CLI 回放功能
+面向**已移除的 standalone 服务**（vllm_service.py / recorded_reply），
+不再可用；serve 协议的逐轮回放对应工具是 sliding_window_test.py。
+
 输入：Claude 风格的生产轨迹 JSONL（每行一条完整请求/响应记录，messages 为
 到该轮为止的完整会话状态）。已知此类日志含未转义引号/裸反斜杠（伪 JSON），
 本工具内置上下文感知修复解析器。

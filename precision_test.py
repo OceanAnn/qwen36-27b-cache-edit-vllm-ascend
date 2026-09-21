@@ -2,6 +2,12 @@
 # -*- coding: utf-8 -*-
 """Cache Edit 精度测试：轨迹终态快照 + 删除/不删除双臂对照。
 
+⚠ 本文件现在是**库**：`assemble()`（轨迹→打标块组装）与 `compare_answers()`
+（tool_call 工具名/参数 或 文本相似度）被 precision_test_serve /
+real_scenario_test / sliding_window_test / test_agent_flow 引用。
+本文件自身的 CLI 面向**已移除的 standalone 服务**（vllm_service.py），
+不再可用；serve 协议的对应工具是 precision_test_serve.py。
+
 定位：删除哪些 tool_result 由客户端（agent）决定；本工具验证**推理侧**——
 "给定任意删除集合，删除后回答不劣化"。无客户端策略时用代用策略：
 保留最近 K 个 tool_result，其余全删（跨历史多段中段删除，最狠情形）。

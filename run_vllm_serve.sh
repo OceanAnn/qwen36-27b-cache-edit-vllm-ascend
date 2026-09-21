@@ -15,7 +15,6 @@ PORT=${VLLM_PORT:-8000}
 pkill -9 -f "VLLM::Worker" 2>/dev/null && echo "killed VLLM workers"
 pkill -9 -f "VLLM::EngineCore" 2>/dev/null && echo "killed VLLM engine core"
 pkill -9 -f "vllm.entrypoints.openai.api_server" 2>/dev/null && echo "killed old serve (module)"
-pkill -9 -f "vllm_service.py" 2>/dev/null && echo "killed old service"
 # vllm serve CLI 主进程（容器专用环境，模式足够特异）
 pkill -9 -f "vllm serve" 2>/dev/null && echo "killed old serve (cli)"
 sleep 3
@@ -30,7 +29,7 @@ done
 # ⚠ 共享机器：npu-smi 会列出其他容器的进程——只数**本容器**的 vLLM
 #   相关进程（bash 脚本/tail 不会误匹配），本容器干净后额外等 15s 给驱动
 for i in $(seq 1 36); do
-  N=$(ps aux | grep -E "spawn_main|resource_tracker|VLLM::|vllm\.entrypoints|vllm serve|vllm_service\.py" \
+  N=$(ps aux | grep -E "spawn_main|resource_tracker|VLLM::|vllm\.entrypoints|vllm serve" \
       | grep -v grep | wc -l)
   if [ "${N:-0}" = "0" ]; then
     sleep 15

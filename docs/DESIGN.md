@@ -74,14 +74,21 @@ fused 内核精确两个数量级（abs_max ~5×10⁻⁴ vs 0.0625）。
 
 ## 4. 系统架构（零源码修改的插件注入）
 
+> 运行形态：**标准 `vllm serve`**（EngineCore 恒为子进程）。下图"进程 0"在
+> serve 模式下对应 EngineCore 子进程，API 进程通过 ZMQ 命令通道下达手术指令
+> （`cache_edit_plugin/serving.py`，端口 `CACHE_EDIT_RPC_PORT`，默认 25890）。
+> 原图所示的 in-process 服务（vllm_service.py +
+> `VLLM_ENABLE_V1_MULTIPROCESSING=0`）**已移除**，仅引擎级 e2e 测试
+> （test_surgery_e2e*.py，离线 LLM()）仍使用该直连形态验证手术机制。
+
 ```
-┌─ 进程 0（engine core 进程内，VLLM_ENABLE_V1_MULTIPROCESSING=0）────────┐
-│ vllm_service.py (FastAPI)                                              │
-│   └─ LLM → llm_engine.engine_core → scheduler.kv_cache_manager / block_pool │
-│        SurgeryPlanner（cache_edit_plugin/surgery_planner.py）          │
-│          · chain_hashes(ids)：request_block_hasher + SimpleNamespace 垫片 │
-│          · delete_span(...)：压缩流哈希链 → 块分配 → 行级手术计划        │
-│          · 哈希注册（block_hash + map.insert + free_blocks）→ 可逐出    │
+┌─ EngineCore 子进程（vllm serve）───────────────────────────────────────┐
+│ scheduler.kv_cache_manager / block_pool                                │
+│   SurgeryPlanner（cache_edit_plugin/surgery_planner.py）                │
+│     · chain_hashes(ids)：request_block_hasher + SimpleNamespace 垫片    │
+│     · delete_span(...)：压缩流哈希链 → 块分配 → 行级手术计划             │
+│     · 哈希注册（block_hash + map.insert + free_blocks）→ 可逐出          │
+│   ZMQ REP 命令通道（probe/delete_span/inspect/uncache，引擎空闲时执行）  │
 └──────────────┬─────────────────────────────────────────────────────────┘
                │ executor.collective_rpc("cache_edit_surgery", spec)
                │ （vLLM 通用 RPC 派发，multiproc_executor.py:978）
@@ -93,19 +100,22 @@ fused 内核精确两个数量级（abs_max ~5×10⁻⁴ vs 0.0625）。
 │  · GDN conv/ssm 槽拷贝     │            │            │                │
 │  · snapshot/compare（审计） │            │            │                │
 └────────────────────────────┴────────────┴────────────┴────────────────┘
+
+┌─ API 进程（vllm serve 主进程）─────────────────────────────────────────┐
+│ serving.py：build_app 包装 → /v1/cache_edits、/v1/cache/inspect、      │
+│ /v1/cache/verify、/v1/cache/edit/health 路由 + chat 中间件             │
+│ （cache_labels/cache_edits 扩展字段、无状态链注册表 LRU-4、             │
+│ RequestOutput.num_cached_tokens 计量）→ ZMQ REQ 发手术指令              │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
 **插件加载**：`pyproject.toml` 声明 `vllm.general_plugins` entry point
-（`cache_edit_plugin:register`）；vLLM 启动时在**所有进程**（engine core +
-4 个 spawn worker）执行 `register()`，给 `NPUWorker` 类打方法补丁
-（`cache_edit_probe / cache_edit_surgery / cache_edit_snapshot / ...`）。
-环境变量 `CACHE_EDIT_PLUGIN=1` 为总开关。
-
-**进程模型**：`VLLM_ENABLE_V1_MULTIPROCESSING=0` 使 engine core 与服务同进程
-（planner 可直连 `block_pool`），worker 仍为 4 个 spawn 子进程
-（`VLLM_WORKER_MULTIPROC_METHOD=spawn`，NPU 要求）。
-⚠ 服务模块的引擎构造必须在 `if __name__ == "__main__"` 守卫内——spawn 的
-worker 会 re-import 主模块。
+（`cache_edit_plugin:register`）；vLLM 启动时在**所有进程**（API 进程 +
+EngineCore + 4 个 spawn worker）执行 `register()`。API 侧补丁
+`vllm.entrypoints.openai.api_server.build_app`（含 `__main__` 直跑兜底）；
+EngineCore 侧钩 `get_supported_tasks`（post-init，起 ZMQ 监听）；worker 侧
+给 `NPUWorker` 类打方法补丁（`cache_edit_probe / cache_edit_surgery /
+cache_edit_snapshot / ...`）。环境变量 `CACHE_EDIT_PLUGIN=1` 为总开关。
 
 ## 5. 手术算法（delete_span）
 
@@ -178,12 +188,14 @@ R(−Δ₁)·R(−Δ₂) 数学成立；每段独立回执。
 | K 对账（浅层）| 前缀 max\|ΔK\|=0.11 / bad **0**（拷贝精确）；后缀（旋转）bad **0.4%**（bf16 地板）；V 全 0 |
 | 生成 vs 全量重算 | 49/96 token 一致，**分叉点与平台基线（D0 vs D1）完全相同**——手术路径 ≡ 确定性重跑 |
 
-**服务级**（test_vllm_service.py）：**22 PASS / 0 FAIL**
-（API 契约 6、功能场景 8、inspect/多段/W 窗口 4、并发/竞态 3、健康 1；
+**服务级**（原 standalone 套件 test_vllm_service.py，22 PASS / 0 FAIL，工具
+已随 standalone 服务移除，结论由 serve 模式套件继承）：
+API 契约 6、功能场景 8、inspect/多段/W 窗口 4、并发/竞态 3、健康 1；
 亮点：删中段 3391 tok 下轮命中 3072+/重算 <50%；verify A/B **96/96 token
-逐位一致**；W 窗口 skip=1 注入其余块；并发 chat+delete 竞态无损坏）。
+逐位一致**；W 窗口 skip=1 注入其余块；并发 chat+delete 竞态无损坏。
 
-**性能**（test_perf_vllm.py，会话 10.8K tok 删中段 3311 tok，同删除双策略）：
+**性能**（原 standalone 路径 test_perf_vllm.py，会话 10.8K tok 删中段
+3311 tok，同删除双策略；机制结论仍适用）：
 
 | 指标 | AMORTIZE (W=0) | EXACT (W=99) |
 |---|---|---|
