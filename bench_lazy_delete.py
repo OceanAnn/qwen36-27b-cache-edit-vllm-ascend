@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from replay_trajectory import (  # noqa: E402
     _serialize_assistant, _serialize_tool_result, _tools_text, load_records)
 
-BASE = "http://localhost:8000"
+BASE = f"http://localhost:{os.environ.get('BENCH_PORT', '8000')}"
 HONEST = ["不知道", "无法", "没有相关", "未提供", "缺少", "无法确定",
           "没有数据", "未获取", "无法获取", "暂无"]
 LOOKUP = ["查看", "提取", "返回结果", "回顾", "查询", "需要从", "读取"]
