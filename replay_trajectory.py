@@ -17,16 +17,7 @@ sliding_window_test / test_agent_flow）引用。本文件自身的 CLI 回放�
 → tool_result（可选大文本块）打 cache_reference → 按删除策略内联删除 →
 逐轮回放（recorded_reply 灌录，测前缀命中）→ 指标报告 + 可选质量探针。
 
-用法示例：
-  # 基线（只测前缀缓存，不删除）
-  python3 replay_trajectory.py traj/*.jsonl --out report_base.json
-
-  # 删除策略 age:3（段注入 3 轮后删）+ 大文本块也打标 + 末尾质量探针
-  python3 replay_trajectory.py traj/*.jsonl --delete-policy age:3 \
-      --label-text-over 3000 --probe --out report_del.json
-
-  # 只验证解析/转换（不调服务）
-  python3 replay_trajectory.py traj/*.jsonl --dry-run
+直接执行本文件将得到库入口提示（退出码 2，无网络请求）。
 """
 import argparse
 import glob
@@ -373,191 +364,17 @@ class DeletePolicy:
 
 
 # ---------------- 回放主流程 ----------------
-def replay_file(cli, path, args, policy):
-    records = load_records(path)
-    if not records:
-        return None
-    turns, warnings = build_turns(records, label_text_over=args.label_text_over)
-    if args.max_turns:
-        turns = turns[:args.max_turns]
-
-    sys_txt = initial_system(records)
-    st, _ = cli.call("/v1/session/reset", {"system": sys_txt})
-    if st != 200:
-        raise SystemExit(f"reset failed: {st}")
-
-    declared = {}          # ref -> 注入轮次
-    session_tokens = 0
-    rows = []
-    agg = {"prompt": 0, "cached": 0, "recomputed": 0, "deleted": 0,
-           "surgery_ms": 0.0, "prod_input": 0}
-    probe_q = None
-
-    for t in turns:
-        content = []
-        due = policy.due(t["record"], declared, session_tokens)
-        if due:
-            edit = {"type": "edit",
-                    "edits": [{"type": "delete", "cache_reference": r}
-                              for r in due]}
-            if args.window:
-                edit["window_blocks"] = args.window
-            content.append(edit)
-        content += t["blocks"]
-        for b in t["blocks"]:
-            if b["type"] == "cache_reference":
-                declared[b["cache_reference"]] = t["record"]
-        # 探针问题：第 0 轮最后一个 text 块（真实用户请求）
-        if t["record"] == 0:
-            texts = [b["content"] for b in t["blocks"]
-                     if b["type"] == "text" and b.get("content")]
-            probe_q = texts[-1] if texts else None
-
-        st, r = cli.call("/v1/chat", {
-            "content": content, "max_tokens": 1,
-            "recorded_reply": t["recorded_reply"]})
-        if st != 200:
-            print(f"  [error] turn {t['record']}: HTTP {st} "
-                  f"{json.dumps(r, ensure_ascii=False)[:200]}", file=sys.stderr)
-            break
-        for d in r.get("deleted", []):
-            declared.pop(d["cache_reference"], None)
-        session_tokens = r["total_tokens"]
-        row = {
-            "turn": t["record"],
-            "prompt_tokens": r["prompt_tokens"],
-            "cached_tokens": r["cached_tokens"],
-            "hit_pct": round(100 * r["cached_tokens"] /
-                             max(1, r["prompt_tokens"]), 1),
-            "recomputed_tokens": r["recomputed_tokens"],
-            "new_refs": [b["cache_reference"] for b in t["blocks"]
-                         if b["type"] == "cache_reference"],
-            "deleted_refs": [d["cache_reference"] for d in r.get("deleted", [])],
-            "deleted_tokens": r.get("cache_deleted_input_tokens", 0),
-            "surgery_ms": round(sum(d["surgery_ms"] for d in r.get("deleted", [])), 1),
-            "total_tokens": r["total_tokens"],
-            "prod_input_tokens": t["production_input_tokens"],
-        }
-        rows.append(row)
-        agg["prompt"] += row["prompt_tokens"]
-        agg["cached"] += row["cached_tokens"]
-        agg["recomputed"] += row["recomputed_tokens"]
-        agg["deleted"] += row["deleted_tokens"]
-        agg["surgery_ms"] += row["surgery_ms"]
-        agg["prod_input"] += t["production_input_tokens"] or 0
-        print(f"  turn {row['turn']:>3}: prompt={row['prompt_tokens']:>6} "
-              f"cached={row['cached_tokens']:>6} ({row['hit_pct']:>5}%) "
-              f"recomputed={row['recomputed_tokens']:>6} "
-              f"deleted={row['deleted_tokens']:>5} "
-              f"session={row['total_tokens']:>6}"
-              f"  (prod {row['prod_input_tokens'] or '-'})", flush=True)
-
-    result = {
-        "file": os.path.basename(path),
-        "records": len(records),
-        "turns_replayed": len(rows),
-        "warnings": warnings,
-        "rows": rows,
-        "aggregate": {**agg,
-                      "hit_pct": round(100 * agg["cached"] /
-                                       max(1, agg["prompt"]), 1)},
-    }
-
-    if args.probe and probe_q:
-        st, r = cli.call("/v1/chat", {"content": probe_q,
-                                      "max_tokens": args.probe_tokens})
-        if st == 200:
-            result["probe"] = {
-                "question": probe_q,
-                "answer": r["reply"],
-                "cached_tokens": r["cached_tokens"],
-                "prompt_tokens": r["prompt_tokens"],
-            }
-            print(f"  probe: Q={probe_q[:40]!r} cached={r['cached_tokens']}"
-                  f"/{r['prompt_tokens']}\n  A={r['reply'][:120]!r}", flush=True)
-        else:
-            result["probe"] = {"error": f"HTTP {st}"}
-    return result
-
-
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="+", help="轨迹 jsonl 文件或目录")
-    ap.add_argument("--base-url", default="http://localhost:8000")
-    ap.add_argument("--delete-policy", default="none",
-                    help="none | age:N（注入 N 轮后删）| size:TOKENS（超阈值删最老）")
-    ap.add_argument("--window", type=int, default=0, help="W 窗口块数")
-    ap.add_argument("--label-text-over", type=int, default=0,
-                    help="超过 N 字符的 text 块也打 cache_reference 标（默认关）")
-    ap.add_argument("--probe", action="store_true", help="回放后重问原问题（真生成）")
-    ap.add_argument("--probe-tokens", type=int, default=512)
-    ap.add_argument("--max-turns", type=int, default=0)
-    ap.add_argument("--dry-run", action="store_true", help="只解析/转换，不调服务")
-    ap.add_argument("--out", default="", help="报告输出 JSON 路径")
-    args = ap.parse_args()
-
-    paths = []
-    for p in args.files:
-        if os.path.isdir(p):
-            paths += sorted(glob.glob(os.path.join(p, "*.jsonl"))) + \
-                     sorted(glob.glob(os.path.join(p, "*.json")))
-        else:
-            paths.append(p)
-
-    policy = DeletePolicy(args.delete_policy)
-
-    if args.dry_run:
-        for p in paths:
-            records = load_records(p)
-            turns, warnings = build_turns(records,
-                                          label_text_over=args.label_text_over)
-            print(f"== {os.path.basename(p)}: {len(records)} records, "
-                  f"{len(turns)} turns")
-            for w in warnings:
-                print(f"  [warn] {w}")
-            sys_txt = initial_system(records)
-            print(f"  system: {len(sys_txt)} chars")
-            for t in turns[:6]:
-                kinds = "+".join(b["type"] for b in t["blocks"])
-                refs = [b["cache_reference"] for b in t["blocks"]
-                        if b["type"] == "cache_reference"]
-                print(f"  turn {t['record']}: blocks[{kinds}] refs={refs} "
-                      f"reply={t['recorded_reply'][:50]!r}")
-            if len(turns) > 6:
-                print(f"  ... ({len(turns) - 6} more turns)")
-        return
-
-    cli = Client(args.base_url)
-    results = []
-    for p in paths:
-        print(f"== replay {os.path.basename(p)} "
-              f"(policy={args.delete_policy}, window={args.window})", flush=True)
-        r = replay_file(cli, p, args, policy)
-        if r:
-            results.append(r)
-            print(f"   aggregate: prompt={r['aggregate']['prompt']} "
-                  f"cached={r['aggregate']['cached']} "
-                  f"({r['aggregate']['hit_pct']}%) "
-                  f"recomputed={r['aggregate']['recomputed']} "
-                  f"deleted={r['aggregate']['deleted']} "
-                  f"surgery={r['aggregate']['surgery_ms']:.0f}ms", flush=True)
-
-    if args.out and results:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(results, fh, ensure_ascii=False, indent=1)
-        print(f"report -> {args.out}")
-    # 汇总
-    if results:
-        tot = {k: sum(r["aggregate"][k] for r in results)
-               for k in ("prompt", "cached", "recomputed", "deleted",
-                         "surgery_ms", "prod_input")}
-        print(f"\nTOTAL({len(results)} files): prompt={tot['prompt']} "
-              f"cached={tot['cached']} "
-              f"({round(100 * tot['cached'] / max(1, tot['prompt']), 1)}%) "
-              f"recomputed={tot['recomputed']} deleted={tot['deleted']} "
-              f"surgery={tot['surgery_ms']:.0f}ms")
+    """CLI 已随 standalone 服务移除——本文件仅为库（见模块 docstring）。"""
+    print("本文件现为库入口：CLI 已随 standalone 服务（vllm_service.py）移除，"
+          "不发起任何网络请求。\n"
+          "serve 协议对应工具：sliding_window_test.py / real_scenario_test.py"
+          " / test_agent_flow.py / bench_lazy_delete.py",
+          file=sys.stderr)
+    sys.exit(2)
 
 
+if __name__ == "__main__":
+    main()
 if __name__ == "__main__":
     main()

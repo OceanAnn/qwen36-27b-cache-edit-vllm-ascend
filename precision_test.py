@@ -25,9 +25,7 @@ real_scenario_test / sliding_window_test / test_agent_flow 引用。
   5. 对比 A/B：回答含 <tool_call> 则比工具名+参数（客观判据）；
      纯文本则并排存档 + difflib 相似度。生产录制答案作参考。
 
-用法：
-  python3 precision_test.py traj_dir/ --keep-recent 5 --out-dir results
-  python3 precision_test.py traj_dir/ --dry-run          # 只解析组装，不调服务
+直接执行本文件将得到库入口提示（退出码 2，无网络请求）。
 """
 import argparse
 import difflib
@@ -191,233 +189,17 @@ def assemble(record, keep_recent, reask=False, delete_count=None):
             "ref_answer": ref_answer}
 
 
-def run_file(cli, path, keep_recent, gen_tokens, window, reask=False,
-             delete_count=None):
-    records = load_records(path)
-    if not records:
-        return {"file": os.path.basename(path), "status": "empty"}
-    last = records[-1]
-    plan = assemble(last, keep_recent, reask=reask, delete_count=delete_count)
-    result = {"file": os.path.basename(path),
-              "records": len(records),
-              "mode": "reask" if reask else "final-turn",
-              "delete_count": delete_count,
-              "tool_results_total": plan["tool_results_total"]}
-    # 可删数为 0 → 跳过（轨迹太短，删除不触发）
-    if not plan["deletable_refs"]:
-        result["status"] = "skipped"
-        result["reason"] = (f"无可删 tool_result（全轨迹共 "
-                            f"{plan['tool_results_total']} 个，keep_recent="
-                            f"{keep_recent}；需历史内出现超过保留数的 "
-                            f"tool_result 才会触发删除）")
-        return result
-    result["status"] = "ok"
-    result["deletable_refs"] = plan["deletable_refs"]
-
-    def inject():
-        cli.call("/v1/session/reset", {"system": plan["system"]})
-        if plan["history"]:
-            st, r = cli.call("/v1/chat", {
-                "content": plan["history"], "max_tokens": 1,
-                "recorded_reply": plan["recorded"]})
-            if st != 200:
-                raise RuntimeError(f"inject failed: {st} "
-                                   f"{json.dumps(r, ensure_ascii=False)[:200]}")
-            return r
-        return {}
-
-    # ---- 臂 A：不删除 ----
-    inj_a = inject()
-    st, ra = cli.call("/v1/chat", {"content": plan["question"],
-                                   "max_tokens": gen_tokens})
-    if st != 200:
-        result["status"] = "error"
-        result["error"] = f"arm A: HTTP {st} {json.dumps(ra, ensure_ascii=False)[:200]}"
-        return result
-    result["arm_A"] = {"reply": ra["reply"], "cached": ra["cached_tokens"],
-                       "prompt": ra["prompt_tokens"],
-                       "session": ra["total_tokens"],
-                       "inject_cached": inj_a.get("cached_tokens")}
-    # ---- 臂 B：删除 ----
-    inj_b = inject()
-    content = [{"type": "edit",
-                "edits": [{"type": "delete", "cache_reference": r_}
-                          for r_ in plan["deletable_refs"]]}]
-    if window:
-        content[0]["window_blocks"] = window
-    content += plan["question"]
-    st, rb = cli.call("/v1/chat", {"content": content,
-                                   "max_tokens": gen_tokens})
-    if st != 200:
-        result["status"] = "error"
-        result["error"] = f"arm B: HTTP {st} {json.dumps(rb, ensure_ascii=False)[:300]}"
-        return result
-    result["arm_B"] = {"reply": rb["reply"], "cached": rb["cached_tokens"],
-                       "prompt": rb["prompt_tokens"],
-                       "session": rb["total_tokens"],
-                       "inject_cached": inj_b.get("cached_tokens"),
-                       "deleted_tokens": rb.get("cache_deleted_input_tokens", 0),
-                       "deleted": rb.get("deleted", []),
-                       "surgery_ms": round(sum(d["surgery_ms"]
-                                               for d in rb.get("deleted", [])), 1)}
-    # ---- 对比 ----
-    result["compare"] = compare_answers(result["arm_A"]["reply"],
-                                        result["arm_B"]["reply"])
-    result["ref_compare"] = {  # 与生产录制答案的参考对比（信息性）
-        "A_vs_prod": compare_answers(result["arm_A"]["reply"],
-                                     plan["ref_answer"]),
-        "B_vs_prod": compare_answers(result["arm_B"]["reply"],
-                                     plan["ref_answer"]),
-    }
-    return result
-
-
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="+", help="轨迹 jsonl 文件或目录")
-    ap.add_argument("--base-url", default="http://localhost:8000")
-    ap.add_argument("--keep-recent", type=int, default=5,
-                    help="保留最近 K 个 tool_result（代用策略），其余删")
-    ap.add_argument("--delete-count", type=int, default=None,
-                    help="精确删最老 K 个 tool_result（优先于 keep-recent）")
-    ap.add_argument("--reask", action="store_true",
-                    help="重问模式：全部消息入缓存（含最终消息的 tool_result，"
-                         "全部可删），用原始用户问题做测试问题。"
-                         "适合单记录终态文件")
-    ap.add_argument("--gen-tokens", type=int, default=512)
-    ap.add_argument("--window", type=int, default=0, help="W 窗口（默认 0=纯 AMORTIZE）")
-    ap.add_argument("--max-files", type=int, default=0)
-    ap.add_argument("--out-dir", default="results")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="只解析/组装，不调服务")
-    args = ap.parse_args()
-
-    paths = []
-    for p in args.files:
-        if os.path.isdir(p):
-            paths += sorted(glob.glob(os.path.join(p, "*.jsonl"))) + \
-                     sorted(glob.glob(os.path.join(p, "*.json")))
-        else:
-            paths.append(p)
-    if args.max_files:
-        paths = paths[:args.max_files]
-
-    if args.dry_run:
-        for p in paths:
-            records = load_records(p)
-            if not records:
-                print(f"== {os.path.basename(p)}: 空文件")
-                continue
-            plan = assemble(records[-1], args.keep_recent, reask=args.reask,
-                            delete_count=args.delete_count)
-            hchars = sum(len(b.get("content") or "") for b in plan["history"])
-            qchars = sum(len(b.get("content") or "") for b in plan["question"])
-            nlab = sum(1 for b in plan["history"]
-                       if b["type"] == "cache_reference")
-            print(f"== {os.path.basename(p)}: {len(records)} records, "
-                  f"mode={'reask' if args.reask else 'final-turn'}, "
-                  f"system {len(plan['system'])}c, 历史 {hchars}c "
-                  f"(打标块 {nlab}), 问题 {qchars}c")
-            if plan["deletable_refs"]:
-                print(f"   待删 ({len(plan['deletable_refs'])}): "
-                      f"{plan['deletable_refs'][:8]}"
-                      f"{'...' if len(plan['deletable_refs']) > 8 else ''}")
-            else:
-                print(f"   [跳过] 历史内无可删 tool_result "
-                      f"(全轨迹共 {plan['tool_results_total']} 个)")
-        return
-
-    cli = Client(args.base_url)
-    st, _ = cli.call("/v1/session")
-    if st != 200:
-        raise SystemExit(f"service not reachable at {args.base_url} "
-                         f"(先运行 run_precision_service.sh)")
-
-    os.makedirs(args.out_dir, exist_ok=True)
-    results, t0 = [], time.time()
-    for p in paths:
-        print(f"== {os.path.basename(p)}", flush=True)
-        try:
-            r = run_file(cli, p, args.keep_recent, args.gen_tokens,
-                         args.window, reask=args.reask,
-                         delete_count=args.delete_count)
-        except Exception as e:
-            r = {"file": os.path.basename(p), "status": "error",
-                 "error": repr(e)}
-        results.append(r)
-        if r["status"] == "ok":
-            c = r["compare"]
-            verdict = (f"tool_match={c['names_match']}/{c['args_match']}"
-                       if c["kind"] == "tool_call"
-                       else f"text_sim={c['similarity']}")
-            print(f"   [{verdict}] deleted={r['arm_B']['deleted_tokens']}tok "
-                  f"surgery={r['arm_B']['surgery_ms']}ms "
-                  f"B_cached={r['arm_B']['cached']}/{r['arm_B']['prompt']}",
-                  flush=True)
-            print(f"   A: {r['arm_A']['reply'][:90]!r}", flush=True)
-            print(f"   B: {r['arm_B']['reply'][:90]!r}", flush=True)
-        else:
-            print(f"   [{r['status']}] {r.get('reason') or r.get('error', '')}",
-                  flush=True)
-
-    # ---- 汇总 ----
-    ok = [r for r in results if r["status"] == "ok"]
-    tool_cases = [r for r in ok if r["compare"]["kind"] == "tool_call"]
-    text_cases = [r for r in ok if r["compare"]["kind"] == "text"]
-    summary = {
-        "base_url": args.base_url,
-        "keep_recent": args.keep_recent,
-        "window": args.window,
-        "gen_tokens": args.gen_tokens,
-        "files_total": len(results),
-        "files_ok": len(ok),
-        "files_skipped": sum(1 for r in results if r["status"] == "skipped"),
-        "files_error": sum(1 for r in results if r["status"] == "error"),
-        "tool_call_cases": len(tool_cases),
-        "tool_names_match": sum(1 for r in tool_cases
-                                if r["compare"]["names_match"]),
-        "tool_args_match": sum(1 for r in tool_cases
-                               if r["compare"]["args_match"]),
-        "text_cases": len(text_cases),
-        "text_similarity_avg": round(sum(r["compare"]["similarity"]
-                                         for r in text_cases) /
-                                      max(1, len(text_cases)), 3),
-        "deleted_tokens_total": sum(r["arm_B"]["deleted_tokens"] for r in ok),
-        "surgery_ms_total": round(sum(r["arm_B"]["surgery_ms"] for r in ok), 1),
-        "elapsed_s": round(time.time() - t0, 1),
-    }
-    report = {"summary": summary, "results": results,
-              "args": {k: v for k, v in vars(args).items() if k != "files"}}
-    rp = os.path.join(args.out_dir, "precision_report.json")
-    with open(rp, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, ensure_ascii=False, indent=1)
-
-    lines = [
-        "=" * 60,
-        "Cache Edit 精度测试汇总",
-        f"  文件: {summary['files_total']} (ok {summary['files_ok']}, "
-        f"跳过 {summary['files_skipped']}, 错误 {summary['files_error']})",
-        f"  tool_call 判据: {summary['tool_call_cases']} 例, "
-        f"工具名一致 {summary['tool_names_match']}, "
-        f"参数一致 {summary['tool_args_match']}",
-        f"  文本判据: {summary['text_cases']} 例, "
-        f"平均相似度 {summary['text_similarity_avg']}",
-        f"  删除合计: {summary['deleted_tokens_total']} token, "
-        f"手术合计 {summary['surgery_ms_total']}ms",
-        f"  耗时: {summary['elapsed_s']}s",
-        f"  报告: {rp}",
-        "=" * 60,
-    ]
-    txt = "\n".join(lines)
-    print(txt)
-    with open(os.path.join(args.out_dir, "precision_summary.txt"), "w",
-              encoding="utf-8") as fh:
-        fh.write(txt + "\n\n" + "\n".join(
-            f"{r['file']}: {r['status']}" +
-            (f" | {r['compare']}" if r["status"] == "ok" else
-             f" | {r.get('reason') or r.get('error', '')}") for r in results))
+    """CLI 已随 standalone 服务移除——本文件仅为库（见模块 docstring）。"""
+    print("本文件现为库入口：CLI 已随 standalone 服务（vllm_service.py）移除，"
+          "不发起任何网络请求。\n"
+          "serve 协议对应工具：precision_test_serve.py（--dry-run 可用）"
+          " / real_scenario_test.py / sliding_window_test.py",
+          file=sys.stderr)
+    sys.exit(2)
 
 
+if __name__ == "__main__":
+    main()
 if __name__ == "__main__":
     main()

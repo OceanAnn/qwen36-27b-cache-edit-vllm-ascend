@@ -35,6 +35,7 @@ import uuid
 
 from . import compat
 from .session_state import SessionRegistry
+from .textutil import find_occurrence, shift_span, span_from_offsets
 
 _ENABLED = os.environ.get("CACHE_EDIT_PLUGIN") == "1"
 _RPC_PORT = int(os.environ.get("CACHE_EDIT_RPC_PORT", "25890"))
@@ -154,11 +155,20 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     ci = next(iter(resolved.values()))[0]
     chain_ids = chains[ci]["ids"]
 
+    # span 预校验（planner SpanError 的 HTTP 侧第一道防线 → 400）：
+    # v1 不支持删除从 prompt 首 token 开始的段（A=0），逆序/越界同拒
+    for r in refs:
+        _, A, B = resolved[r]
+        if not 0 < A < B <= len(chain_ids):
+            raise ValueError(
+                f"invalid span for {r!r}: ({A}, {B}) 需要 0 < A < B <= "
+                f"{len(chain_ids)}（v1 不支持从 prompt 首 token 开始删除）")
+
     # ---- 懒删除：入队不手术，达阈值自动 flush（独立端点专用）----
     if defer and window_blocks == 0:
         ch = chains[ci]
         _REGISTRY.enqueue_pending(sid, [
-            {"ref": r, "chain_ts": ch["ts"],
+            {"ref": r, "chain_cid": ch["cid"],
              "A": resolved[r][1], "B": resolved[r][2]} for r in refs])
         for r in refs:
             _REGISTRY.remove_label(sid, r)
@@ -186,12 +196,12 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
         if compact:
             ch["ids"] = list(compact)
             for ref2, (a2, b2) in list(ch["labels"].items()):
-                s = _shift_span(a2, b2, spans)
+                s = shift_span(a2, b2, spans)
                 if s is None:
                     ch["labels"].pop(ref2, None)
                 else:
                     ch["labels"][ref2] = s
-            _REGISTRY.shift_pending(sid, ch["ts"], spans)  # 懒队列坐标平移
+            _REGISTRY.shift_pending(sid, ch["cid"], spans)  # 懒队列坐标平移
         if (repair_tail and window_blocks == 0 and compact
                 and rec.get("cached_full_blocks", 0)
                 < rec.get("compact_full_blocks", 0)):
@@ -202,7 +212,13 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
             deleted.append({"cache_reference": r, "tokens": B - A,
                             "surgery_ms": rec.get("surgery_ms", 0.0),
                             "blocks_injected": rec.get("blocks_injected", 0),
-                            "blocks_skipped": 0})
+                            "blocks_skipped": 0,
+                            "verify_checked_rows":
+                                rec.get("verify_checked_rows", 0),
+                            "verify_mismatch":
+                                rec.get("verify_mismatch", 0),
+                            "verify_coverage":
+                                rec.get("verify_coverage", "unavailable")})
             _REGISTRY.remove_label(sid, r)
             _REGISTRY.mark_deleted(sid, r)
         _REGISTRY.persist(sid)
@@ -227,7 +243,7 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                 elif b2 > A:
                     ch["labels"].pop(ref2, None)
             chain_ids = ch["ids"]
-            _REGISTRY.shift_pending(sid, ch["ts"], [(A, B)])  # 懒队列坐标平移
+            _REGISTRY.shift_pending(sid, ch["cid"], [(A, B)])  # 懒队列坐标平移
         if window_blocks > 0 and skipped > 0 and compact:
             bs = await _get_bs()
             end = min((A // bs + window_blocks) * bs, len(compact))
@@ -240,7 +256,13 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
         deleted.append({"cache_reference": r, "tokens": B - A,
                         "surgery_ms": rec.get("surgery_ms", 0.0),
                         "blocks_injected": rec.get("blocks_injected", 0),
-                        "blocks_skipped": skipped})
+                        "blocks_skipped": skipped,
+                        "verify_checked_rows":
+                            rec.get("verify_checked_rows", 0),
+                        "verify_mismatch":
+                            rec.get("verify_mismatch", 0),
+                        "verify_coverage":
+                            rec.get("verify_coverage", "unavailable")})
         _REGISTRY.remove_label(sid, r)
         _REGISTRY.mark_deleted(sid, r)
     _REGISTRY.persist(sid)
@@ -257,9 +279,9 @@ async def _flush_pending(sid):
     deleted, errors = [], []
     groups = {}
     for p in pend:
-        groups.setdefault(p["chain_ts"], []).append(p)
-    for cts, items in groups.items():
-        ch = _REGISTRY.chain_by_ts(sid, cts)
+        groups.setdefault(p["chain_cid"], []).append(p)
+    for cid, items in groups.items():
+        ch = _REGISTRY.chain_by_id(sid, cid)
         if ch is None:
             for p in items:  # 链已被会话内 LRU 淘汰，安全跳过
                 errors.append({"cache_reference": p["ref"],
@@ -275,7 +297,7 @@ async def _flush_pending(sid):
             if compact:
                 ch["ids"] = list(compact)
                 for ref2, (a2, b2) in list(ch["labels"].items()):
-                    s = _shift_span(a2, b2, spans)
+                    s = shift_span(a2, b2, spans)
                     if s is None:
                         ch["labels"].pop(ref2, None)
                     else:
@@ -288,7 +310,13 @@ async def _flush_pending(sid):
                                 "tokens": p["B"] - p["A"],
                                 "surgery_ms": rec.get("surgery_ms", 0.0),
                                 "blocks_injected": rec.get("blocks_injected", 0),
-                                "blocks_skipped": 0})
+                                "blocks_skipped": 0,
+                                "verify_checked_rows":
+                                    rec.get("verify_checked_rows", 0),
+                                "verify_mismatch":
+                                    rec.get("verify_mismatch", 0),
+                                "verify_coverage":
+                                    rec.get("verify_coverage", "unavailable")})
         except Exception as e:
             for p in items:
                 errors.append({"cache_reference": p["ref"],
@@ -322,43 +350,96 @@ def _get_engine_client(request=None):
 
 
 # ---------------- chat 扩展流程 ----------------
-def _find_occurrence(text, content, n):
-    """content 第 n 次出现（1-based）的起始下标；不足返回 -1。"""
-    pos = -1
-    for _ in range(n):
-        pos = text.find(content, pos + 1)
-        if pos < 0:
-            return -1
-    return pos
+# 采样参数透传开关：0 = 回退旧版行为（仅 temperature/max_tokens，其余忽略）
+_PASSTHROUGH_SAMPLING = os.environ.get(
+    "CACHE_EDIT_PASSTHROUGH_SAMPLING", "1") == "1"
 
 
-def _shift_span(a, b, spans):
-    """删除 spans（升序 [(A,B),...]）后，标签 span (a,b) 的新坐标。
+def _sampling_kwargs(body):
+    """打标请求采样参数 → SamplingParams kwargs（白名单透传）。
 
-    完全落入被删段或跨删除边界 → None（该标签作废）；否则按 a 之前的
-    累计删除量左移。
+    body 未携带的字段不进 kwargs（用引擎默认，与原生请求一致）；
+    非法值返回 (None, errmsg) → 400。白名单见 README 协议规则。
+    CACHE_EDIT_PASSTHROUGH_SAMPLING=0 时回退 v1 行为
+    （仅 temperature/max_tokens）。
     """
-    for A, B in spans:
-        if a < B and b > A:
-            return None
-    before = sum(B - A for A, B in spans if B <= a)
-    return (a - before, b - before)
+    kw = {}
+    v, e = _parse_float(body.get("temperature"), "temperature", default=0.0)
+    if e:
+        return None, e
+    kw["temperature"] = v
+    v, e = _parse_int(body.get("max_tokens"), "max_tokens", minimum=1)
+    if e:
+        return None, e
+    if v is not None:
+        kw["max_tokens"] = v
+    if not _PASSTHROUGH_SAMPLING:
+        return kw, None
+    for k, lo, hi in (("top_p", 0.0, 1.0), ("min_p", 0.0, 1.0),
+                      ("repetition_penalty", 0.0, None),
+                      ("presence_penalty", -2.0, 2.0),
+                      ("frequency_penalty", -2.0, 2.0)):
+        if body.get(k) is not None:
+            v, e = _parse_float(body[k], k, minimum=lo, maximum=hi)
+            if e:
+                return None, e
+            kw[k] = v
+    for k in ("top_k", "seed"):
+        if body.get(k) is not None:
+            v, e = _parse_int(body[k], k,
+                              minimum=(-1 if k == "top_k" else 0))
+            if e:
+                return None, e
+            kw[k] = v
+    stop = body.get("stop")
+    if stop is not None:
+        if isinstance(stop, str):
+            kw["stop"] = [stop]
+        elif isinstance(stop, list) and all(isinstance(s, str)
+                                            for s in stop):
+            kw["stop"] = list(stop)
+        else:
+            return None, "stop must be a string or a list of strings"
+    stids = body.get("stop_token_ids")
+    if stids is not None:
+        if not (isinstance(stids, list)
+                and all(isinstance(x, int) and not isinstance(x, bool)
+                        for x in stids)):
+            return None, "stop_token_ids must be a list of integers"
+        kw["stop_token_ids"] = list(stids)
+    return kw, None
+
+
+def _encode_with_offsets(tok, text):
+    """全文单次编码：fast tokenizer 返回 (ids, offsets)；不支持
+    offset mapping 时回退 (encode(text), None)（标签定位走逐前缀路径）。"""
+    try:
+        enc = tok(text, add_special_tokens=False,
+                  return_offsets_mapping=True)
+        return enc["input_ids"], enc["offset_mapping"]
+    except (TypeError, NotImplementedError, ValueError):
+        return tok.encode(text, add_special_tokens=False), None
 
 
 async def _chat_with_cache_edit(request, body):
     """带 cache_labels/cache_edits 的 /v1/chat/completions 处理。"""
     labels = body.get("cache_labels") or []
     edits = body.get("cache_edits") or []
-    window = int(body.get("window_blocks") or 0)
+    window, werr = _parse_int(body.get("window_blocks"), "window_blocks",
+                              default=0, minimum=0)
+    if werr:
+        return _err(400, werr)
     sid = body.get("session_id") or "default"
     model = body.get("model") or "default"
-    # 未传 max_tokens = 不限制（SamplingParams 默认：生成到 EOS/上下文上限）
-    mt = body.get("max_tokens")
-    max_tokens = int(mt) if mt else None
-    temperature = float(body.get("temperature", 0.0))
+    if body.get("n") not in (None, 1):
+        return _err(400, "n>1 not supported with cache_labels/cache_edits "
+                         "(v1)；如需多候选请拆分多次请求")
     if body.get("stream"):
         return _err(400, "stream=true not supported with cache_labels/"
                          "cache_edits (v1)")
+    sp_kw, serr = _sampling_kwargs(body)
+    if serr:
+        return _err(400, serr)
 
     # 1) 内联删除（对上一链手术；本请求 messages 应已是被删内容移除后的形态）
     deleted = []
@@ -382,7 +463,8 @@ async def _chat_with_cache_edit(request, body):
                                        add_generation_prompt=True)
     except Exception as e:
         return _err(400, f"chat template render failed: {e}")
-    ids = tok.encode(text, add_special_tokens=False)
+    # O(n)：单次全文编码（fast tokenizer 附带 offset mapping 供标签定位）
+    ids, offsets = _encode_with_offsets(tok, text)
 
     # 3) 标签 span 定位（content 须在渲染文本中逐字出现；occurrence 消歧）
     spans = {}
@@ -390,33 +472,43 @@ async def _chat_with_cache_edit(request, body):
         ref, content = lb.get("cache_reference"), lb.get("content")
         if not ref or content is None:
             return _err(400, "cache_label needs cache_reference and content")
-        occurrence = int(lb.get("occurrence") or 1)
-        pos = _find_occurrence(text, content, occurrence)
+        occurrence, oerr = _parse_int(lb.get("occurrence"),
+                                      "cache_labels[].occurrence",
+                                      default=1, minimum=1)
+        if oerr:
+            return _err(400, oerr)
+        pos = find_occurrence(text, content, occurrence)
         if pos < 0:
             # chat template 会 trim 消息尾随空白——标签恰为消息末段时其
             # 尾部 \n 不在渲染文本里；降级用 rstrip 内容再找一次
             stripped = content.rstrip()
             if stripped and stripped != content:
-                pos = _find_occurrence(text, stripped, occurrence)
+                pos = find_occurrence(text, stripped, occurrence)
                 if pos >= 0:
                     content = stripped
         if pos < 0:
             return _err(400, f"label {ref!r} content not found verbatim in "
                              "rendered prompt (messages 必须含该 tool_result "
                              "全文)")
-        a = len(tok.encode(text[:pos], add_special_tokens=False))
-        b = len(tok.encode(text[:pos + len(content)],
-                           add_special_tokens=False))
+        if offsets is not None:
+            # offset mapping 路径：跨界 token 计入标签 span（整 token 删除
+            # 更安全）；token 边界对齐时与逐前缀编码路径结果一致
+            a, b = span_from_offsets(offsets, pos, pos + len(content))
+        else:
+            # 回退路径：逐前缀编码（每标签两次全前缀 encode，与旧版一致）
+            a = len(tok.encode(text[:pos], add_special_tokens=False))
+            b = len(tok.encode(text[:pos + len(content)],
+                               add_special_tokens=False))
         spans[ref] = (a, b)
 
-    # 4) 生成
+    # 4) 生成（采样参数白名单透传，见 _sampling_kwargs）
     from vllm import SamplingParams
     eng = _get_engine_client(request)
     rid = f"chatce-{uuid.uuid4().hex[:12]}"
     out_text, cached, n_gen = "", 0, 0
     async for out in eng.generate(
             {"prompt_token_ids": ids},
-            SamplingParams(temperature=temperature, max_tokens=max_tokens),
+            SamplingParams(**sp_kw),
             rid):
         if out.outputs:
             out_text = out.outputs[0].text
@@ -462,6 +554,41 @@ def _is_err(x):
     return isinstance(x, dict) and "status_code" in x
 
 
+def _parse_int(val, name, default=None, minimum=None, maximum=None):
+    """协议整数字段校验：缺省/空 → default；非法（非整数/越界）→
+    (None, errmsg)。bool 显式拒绝（JSON true/false 是 int 子类）。"""
+    if val is None or val == "":
+        return default, None
+    if isinstance(val, bool):
+        return None, f"{name} must be an integer"
+    if isinstance(val, float):
+        if not val.is_integer():
+            return None, f"{name} must be an integer"
+        val = int(val)
+    if not isinstance(val, int):
+        return None, f"{name} must be an integer"
+    if minimum is not None and val < minimum:
+        return None, f"{name} must be >= {minimum}"
+    if maximum is not None and val > maximum:
+        return None, f"{name} must be <= {maximum}"
+    return val, None
+
+
+def _parse_float(val, name, default=None, minimum=None, maximum=None):
+    """协议浮点字段校验：缺省/空 → default；非法（非数值/越界）→
+    (None, errmsg)。"""
+    if val is None or val == "":
+        return default, None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None, f"{name} must be a number"
+    v = float(val)
+    if minimum is not None and v < minimum:
+        return None, f"{name} must be >= {minimum}"
+    if maximum is not None and v > maximum:
+        return None, f"{name} must be <= {maximum}"
+    return v, None
+
+
 # ---------------- Router（cache edit 专属端点）----------------
 def _build_router():
     from fastapi import APIRouter, Request
@@ -474,7 +601,11 @@ def _build_router():
     async def cache_edits(request: Request):
         body = await request.json()
         edits = body.get("edits") or []
-        window = int(body.get("window_blocks") or 0)
+        window, werr = _parse_int(body.get("window_blocks"), "window_blocks",
+                                  default=0, minimum=0)
+        if werr:
+            return JSONResponse(status_code=400,
+                                content={"error": werr})
         sid = body.get("session_id") or "default"
         if not edits:
             return JSONResponse(status_code=400, content={"error":
@@ -558,7 +689,8 @@ def _build_router():
             out_chains = [{"num_tokens": len(c["ids"]),
                            "labels": {k: list(v)
                                       for k, v in c["labels"].items()},
-                           "ts": c["ts"], "engine_cached_blocks": None}
+                           "ts": c["ts"], "cid": c.get("cid"),
+                           "engine_cached_blocks": None}
                           for c in chains]
             # 对账：仅最新链查引擎侧命中（full_blocks = 仍缓存的整块数）
             if out_chains:
@@ -591,7 +723,11 @@ def _build_router():
         uncache 后 B 从零重算。验证命中路径与重算路径的一致性。"""
         body = await request.json()
         text = body.get("text", "hi")
-        max_tokens = int(body.get("max_tokens") or 256)
+        max_tokens, mterr = _parse_int(body.get("max_tokens"), "max_tokens",
+                                       default=256, minimum=1)
+        if mterr:
+            return JSONResponse(status_code=400,
+                                content={"error": mterr})
         tok = _get_tokenizer()
         # 种子前缀 ~2 块，不依赖任何在册链（删除操作后仍可运行）
         seed = "[cache-edit verify] 前缀种子段，用于自包含 A/B 命中验证。\n"
@@ -635,10 +771,25 @@ def _build_router():
                     "block_size": core.get("block_size"),
                     "rpc_port": _RPC_PORT,
                     "sessions": len(_REGISTRY.all_sessions()),
-                    "compat": compat.get_report()}
+                    "compat": _compat_report_with_mc(core)}
         except Exception as e:
             return {"ok": False, "error": str(e), "rpc_port": _RPC_PORT,
                     "compat": compat.get_report()}
+
+    def _compat_report_with_mc(core_reply):
+        """compat 五点报告 + EngineCore 侧第六点（model-constants）合并。"""
+        report = compat.get_report()
+        mc = (core_reply or {}).get("model_constants")
+        if mc is None:
+            return report
+        report = dict(report or {"points": {}})
+        points = dict(report.get("points", {}))
+        points["model_constants"] = {
+            "status": "ok" if mc.get("ok") else "missing",
+            "detail": mc.get("detail", "")}
+        report["points"] = points
+        report["ok"] = bool(report.get("ok")) and bool(mc.get("ok"))
+        return report
 
     return router
 
@@ -835,16 +986,49 @@ def _start_core_listener(core):
         slot = {"event": threading.Event(), "result": None}
         with _surgery_lock:
             _surgeries.append((fn, slot))
-        try:
-            core._idle_state_callbacks.append(lambda c: _drain_surgeries())
-        except Exception:
-            pass
+        # drain 回调已在 _start_core_listener 一次性注册（幂等），此处只唤醒
         _wake_engine()
         if not slot["event"].wait(timeout):
             raise RuntimeError("surgery dispatch timed out")
         return slot["result"]
 
     _patch_post_step()
+
+    # 空闲 drain 回调：一次性注册（幂等守卫），不随派发次数增长——
+    # 与 post_step hook 双触发源冗余，对冲任一机制在宿主版本升级中失效
+    if not getattr(core, "_cache_edit_idle_cb_on", False):
+        try:
+            core._idle_state_callbacks.append(lambda c: _drain_surgeries())
+            core._cache_edit_idle_cb_on = True
+        except Exception as e:
+            print(f"[cache-edit-core] idle callback install failed "
+                  f"(post_step hook 仍生效): {e}", flush=True)
+
+    # ---- 模型常量校验（compat 第六点，fail-closed）----
+    # 手术常量（θ/rotary 维/子页数）与实际模型 config + worker 张量布局
+    # 比对；不符 → 手术 op 拒绝（原生透传不受影响），probe/health 披露
+    _mc = {"ok": None, "detail": "not checked yet"}
+
+    def _validate_model_constants(p):
+        try:
+            hf = getattr(getattr(core, "model_config", None),
+                         "hf_config", None)
+            layout = None
+            try:
+                res = p.mex.collective_rpc("cache_edit_probe", args=())
+                layout = json.loads(res[0] if isinstance(res, list)
+                                    else res)
+            except Exception as e:
+                _mc["detail"] = f"worker probe failed: {e!r}"
+            ok, detail = compat.check_model_constants(hf, layout, p.bs)
+            _mc["ok"], _mc["detail"] = ok, detail
+            if not ok:
+                print(f"[cache-edit-core] model-constants mismatch, "
+                      f"surgery DISABLED: {detail}", flush=True)
+        except Exception as e:
+            _mc["ok"], _mc["detail"] = False, repr(e)
+            print(f"[cache-edit-core] model-constants check error, "
+                  f"surgery DISABLED: {e!r}", flush=True)
 
     def planner():
         global _CORE_PLANNER
@@ -853,13 +1037,13 @@ def _start_core_listener(core):
                 if _CORE_PLANNER is None:
                     from cache_edit_plugin.surgery_planner import SurgeryPlanner
                     _CORE_PLANNER = SurgeryPlanner(core)
+                    _validate_model_constants(_CORE_PLANNER)
         return _CORE_PLANNER
 
     def _delete_span_impl(msg):
         t0 = time.time()
         r = planner().delete_span(msg["ids"], msg["A"], msg["B"],
                                   skip_blocks=int(msg.get("skip_blocks") or 0))
-        r.pop("verify", None)
         r["status"] = "ok"
         r["surgery_ms"] = round((time.time() - t0) * 1000, 1)
         return r
@@ -868,7 +1052,6 @@ def _start_core_listener(core):
         t0 = time.time()
         r = planner().delete_spans(msg["ids"], msg["spans"],
                                    skip_blocks=int(msg.get("skip_blocks") or 0))
-        r.pop("verify", None)
         r["status"] = "ok"
         r["surgery_ms"] = round((time.time() - t0) * 1000, 1)
         return r
@@ -880,15 +1063,23 @@ def _start_core_listener(core):
     def handle(msg):
         op = msg.get("op")
         if op == "probe":
+            # 只读诊断：线程外直读（近似快照，免派发等待）——审计结论
+            # 以主循环内的手术对账为准；model_constants 为第六点校验结果
             p = planner()
             return {"status": "ok", "block_size": p.bs,
                     "free_blocks": p.bp.free_block_queue.num_free_blocks,
-                    "hash_map_size": len(p.bp.cached_block_hash_to_block)}
+                    "hash_map_size": len(p.bp.cached_block_hash_to_block),
+                    "model_constants": _mc}
+        if op in ("delete_span", "delete_spans") and _mc["ok"] is not True:
+            return {"status": "error",
+                    "error": "model constants mismatch, surgery disabled: "
+                             f"{_mc['detail']}"}
         if op == "delete_span":
             return _run_in_engine(lambda: _delete_span_impl(msg))
         if op == "delete_spans":
             return _run_in_engine(lambda: _delete_spans_impl(msg))
         if op == "inspect":
+            # 只读诊断：线程外直读（近似快照，非互斥读，值可能瞬时滞后）
             p = planner()
             ids = msg.get("ids") or []
             blocks = p.block_ids_of(ids) if ids else []
@@ -900,7 +1091,9 @@ def _start_core_listener(core):
         if op == "uncache":
             return _run_in_engine(lambda: _uncache_impl(msg))
         if op == "reset_cache":
-            try:
+            # 写操作：必须与手术同路径派发到引擎主循环线程（与调度器
+            # 互斥），不得在 ZMQ 监听线程直接改 block pool
+            def _reset_impl():
                 p = planner()
                 p.bp.reset_prefix_cache()
                 return {"status": "ok",
@@ -908,8 +1101,7 @@ def _start_core_listener(core):
                             len(p.bp.cached_block_hash_to_block),
                         "free_blocks":
                             p.bp.free_block_queue.num_free_blocks}
-            except Exception as e:
-                return {"status": "error", "error": repr(e)}
+            return _run_in_engine(_reset_impl)
         return {"status": "error", "error": f"unknown op {op!r}"}
 
     def worker():
@@ -933,6 +1125,25 @@ def _start_core_listener(core):
                 resp = {"status": "error", "error": repr(e)}
             _reply(identity, resp)
 
+        # 需经主循环派发/可能等待的 op 投递给后台线程（不阻塞监听），
+        # 待主循环执行完成后异步回——读 op（probe/inspect）保持即时应答
+        _BLOCKING_OPS = ("delete_span", "delete_spans", "uncache",
+                         "reset_cache")
+
+        # 瞬时异常限频日志：同 streak 前 3 条逐条打，之后每 10s 汇总一条
+        _err_streak = {"key": None, "n": 0, "t_last": 0.0}
+
+        def _log_worker_error(e):
+            key = type(e).__name__
+            if key != _err_streak["key"]:
+                _err_streak.update(key=key, n=0)
+            _err_streak["n"] += 1
+            now = time.time()
+            if _err_streak["n"] <= 3 or now - _err_streak["t_last"] >= 10:
+                print(f"[cache-edit-core] rpc worker error "
+                      f"({key} x{_err_streak['n']}): {e!r}", flush=True)
+                _err_streak["t_last"] = now
+
         while True:
             try:
                 parts = sock.recv_multipart()
@@ -945,7 +1156,7 @@ def _start_core_listener(core):
                     _reply(identity, {"status": "error",
                                       "error": "bad json"})
                     continue
-                if cmd.get("op") in ("delete_span", "delete_spans", "uncache"):
+                if cmd.get("op") in _BLOCKING_OPS:
                     threading.Thread(target=_surgery_worker,
                                      args=(identity, cmd),
                                      daemon=True).start()
@@ -955,7 +1166,13 @@ def _start_core_listener(core):
                     except Exception as e:
                         _reply(identity, {"status": "error",
                                           "error": repr(e)})
-            except Exception:
+            except zmq.ZMQError as e:
+                # 上下文终止/套接字中断（进程关闭）：记录后优雅退出
+                print(f"[cache-edit-core] command channel closed: {e}",
+                      flush=True)
+                break
+            except Exception as e:
+                _log_worker_error(e)
                 time.sleep(0.01)
 
     threading.Thread(target=worker, daemon=True,

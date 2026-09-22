@@ -17,6 +17,14 @@ import json
 from . import compat
 
 
+class SpanError(ValueError):
+    """span 坐标非法（起点为 prompt 首 token / 逆序 / 越界）。
+
+    ValueError 子类：serving 层既有异常映射（ValueError → 400）天然覆盖，
+    不落入手术失败 RuntimeError → 409 分支。
+    """
+
+
 def _compact_map(orig_len, spans):
     """非重叠 span [A,B) → (src_of[p], delta_of[p])，p ∈ 压缩流 C。
 
@@ -93,7 +101,14 @@ class SurgeryPlanner:
         bs = self.bs
         spans = sorted(spans)
         for A, B in spans:
-            assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
+            if not 0 < A < B <= len(orig_ids):
+                raise SpanError(
+                    f"invalid span ({A}, {B}): 需要 0 < A < B <= "
+                    f"{len(orig_ids)}"
+                    + ("（v1 不支持删除从 prompt 首 token 开始的段）"
+                       if A == 0 else
+                       "（span 为空或逆序）" if B <= A else
+                       "（span 越界）"))
         src_of, delta_of = _compact_map(len(orig_ids), spans)
         C = [orig_ids[i] for i in src_of]
         total_delta = len(orig_ids) - len(C)
@@ -191,7 +206,9 @@ class SurgeryPlanner:
                 "blocks_injected": 0,
                 "blocks_skipped": skip_blocks,
                 "mamba_groups_injected": 0,
-                "verify": None,
+                "verify_checked_rows": 0,
+                "verify_mismatch": 0,
+                "verify_coverage": "none (no tensor surgery)",
                 "compact_ids": C,
                 "spans": spans,
                 "already_cached": True,
@@ -244,7 +261,11 @@ class SurgeryPlanner:
             "blocks_injected": len(copies),
             "blocks_skipped": skip_blocks,
             "mamba_groups_injected": len(mamba_specs),
-            "verify": verify,
+            # 写回自检摘要（worker 侧诊断性抽样，范围随回执披露）
+            "verify_checked_rows": (verify or {}).get("checked", 0),
+            "verify_mismatch": (verify or {}).get("mismatch", 0),
+            "verify_coverage": (verify or {}).get(
+                "coverage", "unavailable"),
             "compact_ids": C,
             "spans": spans,
             "compact_full_blocks": F_C,

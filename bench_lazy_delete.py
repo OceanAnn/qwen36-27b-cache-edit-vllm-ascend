@@ -240,11 +240,19 @@ def tool_refs(record):
     return out
 
 
-def build_msgs(record, upto, drop_ids=None):
+def build_msgs(record, upto=None, drop_ids=None):
+    """消息 → (serve messages, labels)。
+
+    upto=None：全量（多行轨迹逐行回放 / 终态追问）；
+    upto=k：截断前 k 条消息（单条终态轨迹模拟多轮，example3 兼容）。
+    段尾统一 \\n，删段后重发与压缩链逐字对齐。
+    """
     drop = set(drop_ids or [])
+    src = (record["request"]["messages"] if upto is None
+           else record["request"]["messages"][:upto])
     out = [{"role": "system", "content": record["_system"]}]
     labels = []
-    for m in record["request"]["messages"][:upto]:
+    for m in src:
         if m["role"] == "assistant":
             out.append({"role": "assistant", "content": _serialize_assistant(m)})
             continue
@@ -315,18 +323,32 @@ def judge_deleted(answer, expected, kept_text):
 
 
 # ---------------- 滑窗回放（场景 1）----------------
-def run_slide(arm, record, refs_seq, keep, gen, out):
+def run_slide(arm, records, keep, gen, out):
+    """逐轮滑窗回放。records = 轨迹全部记录（时间序）：
+    - 多行轨迹（真实 jsonl）：每行即一轮真实请求（消息逐轮累积），逐行回放
+    - 单行轨迹（example3 类）：取终态记录按 upto=2i-1 截断模拟 7 轮
+    """
     sid = f"lzb_{arm}"
     native = (arm == "A")
+    multi = len(records) > 1
+    final_rec = records[-1]
+    refs_final = tool_refs(final_rec)
+    n_rounds = len(records) if multi else 7
     requested = set()
     flushed = set()
     rounds = []
     n_del_req = 0
     tot_surgery_ms = tot_del_wall = 0.0
     prev_visible = []
-    for i in range(1, 8):
-        upto = 2 * i - 1
-        visible = [t for t, mi in refs_seq if mi < upto]
+    for i in range(1, n_rounds + 1):
+        if multi:
+            rec_line = records[i - 1]
+            upto = None
+            visible = [t for t, _ in tool_refs(rec_line)]
+        else:
+            rec_line = final_rec
+            upto = 2 * i - 1
+            visible = [t for t, mi in refs_final if mi < upto]
         over = ([t for t in visible[:-keep] if t in prev_visible]
                 if len(visible) > keep else [])
         new_del = [t for t in over if t not in requested]
@@ -358,7 +380,7 @@ def run_slide(arm, record, refs_seq, keep, gen, out):
             drop = flushed
         else:
             drop = requested
-        msgs, labels = build_msgs(record, upto, drop_ids=drop)
+        msgs, labels = build_msgs(rec_line, upto=upto, drop_ids=drop)
         g = chat(msgs, sid=(None if native else sid),
                  labels=(None if native else labels))
         prev_visible = visible
@@ -408,13 +430,12 @@ def run_slide(arm, record, refs_seq, keep, gen, out):
 def run_precision(arm, record, refs_seq, out):
     sid = f"lzb_{arm}_q"
     native = (arm == "A")
-    upto = 13
     facts = {}
     for t, _ in refs_seq:
         f = extract_fact(seg_text(record, t))
         if f:
             facts[t] = f
-    all_tids = [t for t, mi in refs_seq if mi < upto]
+    all_tids = [t for t, _ in refs_seq]
     del_cand = [t for t in all_tids[:6] if t in facts]
     del_tids = del_cand[:1]
     keep_cand = [t for t in reversed(all_tids)
@@ -423,7 +444,7 @@ def run_precision(arm, record, refs_seq, out):
         out["precision"] = {"skipped": "无可构造特征事实题"}
         return
     keep_tid = keep_cand[0]
-    msgs, labels = build_msgs(record, upto)
+    msgs, labels = build_msgs(record)          # 终态全量消息
     g = chat(msgs, sid=(None if native else sid),
              labels=(None if native else labels), max_tokens=8)
     log("q_register", st=g["st"], wall=g["wall"])
@@ -436,7 +457,7 @@ def run_precision(arm, record, refs_seq, out):
            "del_fact": facts[del_tids[0]], "keep_fact": facts[keep_tid]}
 
     def ask(q, tag, drop):
-        msgs2, _ = build_msgs(record, upto, drop_ids=drop)
+        msgs2, _ = build_msgs(record, drop_ids=drop)
         gg = chat(msgs2 + [{"role": "user", "content": q}],
                   sid=(None if native else sid), max_tokens=384)
         txt = ""
@@ -469,7 +490,7 @@ def run_precision(arm, record, refs_seq, out):
     res["deleted_answer"] = ask(qd, "deleted", (set() if native
                                                 else set(del_tids)))
     kept_text = "".join(m["content"] for m in
-                        build_msgs(record, upto, drop_ids=set(del_tids))[0]
+                        build_msgs(record, drop_ids=set(del_tids))[0]
                         if isinstance(m.get("content"), str))
     res["deleted_verdict"] = judge_deleted(
         res["deleted_answer"], res["del_fact"][1], kept_text)
@@ -568,19 +589,24 @@ def main():
 
     for f in files:
         CUR["traj"] = os.path.basename(f)
-        record = load_records(f)[-1]
-        record["_system"] = system_text(record)
+        records = load_records(f)
+        for r in records:
+            r["_system"] = system_text(r)
+        record = records[-1]
         refs_seq = tool_refs(record)
+        mode = "per-record" if len(records) > 1 else "synthetic"
         print(f"\n########## 轨迹 {CUR['traj']} "
-              f"(段数={len(refs_seq)}) ##########", flush=True)
-        traj = {"file": CUR["traj"], "n_segs": len(refs_seq), "arms": {}}
+              f"(记录={len(records)} 行 · 段数={len(refs_seq)} · "
+              f"模式={mode}) ##########", flush=True)
+        traj = {"file": CUR["traj"], "n_records": len(records),
+                "n_segs": len(refs_seq), "mode": mode, "arms": {}}
         for arm in [a.strip() for a in args.arms.split(",")]:
             CUR["arm"] = arm
             print(f"  ======== 臂 {arm} ========", flush=True)
             reset_cache()
             m0 = _parse_metrics() if ttft_ok else None
             arm_out = {}
-            run_slide(arm, record, refs_seq, args.keep_recent,
+            run_slide(arm, records, args.keep_recent,
                       args.gen_tokens, arm_out)
             run_precision(arm, record, refs_seq, arm_out)
             if m0 is not None:

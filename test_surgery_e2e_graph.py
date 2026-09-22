@@ -128,15 +128,23 @@ def main():
     print(f"[D0] cached={cD0} {tD0:.1f}s  [D1] cached={cD1} {tD1:.1f}s  "
           f"基线 gen 匹配 {m_base}/96", flush=True)
 
+    # ---- 原链再播种：uncache(C) 连带弹出 ids 与 C 共享的首块哈希（见
+    # eager 版注释），重发 ids 恢复注册，保证手术源链完整。----
+    c_rs, t_rs, _ = timed_gen(
+        llm, ids, SamplingParams(temperature=0, max_tokens=1))
+    print(f"[reseed] ids cached={c_rs} {t_rs:.1f}s", flush=True)
+
     # ---- 手术 + A ----
     t0 = time.time()
     r = P.delete_span(ids, A, B)
     t_surg = time.time() - t0
     print(f"surgery {t_surg*1000:.0f}ms "
-          f"{ {k: v for k, v in r.items() if k != 'compact_ids'} } "
-          f"verify={r.get('verify')}", flush=True)
+          f"{ {k: v for k, v in r.items() if k != 'compact_ids'} }", flush=True)
+    # 预期命中 = 压缩链已缓存整块深度 × 块大小（取代已移除的
+    # expected_hit_tokens，语义等价且更准）
+    expected = r.get("cached_full_blocks", 0) * bs
     cA, tA, gA = timed_gen(llm, r["compact_ids"], sampling)
-    print(f"[A] cached={cA}/{r['expected_hit_tokens']} {tA:.1f}s", flush=True)
+    print(f"[A] cached={cA}/{expected} {tA:.1f}s", flush=True)
     m_surg = match_len(gA, gD0)
     ansA, ansD = answer_of(tok.decode(gA)), answer_of(tok.decode(gD0))
     sem_ok = (ansA is not None and ansD is not None and ansA == ansD)
@@ -173,13 +181,13 @@ def main():
     def _lt(v, t):
         return v is not None and v < t
 
-    ok = (cA == r["expected_hit_tokens"]) and (sem_ok or m_surg >= m_base - 4) \
+    ok = (cA == expected) and (sem_ok or m_surg >= m_base - 4) \
         and (tA < tD0) and _lt(ks["sh_kpre_bad"], 1e-4) \
         and _lt(ks["sh_ksuf_bad"], 0.01) \
         and _lt(ks["sh_vpre_bad"], 1e-4) \
         and _lt(ks["sh_vsuf_bad"], 0.01)
     print(f"\nSURGERY_E2E_GRAPH_RESULT: {'PASS' if ok else 'FAIL'} "
-          f"(hit={cA}/{r['expected_hit_tokens']}, gen {m_surg}/96 + 答案一致={sem_ok}, "
+          f"(hit={cA}/{expected}, gen {m_surg}/96 + 答案一致={sem_ok}, "
           f"tA={tA:.1f}s<tD0={tD0:.1f}s, "
           f"sh_kpre_bad={ks['sh_kpre_bad']}, sh_ksuf_bad={ks['sh_ksuf_bad']})",
           flush=True)

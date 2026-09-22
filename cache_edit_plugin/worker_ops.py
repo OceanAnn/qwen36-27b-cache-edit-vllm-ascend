@@ -22,11 +22,15 @@ import os
 
 import torch
 
-THETA = 1e7          # Qwen3.6 rope base
-ROTARY_DIM = 64      # partial RoPE：仅前 64/256 维携带位置
-SUB_PAGES = 12       # 1536-token 块 = 12 × 128-token kernel 页
+from .compat import MODEL_CONSTANTS
+
+THETA = MODEL_CONSTANTS["rope_theta"]        # Qwen3.6 rope base
+ROTARY_DIM = MODEL_CONSTANTS["rotary_dim"]   # partial RoPE：前 64/256 维
+SUB_PAGES = MODEL_CONSTANTS["sub_pages"]     # 1536-token 块 = 12×128 页
 # 手术 gather/scatter 分批（行数）；0 = 不分批。控制 NPU 临存峰值。
 _SURGERY_BATCH = int(os.environ.get("CACHE_EDIT_SURGERY_BATCH", "0"))
+# 写回自检行数上限（首拷贝项前 N 行；性能换覆盖，回执披露实际值）
+_VERIFY_ROWS = int(os.environ.get("CACHE_EDIT_VERIFY_ROWS", "64"))
 
 
 def _iter_kv(mr):
@@ -50,19 +54,6 @@ def cache_edit_probe(self):
         {"shape": list(s), "dtype": d, "count": len(n), "names": n[:4]}
         for (s, d), n in shapes.items()]
     return json.dumps(out)
-
-
-def _rotary_factors(delta: int, dtype, device):
-    """R(-Δ) 的 cos/sin（NeoX 半分配对，前 rotary_dim 维）。"""
-    import math
-    half = ROTARY_DIM // 2
-    pos = -float(delta)
-    inv = [1.0 / (THETA ** (2.0 * i / ROTARY_DIM)) for i in range(half)]
-    cos = torch.tensor([math.cos(pos * f) for f in inv],
-                       dtype=dtype, device=device)
-    sin = torch.tensor([math.sin(pos * f) for f in inv],
-                       dtype=dtype, device=device)
-    return cos, sin  # [32]
 
 
 _INV_FREQ_CACHE = {}
@@ -169,8 +160,11 @@ def cache_edit_surgery(self, spec_json: str):
 
     torch.npu.synchronize()
 
-    # ---- 写回自检（第一层，前缀行应逐位等于源行） ----
-    verify = {"checked": 0, "mismatch": 0}
+    # ---- 写回自检（第一层，前缀行应逐位等于源行）----
+    # 诊断性抽样（非全量保证）：仅查首个拷贝项的前 _VERIFY_ROWS 行，
+    # 覆盖范围随回执披露（CACHE_EDIT_VERIFY_ROWS 可调大换覆盖）
+    verify = {"checked": 0, "mismatch": 0,
+              "coverage": f"first-copy-first-{_VERIFY_ROWS}-rows"}
     if fa and fa["copies"]:
         li0 = fa["layer_indices"][0]
         K = mr.kv_caches[li0][0]
@@ -180,7 +174,7 @@ def cache_edit_surgery(self, spec_json: str):
             d_pg = c["dst_block"] * SUB_PAGES + dr // 128
             d_rw = dr % 128
             verify["checked"] += 1
-            if verify["checked"] <= 64:
+            if verify["checked"] <= _VERIFY_ROWS:
                 diff = float((K[d_pg, d_rw, 0] - K[s_pg, s_rw, 0])
                              .abs().max())
                 if diff > 0.01:
@@ -228,6 +222,7 @@ def cache_edit_compare(self, spec_json: str):
     mr = self.model_runner
     seams = {int(k): v for k, v in spec.get("seams", {}).items()}
     tol = spec.get("tol", 0.5)
+    bs = int(spec.get("block_size", 1536))   # 旧调用方缺省 1536（Qwen3.6）
     out, n_cmp = {}, 0
     for li in spec["layer_indices"]:
         KV = mr.kv_caches[li]
@@ -246,7 +241,7 @@ def cache_edit_compare(self, spec_json: str):
                     torch.float32)
                 ref = snap[j][t].to(torch.float32)
                 d = (cur - ref).abs()
-                for r in range(1536):
+                for r in range(bs):
                     page, row = r // 128, r % 128
                     dr = d[page, row, 0]
                     key = ("k" if t == 0 else "v") + \

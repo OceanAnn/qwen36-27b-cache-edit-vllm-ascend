@@ -13,6 +13,10 @@
   4. EngineCore 实例抓取钩子（get_supported_tasks）
   5. NPUWorker 类补丁路径（vllm_ascend.worker.worker）
 
+第六点（hardening-v2）：check_model_constants —— 手术模型常量
+（MODEL_CONSTANTS 单一来源）与 hf_config + worker 张量布局比对，
+EngineCore planner 初始化时执行，不符 → 手术 fail-closed。
+
 启动时 compat.check() 做实际调用形状探测（非仅 hasattr），任一关键点
 缺失 → 插件在该进程明确禁用（原生服务保持可用，绝不半初始化）。
 """
@@ -31,6 +35,16 @@ _DEP_POINTS = (
     "engine_core",
     "npu_worker",
 )
+
+# 手术模型常量（Qwen3.6-27B / qwen3_5 混合架构实测值的单一来源；
+# worker_ops 的 THETA/ROTARY_DIM/SUB_PAGES 与 surgery 布局校验均取自此）
+MODEL_CONSTANTS = {
+    "rope_theta": 1e7,     # Qwen3.6 rope base
+    "rotary_dim": 64,      # partial RoPE：仅前 64/256 维携带位置
+    "head_dim": 256,       # full-attn K/V 每行维数
+    "sub_pages": 12,       # 每块 kernel 页数（1536 / 128）
+    "kernel_page": 128,    # kernel 页 token 数
+}
 
 _LAST_REPORT = None
 
@@ -112,6 +126,60 @@ def get_npu_worker_class():
 
 
 # ---- 启动探测 ----
+def check_model_constants(hf_config, probe_layout, block_size):
+    """手术常量 vs 实际模型/张量布局校验（第六点，fail-closed 判据）。
+
+    hf_config：EngineCore.model_config.hf_config（rope_theta 等；嵌套
+    text_config 亦识别）。缺属性 → 该项跳过（无信息不判错）。
+    probe_layout：worker cache_edit_probe 回包（kv_caches 形状表）。
+    block_size：planner 实测块大小。
+    返回 (ok, detail)——不符时 detail 逐项列明，手术拒绝挂载。
+    """
+    problems = []
+    theta = None
+    if hf_config is not None:
+        for cfg in (hf_config, getattr(hf_config, "text_config", None)):
+            if cfg is None:
+                continue
+            theta = getattr(cfg, "rope_theta", None)
+            if theta is None:
+                theta = getattr(cfg, "rotary_emb_base", None)
+            if theta is not None:
+                break
+    if theta is not None and \
+            abs(float(theta) - MODEL_CONSTANTS["rope_theta"]) > 1e-6:
+        problems.append(f"rope_theta {theta} != "
+                        f"{MODEL_CONSTANTS['rope_theta']:g}")
+    if probe_layout:
+        try:
+            for ent in probe_layout.get("kv_caches", []):
+                shape = ent.get("shape") or []
+                # full-attn K/V：[nb*sub_pages, 128, 1, 256] bf16
+                if len(shape) == 4 and shape[3] == MODEL_CONSTANTS["head_dim"] \
+                        and shape[2] == 1:
+                    if shape[1] != MODEL_CONSTANTS["kernel_page"]:
+                        problems.append(
+                            f"kernel page {shape[1]} != "
+                            f"{MODEL_CONSTANTS['kernel_page']}")
+                # GDN ssm：[nb, 12, 128, 128]
+                elif len(shape) == 4 and shape[2] == 128 and shape[3] == 128:
+                    if shape[1] != MODEL_CONSTANTS["sub_pages"]:
+                        problems.append(
+                            f"ssm sub_pages {shape[1]} != "
+                            f"{MODEL_CONSTANTS['sub_pages']}")
+        except Exception as e:
+            problems.append(f"layout parse error: {e!r}")
+    if block_size is not None and block_size != \
+            MODEL_CONSTANTS["sub_pages"] * MODEL_CONSTANTS["kernel_page"]:
+        problems.append(
+            f"block_size {block_size} != "
+            f"{MODEL_CONSTANTS['sub_pages'] * MODEL_CONSTANTS['kernel_page']}")
+    if problems:
+        return False, ("; ".join(problems)
+                       + "（模型不在支持列表：Qwen3.6-27B / qwen3_5）")
+    return True, "ok"
+
+
 def _probe_block_pool():
     bp = get_block_pool_class()
     missing = []

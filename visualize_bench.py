@@ -135,7 +135,9 @@ def traj_html(traj):
     name = traj["file"]
     arms = traj.get("arms", {})
     h = [f'<details open class=traj><summary><b>数据：{esc(name)}</b> '
-         f'<small>({traj.get("n_segs")} 段 · keep_recent 滑窗回放)</small>'
+         f'<small>({traj.get("n_segs")} 段 · {traj.get("n_records", 1)} 行记录 · '
+         f'{"逐行真实回放" if traj.get("mode") == "per-record"
+           else "终态截断模拟"} · keep_recent 滑窗)</small>'
          f'</summary>']
     # 性能表
     head = ("<tr><th>指标</th>" + "".join(f"<th>{ARM_NAME[a]}</th>"

@@ -71,7 +71,8 @@ ssh -p <port> <user>@<host> '
 
 ```bash
 docker exec <ctr> bash -c \
-  "cd /workspace/qwen36-27b-cache-edit/vllm_plugin && bash run_lazy_bench.sh"
+  "cd /path/to/qwen36-27b-cache-edit-vllm-ascend && bash run_lazy_bench.sh"
+# run_lazy_bench.sh 以脚本自身位置定位工作目录（不依赖固定 checkout 路径）
 ```
 
 脚本内置流程：
@@ -91,7 +92,11 @@ docker exec <ctr> bash -c \
   （注意 docker 挂载可能重排 davinci 编号——以 `npu-smi info` 的 BusID
   对照确认实际用的物理卡）
 - **懒阈值**：`CACHE_EDIT_LAZY_DELETE`（默认 4096 token ≈ 2.7 块；
-  建议取「2-3 个平均段大小」，阈值越小越接近立即删除）
+  建议取「2-3 个平均段大小」，阈值越小越接近立即删除）。
+  bench 侧重试阈值：`--lazy-tokens <n>`（缺省自动读服务端 health 回显）
+- **远端服务地址**：`python3 bench_lazy_delete.py --base-url
+  http://<host>:<port> ...`（或 `BENCH_BASE_URL` 环境变量），基准机与
+  serve 机分离时使用
 - **单跑部分臂**：`python3 bench_lazy_delete.py --arms B,D ...`
 
 ## 4. 结果解读

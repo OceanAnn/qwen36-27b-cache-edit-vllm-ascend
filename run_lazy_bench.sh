@@ -4,7 +4,7 @@
 set -u
 DS=${1:-dataset}
 OUT=results_lazy_bench
-cd /workspace/qwen36-27b-cache-edit/vllm_plugin || exit 1
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
 export CACHE_EDIT_PLUGIN=1
 export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
