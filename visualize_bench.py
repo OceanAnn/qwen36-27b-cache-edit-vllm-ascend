@@ -96,7 +96,6 @@ def overview_html(rep):
         return ("<tr><td>" + label + "</td>" + "".join(
             f"<td>{f((ov.get(a) or {}).get(key))}</td>" for a in ARMS)
             + "</tr>")
-    hit_f = (lambda v: pct(v) if v else "N/A")
     rows = "".join([
         row("E2E 均值 (s)", "e2e_mean_s"),
         row("TTFT 均值", "ttft_mean_s", fmt_ms),
@@ -105,8 +104,8 @@ def overview_html(rep):
             "arm_total_s"),
         row("命中率", "hit_rate",
             lambda v: (pct(v) if v else
-                       "<span class=muted>N/A<small>（A 原生无计量）"
-                       "</small>")),
+                       '<span class=muted>N/A<small>（A 原生无计量）'
+                       '</small></span>')),
         row("累计重算 (token)", "recomputed_total",
             lambda v: f"{v:.0f}" if v is not None else "N/A"),
         row("删除请求均时延 (ms)", "delete_wall_mean_ms",
@@ -146,12 +145,15 @@ def traj_html(traj):
         return ("<tr><td>" + label + "</td>" + "".join(
             f"<td>{f((arms[a].get('summary') or {}).get(key))}</td>"
             for a in ARMS if a in arms) + "</tr>")
+    def hit_cell(a):
+        s = arms[a].get("summary") or {}
+        if a == "A" or not s.get("prompt_total"):
+            return ('<td><span class=muted>N/A'
+                    '<small>（原生无计量）</small></span></td>')
+        return ("<td>" + pct(s["cached_total"] / s["prompt_total"])
+                + "</td>")
     hit_row = ("<tr><td>命中率</td>" + "".join(
-        (lambda s: pct(s["cached_total"] / s["prompt_total"])
-         if (a != "A" and s.get("prompt_total"))
-         else '<span class=muted>N/A<small>（原生无计量）</small>')
-        ((arms[a].get("summary") or {}))
-        for a in ARMS if a in arms) + "</tr>")
+        hit_cell(a) for a in ARMS if a in arms) + "</tr>")
     perf_rows = "".join([
         row("逐轮 E2E (s)", "e2e_mean_s"),
         row("TTFT", "ttft_mean_s", fmt_ms),
