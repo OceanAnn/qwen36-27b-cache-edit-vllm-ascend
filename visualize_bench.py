@@ -112,8 +112,9 @@ def overview_html(rep):
               "cached_tokens）" if m.get("cache_metrics_ok")
               else "A 臂命中未计量（本引擎 /metrics 无前缀命中计数器）")
     note = (f"<p class=meta>每臂：重新注入（性能不计）→ [B: 插件删除旧段，"
-            f"单独计时] → 提问（保留最近 {m['keep_recent']} 条 tool_result，"
-            f"A 臂不删全量提问）· 生成 {m['gen_tokens']} token · "
+            f"单独计时] → 作答请求（同一历史直接生成，真实 agent 语义"
+            f"不重问；保留最近 {m['keep_recent']} 条 tool_result，"
+            f"A 臂不删全量）· 生成 {m['gen_tokens']} token · "
             f"臂间 reset 冷启动 · {a_note}</p>")
     return (f'<h2>总览</h2><div class="cards">{"".join(cards)}</div>'
             f"<table>{head}{rows}</table>{note}")
@@ -142,7 +143,7 @@ def questions_html(rep):
     if not rows:
         return ""
     return ("<h2>问题清单</h2><table><tr><th>#</th><th>轨迹</th>"
-            "<th>提问（原始用户问题）</th><th>A 原生</th>"
+            "<th>原始用户问题（模型作答对象）</th><th>A 原生</th>"
             "<th>B cache-edit</th><th>C 修剪重算</th></tr>"
             + "".join(rows) + "</table>")
 
@@ -195,7 +196,8 @@ def traj_html(i, traj):
     q0 = next((arms[a].get("question") for a in avail
                if arms[a].get("question")), "")
     h.append(f"<table>{head}{perf}</table>")
-    h.append(f'<div class="qbox"><div class="qh">提问（原始用户问题）'
+    h.append(f'<div class="qbox"><div class="qh">原始用户问题'
+             f'（历史首条消息，不重发——模型在末条 tool_result 后直接作答）'
              f"</div><pre>{esc(q0)}</pre></div>")
 
     boxes = []

@@ -312,23 +312,9 @@ def run_arm(arm, record, keep, gen, out):
     all_tids = [t for t, _ in tool_refs(record)]
     keep_tids = all_tids[-keep:] if len(all_tids) > keep else all_tids
     del_tids = [t for t in all_tids if t not in set(keep_tids)]
-    # 问题：轨迹自带的原始用户问题（提问时重新追加，模拟用户再次询问，
-    # 与 sw_test 一致）；提取不到才退回 fact 题/固定总结题
-    fact = None
-    question = get_question(record)
-    q_src = "original"
-    if not question:
-        for t in reversed(keep_tids):
-            fact = extract_fact(seg_text(record, t))
-            if fact:
-                break
-        if fact:
-            question = (f"根据之前的工具调用结果，{fact[0]} 的值是多少？"
-                        f"请给出详细分析过程与最终数字。")
-            q_src = "fact"
-        else:
-            question = GEN_FALLBACK_Q
-            q_src = "fallback"
+    # 问题：轨迹自带的原始用户问题（仅用于报告展示与定位——真实 agent
+    # 语义下不重问，请求以末条 tool_result 结尾，模型直接作答）
+    question = get_question(record) or GEN_FALLBACK_Q
 
     # 1) 准备：全量入缓存（模拟 agent 历史已在缓存；三臂一致）
     full_msgs, full_labels = build_msgs(record)
@@ -360,12 +346,13 @@ def run_arm(arm, record, keep, gen, out):
                 print(f"    !! delete st={d['st']} "
                       f"{json.dumps(rec)[:120]}", flush=True)
 
-    # 3) 提问
+    # 3) 提问（真实 agent 语义：不重问，请求以末条 tool_result 结尾，
+    #    模型直接生成对原始问题的最终回答；A 臂 ask 与 prep 同一 prompt）
     drop = set() if arm == "A" else set(del_tids)
     ask_msgs, ask_labels = build_msgs(record, drop_ids=drop)
     ask_labels = None if arm == "A" else ask_labels
     g, ttft, cached_m = ask_with_ttft(
-        ask_msgs + [{"role": "user", "content": question}],
+        ask_msgs,
         sid=(None if arm == "A" else sid),
         labels=ask_labels, gen=gen, want_cached=(arm == "A"))
     if g["st"] != 200:
@@ -385,14 +372,8 @@ def run_arm(arm, record, keep, gen, out):
                 cached, cached_src = cached_m, "metrics"
             else:
                 cached, cached_src = None, "unmeasured"
-    kept_text = "".join(m["content"] for m in ask_msgs
-                        if isinstance(m.get("content"), str))
-    if fact and q_src == "fact":
-        # fact 题才有标准答案可判定；原始问题无标准答案 → open-qa
-        verdict = ("correct" if fact[1] in answer else
-                   judge_deleted(answer, fact[1], kept_text))
-    else:
-        verdict = "open-qa"
+    # 真实 agent 语义：回答原始问题，无标准答案，判定交由人工对照
+    verdict = "open-qa"
     out["ask"] = {"st": g["st"], "wall": g["wall"], "ttft": ttft,
                   "prompt": prompt, "cached": cached,
                   "cached_src": cached_src,
@@ -400,8 +381,6 @@ def run_arm(arm, record, keep, gen, out):
                                  else max(0, prompt - cached)),
                   "answer": answer[:4000]}
     out["question"] = question
-    out["q_src"] = q_src
-    out["fact"] = fact
     out["verdict"] = verdict
     out["prep_wall"] = prep["wall"]
     out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
