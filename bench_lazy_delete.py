@@ -355,6 +355,8 @@ def aggregate(trajs, arms):
             acc["cached"] = acc.get("cached", 0) + q["cached"]
             acc["del_wall"] = acc.get("del_wall", 0) + d["delete"]["wall"]
             acc["surgery"] = acc.get("surgery", 0) + d["delete"]["surgery_ms"]
+            acc["del_tokens"] = (acc.get("del_tokens", 0)
+                                 + d["delete"]["tokens"])
             if d.get("verdict") == "correct":
                 correct += 1
         if not n:
@@ -367,6 +369,7 @@ def aggregate(trajs, arms):
                                if acc.get("prompt") else None),
                   "del_wall_mean_s": round(acc["del_wall"] / n, 3),
                   "surgery_mean_ms": round(acc["surgery"] / n, 1),
+                  "del_tokens_mean": round(acc.get("del_tokens", 0) / n),
                   "correct_rate": round(correct / n, 3)}
     return out
 

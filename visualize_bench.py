@@ -88,6 +88,8 @@ def overview_html(rep):
         row("提问重算 token 均值", "recomputed_mean",
             lambda v: f"{v:.0f}" if v is not None else "N/A"),
         row("事实题答对率", "correct_rate", pct),
+        row("删除 token 均值<br><small>仅 B 臂</small>", "del_tokens_mean",
+            lambda v: f"{v:.0f}" if v is not None else "—"),
         row("删除总耗时均值 (s)<br><small>仅 B 臂</small>", "del_wall_mean_s"),
         row("手术时间均值 (ms)<br><small>仅 B 臂</small>", "surgery_mean_ms",
             lambda v: f"{v:.0f}" if v is not None else "—"),
@@ -151,8 +153,10 @@ def traj_html(traj):
 
     def g_del(d):
         dd = d.get("delete") or {}
-        return (f"{dd.get('wall')}s / 手术{dd.get('surgery_ms')}ms"
-                if dd.get("n") else "—")
+        if not dd.get("n"):
+            return "—"
+        return (f"{dd.get('tokens')} tok / {dd.get('n')} 段 · "
+                f"{dd.get('wall')}s（手术 {dd.get('surgery_ms')}ms）")
 
     perf = "".join([
         prow("提问 TTFT", g_ttf),
