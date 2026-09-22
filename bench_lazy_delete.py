@@ -276,6 +276,9 @@ def run_arm(arm, record, keep, gen, out):
     prep = chat(full_msgs, sid=sid, labels=full_labels, max_tokens=1)
     log("prep", st=prep["st"], wall=prep["wall"])
     if prep["st"] != 200:
+        print(f"    !! prep st={prep['st']} "
+              f"{json.dumps(prep['resp'], ensure_ascii=False)[:300]}",
+              flush=True)
         out["error"] = f"prep failed st={prep['st']}"
         return
 
@@ -305,6 +308,10 @@ def run_arm(arm, record, keep, gen, out):
     g, ttft = ask_with_ttft(ask_msgs + [{"role": "user", "content": question}],
                             sid=(None if arm == "A" else sid),
                             labels=ask_labels, gen=gen)
+    if g["st"] != 200:
+        print(f"    !! ask st={g['st']} "
+              f"{json.dumps(g['resp'], ensure_ascii=False)[:300]}",
+              flush=True)
     answer, cached, prompt = "", 0, 0
     if g["st"] == 200:
         try:
