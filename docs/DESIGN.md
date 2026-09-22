@@ -234,12 +234,32 @@ AMORTIZE/EXACT 的语义差异首次可精确测量**。
 
 ## 8. 限制与后续
 
-- 服务内全局锁串行化请求（max_num_seqs=4 引擎可并发，但手术与账本需互斥）；
-  多请求真并行的逐出竞争（手术中新块被逐出）待加固。
-- `vllm serve` 官方 OpenAI API 直接挂接待做（当前为内嵌引擎的自有 REST）。
+### 已消除（cache-edit-prod-hardening 加固后）
+
+- **免空闲手术**：手术不再要求调度器全空——手术闭包经 patched
+  `EngineCore.post_step`（繁忙 decode 每步触发）+ `_idle_state_callbacks`
+  （空闲）投递到引擎主循环线程执行，与调度器互斥。长生成在途时删除 ~0.1s
+  完成（实测），手术源块逐出风险由主循环线程原子性 + `avail` 降级消除。
+- **会话规模**：链注册表由单链 LRU-4 改为 `session_id` 键控多会话（上限
+  `CACHE_EDIT_MAX_SESSIONS`，默认 32）+ WAL 持久化（`CACHE_EDIT_STATE_DIR`）
+  + API 进程重启重建；`cache_labels` 支持 `occurrence` 消歧重复内容。
+- **多段合并手术**：`CACHE_EDIT_MERGE_SPANS=1` 时一次删除多个 span（单次
+  surgery、接缝收窄为 1），旋转按复合 R(−ΣΔ) 逐行分解。
+- **批次手术 + 逐行 delta 旋转**：worker 侧同层 copies 合并为单次
+  gather→rotate→scatter；逐行 delta（前缀行 0 恒等，免 mask）。
+- **版本适配层**：内部 API 五处依赖收拢到 `cache_edit_plugin/compat.py`，
+  启动 `compat.check()` 探测 + 不兼容时明确禁用（health 端点暴露
+  `compat` 报告）。
+
+### 仍保留
+
+- 命令通道仍为 ZMQ REQ/REP + API 侧锁串行（D3 并发化未做——手术本就
+  经引擎主循环串行，读 op 并发收益有限，留作后续）。
 - 手术源块依赖原链仍被缓存——若原链已被逐出，planner 停止注入，压缩流
   自然回退为部分重算（安全降级，不报错）。
 - text-only：vision token 的 mRoPE 平移不均匀（t≠h≠w），本插件不处理
   （数学文档 §3.2 边界说明）。
+- 多请求真并行下的逐出竞争（手术新块在注册后被逐出）与 LRU 压力下的
+  审计未全量压测。
 - eager 与图模式（入图）均已验证（见 §7 图模式小节）；图模式首次启动有
   ~1 分钟编译开销（有缓存），后续启动恢复正常。

@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: Apache-2.0
+"""会话键控链注册表 + WAL 持久化（cache-edit-prod-hardening D4）。
+
+数据模型：{session_id: {"chains": [...], "deleted": {ref: ts},
+                        "pending": [...], "ts": float}}
+  - chains：该会话的链（每链 = {"ids": [...], "labels": {ref:(A,B)}, "ts"}），
+    会话内 LRU（CACHE_EDIT_MAX_CHAINS，默认 4）
+  - deleted：该会话已删 ref → 删除时间（CACHE_EDIT_REF_TTL 过期清理，默认 24h）
+  - pending：懒删除队列（CACHE_EDIT_LAZY_DELETE>0 时独立端点的删除先入队，
+    累计达阈值或显式 flush 才合并手术）。每项
+    {"ref", "chain_ts", "A", "B"}——坐标锁定入队时的链快照，立即手术压缩
+    同链后由 shift_pending 平移。
+
+持久化：每次会话变更（注册链 / 删除 / 入队 / flush）追加写全量快照到 JSONL
+WAL（CACHE_EDIT_STATE_DIR / wal.jsonl），启动重放重建；会话淘汰追加 evict
+事件。ids 内嵌（恢复链必需），单链 32K token ≈ 218KB，32 会话峰值 ~7MB。
+
+线程：注册表在 API 进程事件循环内单线程访问，WAL 追加用锁保护（进程内
+可能经 to_thread 触及）。
+"""
+
+import json
+import os
+import threading
+import time
+
+_MAX_SESSIONS = int(os.environ.get("CACHE_EDIT_MAX_SESSIONS", "32"))
+_MAX_CHAINS = int(os.environ.get("CACHE_EDIT_MAX_CHAINS", "4"))
+_REF_TTL = float(os.environ.get("CACHE_EDIT_REF_TTL", "86400.0"))
+_STATE_DIR = os.environ.get("CACHE_EDIT_STATE_DIR", "/tmp/cache_edit_state")
+
+
+def shift_span(a, b, spans):
+    """删除 spans（升序 [(A,B),...]）后，span (a,b) 的新坐标。
+
+    完全落入被删段或跨删除边界 → None（作废）；否则按 a 之前累计删除量
+    左移。serving 侧同名函数与此保持同构（懒删除平移用）。
+    """
+    for A, B in spans:
+        if a < B and b > A:
+            return None
+    before = sum(B - A for A, B in spans if B <= a)
+    return (a - before, b - before)
+
+
+class SessionRegistry:
+    def __init__(self):
+        self._sessions = {}      # sid -> {chains, deleted, pending, ts}
+        self._lock = threading.Lock()
+        self._wal_path = os.path.join(_STATE_DIR, "wal.jsonl")
+        self._replay()
+
+    # ---------------- WAL ----------------
+    def _append(self, event):
+        try:
+            os.makedirs(_STATE_DIR, exist_ok=True)
+            with self._lock:
+                with open(self._wal_path, "a") as f:
+                    f.write(json.dumps(event) + "\n")
+        except Exception as e:  # 持久化失败降级为纯内存，不阻断请求
+            print(f"[cache-edit] WAL append failed: {e}", flush=True)
+
+    def _replay(self):
+        if not os.path.exists(self._wal_path):
+            return
+        try:
+            with open(self._wal_path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    op = ev.get("op")
+                    sid = ev.get("session")
+                    if op == "snapshot" and sid:
+                        self._sessions[sid] = {
+                            "chains": ev.get("chains", []),
+                            "deleted": ev.get("deleted", {}),
+                            "pending": ev.get("pending", []),
+                            "ts": ev.get("ts", time.time()),
+                        }
+                    elif op == "evict" and sid:
+                        self._sessions.pop(sid, None)
+        except Exception as e:
+            print(f"[cache-edit] WAL replay failed: {e}", flush=True)
+        self._enforce_cap(persist=False)
+
+    def _enforce_cap(self, persist=True):
+        while len(self._sessions) > _MAX_SESSIONS:
+            oldest = min(self._sessions, key=lambda s: self._sessions[s]["ts"])
+            self._sessions.pop(oldest, None)
+            if persist:
+                self._append({"op": "evict", "session": oldest,
+                              "ts": time.time()})
+
+    def _persist(self, sid):
+        s = self._sessions.get(sid)
+        if s is None:
+            return
+        self._append({"op": "snapshot", "session": sid,
+                      "chains": s["chains"], "deleted": s["deleted"],
+                      "pending": s["pending"], "ts": s["ts"]})
+
+    def persist(self, sid):
+        """公开持久化入口（serving 侧在直接原地改链后调用）。"""
+        self._persist(sid)
+
+    # ---------------- 访问 ----------------
+    def _touch(self, sid):
+        s = self._sessions.get(sid)
+        if s is None:
+            s = {"chains": [], "deleted": {}, "pending": [],
+                 "ts": time.time()}
+            self._sessions[sid] = s
+            self._enforce_cap()
+        else:
+            s["ts"] = time.time()
+        return s
+
+    def register_chain(self, sid, ids, labels):
+        s = self._touch(sid)
+        s["chains"].append({"ids": list(ids), "labels": dict(labels),
+                            "ts": time.time()})
+        while len(s["chains"]) > _MAX_CHAINS:
+            s["chains"].pop(0)
+        self._persist(sid)
+        return s
+
+    def chains(self, sid):
+        s = self._sessions.get(sid)
+        return s["chains"] if s else []
+
+    def resolve_refs(self, sid, refs):
+        chains = self.chains(sid)
+        out = {}
+        for r in refs:
+            found = None
+            for ci in range(len(chains) - 1, -1, -1):
+                span = chains[ci]["labels"].get(r)
+                if span:
+                    found = (ci, span[0], span[1])
+                    break
+            if not found:
+                raise KeyError(r)
+            out[r] = found
+        if len({v[0] for v in out.values()}) > 1:
+            raise ValueError("edits span multiple chains; ambiguous")
+        return out
+
+    def update_chain_after_delete(self, sid, ci, compact_ids, labels_after):
+        s = self._sessions.get(sid)
+        if s is None or ci >= len(s["chains"]):
+            return
+        ch = s["chains"][ci]
+        ch["ids"] = list(compact_ids)
+        ch["labels"] = dict(labels_after)
+        ch["ts"] = time.time()
+        self._persist(sid)
+
+    def mark_deleted(self, sid, ref):
+        s = self._touch(sid)
+        s["deleted"][ref] = time.time()
+        self._expire_deleted(sid)
+        self._persist(sid)
+
+    def is_deleted(self, sid, ref):
+        s = self._sessions.get(sid)
+        return ref in (s["deleted"] if s else {})
+
+    def _expire_deleted(self, sid):
+        s = self._sessions.get(sid)
+        if not s:
+            return
+        now = time.time()
+        for ref in list(s["deleted"]):
+            if now - s["deleted"][ref] > _REF_TTL:
+                s["deleted"].pop(ref, None)
+
+    def remove_label(self, sid, ref):
+        s = self._sessions.get(sid)
+        if not s:
+            return
+        for ch in s["chains"]:
+            ch["labels"].pop(ref, None)
+
+    def list_refs(self, sid):
+        s = self._sessions.get(sid)
+        if not s:
+            return {"registered": {}, "deleted": {}}
+        registered = {}
+        for ch in s["chains"]:
+            registered.update(ch["labels"])
+        return {"registered": registered, "deleted": dict(s["deleted"])}
+
+    def all_sessions(self):
+        return dict(self._sessions)
+
+    # ---------------- 懒删除 pending 队列 ----------------
+    def enqueue_pending(self, sid, items):
+        """删除请求入队（坐标锁定当前链快照）。items: [{ref,chain_ts,A,B}]。"""
+        s = self._touch(sid)
+        s["pending"].extend(items)
+        self._persist(sid)
+        return list(s["pending"])
+
+    def pending(self, sid):
+        s = self._sessions.get(sid)
+        return list(s["pending"]) if s else []
+
+    def pending_tokens(self, sid):
+        s = self._sessions.get(sid)
+        return sum(p["B"] - p["A"] for p in s["pending"]) if s else 0
+
+    def pop_pending(self, sid):
+        """取出并清空队列（flush 用；失败组由调用方决定去留）。"""
+        s = self._sessions.get(sid)
+        if not s:
+            return []
+        out = s["pending"]
+        s["pending"] = []
+        self._persist(sid)
+        return out
+
+    def chain_by_ts(self, sid, ts):
+        s = self._sessions.get(sid)
+        if not s:
+            return None
+        for ch in s["chains"]:
+            if ch.get("ts") == ts:
+                return ch
+        return None
+
+    def shift_pending(self, sid, chain_ts, spans):
+        """链 chain_ts 被立即手术删除 spans 后，平移该链上的 pending 坐标。
+
+        pending 项落入被删区间 → 移除（目标内容已随手术删除）；跨链的
+        pending 不受影响。返回 (保留数, 移除数)。
+        """
+        s = self._sessions.get(sid)
+        if not s:
+            return 0, 0
+        kept, removed = [], 0
+        for p in s["pending"]:
+            if p.get("chain_ts") != chain_ts:
+                kept.append(p)
+                continue
+            ns = shift_span(p["A"], p["B"], spans)
+            if ns is None:
+                removed += 1
+            else:
+                p["A"], p["B"] = ns
+                kept.append(p)
+        s["pending"] = kept
+        if kept or removed:
+            self._persist(sid)
+        return len(kept), removed

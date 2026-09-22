@@ -12,6 +12,10 @@
       compare / sample 五个 RPC 方法（对 kv_caches / mamba bufs 做
       旋转+拷贝手术）
 
+  兼容层
+    - compat.py  集中全部 vLLM / vllm-ascend 内部 API 依赖点（D7），
+      启动探测；业务模块不直接引用内部符号。
+
 AMORTIZE 语义与 HF 版一致：
   - 16 层 full attention：后缀 K 的 rotary 维（64/256，NeoX half-split）
     δ-rotation（R(-Δ)）校准到删除后的新位置；K/V 行按块拷贝到新块
@@ -23,6 +27,8 @@ AMORTIZE 语义与 HF 版一致：
 
 import os
 
+from . import compat
+
 _ENABLED = os.environ.get("CACHE_EDIT_PLUGIN") == "1"
 
 
@@ -30,21 +36,33 @@ def register():
     """vllm.general_plugins entry point —— 在每个进程的 vllm import 时调用。"""
     if not _ENABLED:
         return
+
+    ok, report = compat.check()
+    print(f"[cache-edit-plugin] compat probe (pid={os.getpid()}):\n"
+          f"{compat.format_report(report)}", flush=True)
+
     # 1) vllm serve 集成（lmcache 风格）：API 进程挂路由/chat 中间件，
     #    EngineCore 子进程起 ZMQ 命令通道。离线 LLM() 用法下两者均不生效。
-    try:
-        from . import serving
-        serving.register_serving()
-    except Exception as e:
-        print(f"[cache-edit-plugin] serving patch skipped: {e}", flush=True)
-    # 2) worker 侧补丁（NPUWorker.cache_edit_* RPC 方法）
-    try:
-        from vllm_ascend.worker import worker as npu_worker_mod
-    except Exception as e:  # pragma: no cover
-        print(f"[cache-edit-plugin] skip worker patch (no vllm_ascend): {e}",
-              flush=True)
+    #    依赖 engine 侧四点（hasher/block_pool/block_hash/engine_core）。
+    if all(report["points"][p]["status"] == "ok"
+           for p in ("hasher_shim", "block_pool", "block_hash",
+                     "engine_core")):
+        try:
+            from . import serving
+            serving.register_serving()
+        except Exception as e:
+            print(f"[cache-edit-plugin] serving patch skipped: {e}",
+                  flush=True)
+    else:
+        print("[cache-edit-plugin] serving DISABLED: engine-side compat "
+              "points missing (native server still available)", flush=True)
+
+    # 2) worker 侧补丁（NPUWorker.cache_edit_* RPC 方法）。依赖 npu_worker 点。
+    if report["points"]["npu_worker"]["status"] != "ok":
+        print("[cache-edit-plugin] NPUWorker patch DISABLED: npu_worker compat "
+              "point missing", flush=True)
         return
-    cls = getattr(npu_worker_mod, "NPUWorker", None)
+    cls = compat.get_npu_worker_class()
     if cls is None:  # pragma: no cover
         return
     if getattr(cls, "_cache_edit_patched", False):

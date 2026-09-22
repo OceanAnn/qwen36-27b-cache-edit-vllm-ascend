@@ -25,13 +25,17 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── docs/
 │   ├── DESIGN.md                # 设计文档（语义/架构/算法/验证）
 │   ├── AGENT-TEST.md            # 真实 agent 流模拟测试计划（27 用例）与结果
+│   ├── LAZY-BENCH-GUIDE.md      # 懒删除基准测试部署指南（其他机器复现）
 │   └── position-calibration-math.md   # δ-rotation 数学（完整推导与实测锚点）
 ├── cache_edit_plugin/           # ★ 插件本体（pip install -e 安装）
 │   ├── __init__.py              #   register()：NPUWorker 补丁 + serve 模式注册
 │   ├── serving.py               #   serve 模式集成层（路由/中间件/链注册表/
-│   │                            #   ZMQ 命令通道/无状态 cache_labels 协议）
+│   │                            #   ZMQ 命令通道/无状态 cache_labels 协议/
+│   │                            #   懒删除 pending 队列 + flush/reset 端点）
 │   ├── surgery_planner.py       #   engine-core 侧：哈希链复算/块分配/行级手术计划/
-│   │                            #   哈希注册/W 窗口/uncache
+│   │                            #   哈希注册/W 窗口/幂等删除/部分缓存复用/uncache
+│   ├── session_state.py         #   会话键控注册表 + WAL 持久化 + 懒删除队列
+│   ├── compat.py                #   vLLM/vllm-ascend 内部 API 适配层（五点探测）
 │   └── worker_ops.py            #   worker 侧（collective_rpc 触达 TP ranks）：
 │                                #   paged K δ-rotation + K/V 行拷贝 + GDN 槽拷贝
 ├── pyproject.toml               # vllm.general_plugins entry point 注册
@@ -44,12 +48,16 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── real_scenario_test.py        # ★ 真实场景批量测试（A/B/C 三臂 + HTML 可视化）
 ├── sliding_window_test.py       # ★ 滑动窗口删除测试（真实 agent 节奏 vs 批删）
 ├── visualize_real_results.py    # real_report.html 渲染器
+├── bench_lazy_delete.py         # ★ 懒删除基准（多轨迹四臂：性能/精度/KV）
+├── visualize_bench.py           # ★ 基准报告渲染（总览+每条数据明细）
+├── run_lazy_bench.sh            # ★ 基准一键运行（起 serve→测→报告→释放卡）
 ├── test_serve_mode.py           # serve 模式冒烟（9 项：透传/打标/删除/审计/verify）
 ├── test_agent_flow.py           # 真实 agent 流模拟（27 用例，docs/AGENT-TEST.md）
 ├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc，eager）
 ├── test_surgery_e2e_graph.py    # 引擎级 e2e —— 图模式（入图）变体
 ├── test_surgery_e2e_graph2.py   # 图模式 EXACT 归因实验（W 窗口逐位复现）
 ├── dataset/                     # 真实轨迹样例（生产数据，不入库）
+├── results_lazy_bench/          # 基准输出（report.html/json + requests.jsonl）
 ├── run_vllm_serve.sh            # ★ 服务启动器（标准 vllm serve CLI + 插件）
 ├── run_example3_serve.sh        # serve 协议删除矩阵（K=1..4）
 ├── run_real_scenario.sh         # 批量测试一键运行（自动起服务）
@@ -238,3 +246,101 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
   手术注入以整块为单位，跨段行级映射由 planner 自动处理。
 - 滑窗（边走边删）每条缝后有愈合轮，缺口不累积——**建议 agent 采用
   滑动窗口节奏而非攒批删除**（实测全程重算追平不删除基线）。
+
+---
+
+## 生产加固（cache-edit-prod-hardening）
+
+四类生产化短板已收口：**免空闲手术**（手术不再等引擎全空）、**多会话状态**
+（session 键控 + WAL 持久化 + 重启恢复）、**手术批量化 + 多段合并**、
+**vLLM 内部 API 适配层**。全部向后兼容：不带扩展字段的请求 100% 原生透传。
+
+### 新增环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `CACHE_EDIT_IDLE_WAIT` | `0` | `1` = 回退到旧"等引擎空闲再手术"路径 |
+| `CACHE_EDIT_MERGE_SPANS` | `0` | `1` = 一次删除多段时单次手术（接缝收窄为 1）|
+| `CACHE_EDIT_LAZY_DELETE` | `0` | `>0` = 独立端点删除懒累计阈值（token 数）：先入 pending 队列，达阈值/显式 flush/链被立即手术时才合并执行。`0` = 立即删除（默认，语义不变）|
+| `CACHE_EDIT_MAX_SESSIONS` | `32` | 会话数上限（LRU 淘汰最老）|
+| `CACHE_EDIT_MAX_CHAINS` | `4` | 每会话内链 LRU 容量 |
+| `CACHE_EDIT_STATE_DIR` | `/tmp/cache_edit_state` | WAL 持久化目录（API 进程重启重建账本，含懒删除 pending 队列）|
+| `CACHE_EDIT_REF_TTL` | `86400` | 已删 ref 记录过期秒数（24h）|
+| `CACHE_EDIT_SURGERY_BATCH` | `0` | `>0` = 手术 gather/scatter 分批行数 |
+
+### 新增协议字段 / 端点
+
+- **`session_id`**（chat body 与 `/v1/cache_edits` 可选，缺省 `"default"`）：
+  按会话隔离链注册表，多会话互不挤占；ref 查找/删除限定会话作用域。
+- **`cache_labels[].occurrence`**（可选，默认 1）：`content` 多次出现时定位
+  第 n 次（消歧重复 tool_result）。
+- **`GET /v1/cache/refs?session_id=`**：查询会话在册/已删 ref。
+- **`GET /v1/cache/inspect`**：返回按会话分组的账本 + 引擎侧命中对账
+  （`engine_cached_blocks` 区分"账本在但缓存已逐出"；`pending` 为懒删除
+  待执行队列）。
+- **`POST /v1/cache_edits/flush`**（可选 body `{"session_id": ...}`，缺省
+  全部会话）：强制执行懒删除 pending 队列（按链分组、每组一次合并手术）。
+- **`/v1/cache_edits` 懒删除回执**（`CACHE_EDIT_LAZY_DELETE>0` 时）：未达
+  阈值返回 `deferred` 明细（HTTP 200 + `deferred`/`deferred_total_tokens`
+  字段）；ref 生命周期与立即删除一致（入队即移除标签并记账，重复删除
+  409）。坐标安全：立即手术压缩同链后自动平移队列坐标。
+  请求级 **`defer`** 字段可覆盖进程级开关（实验混跑用）。
+- **`POST /v1/cache/reset`**：清空引擎 prefix cache（基准测试臂间隔离用，
+  不影响账本/WAL）。
+- **health** 响应增加 `compat` 字段（五点内部 API 探测报告）。
+
+---
+
+## 懒删除基准测试（bench_lazy_delete）
+
+在多轨迹数据集上对**性能（TTFT/TPOT/E2E）、精度（输入输出可审计）、
+KV 收益**做四臂对比（A 原生 / B 立即删 / C 懒-乐观 / D 懒-保守），
+报告结构：总览（聚合）+ 每条数据的性能与问答对照。
+
+```bash
+# 数据：dataset/ 下放任意多条 example3 同构轨迹（*.json）
+# 一键运行（起 serve → 多轨迹四臂基准 → report.html → 释放卡）：
+bash run_lazy_bench.sh dataset          # 或指定单文件
+
+# 产出：
+#   results_lazy_bench/report.html    浏览器打开（总览 + 每条数据明细）
+#   results_lazy_bench/report.json    全部汇总数据
+#   results_lazy_bench/requests.jsonl 逐请求原始记录（含回答全文）
+```
+
+指标口径：E2E/删除时延逐请求实测（非流式）；TTFT 取 vLLM `/metrics`
+臂级差分；**TPOT = (E2E−TTFT)/(生成token数−1)**——引擎 TPOT 直方图仅
+统计流式请求（插件 v1 的 `stream=true` + 扩展字段返回 400），此为定义式
+计算，均值与引擎统计等价、无 P50/P90 分布。
+
+详细部署指南（其他机器复现）：[docs/LAZY-BENCH-GUIDE.md](docs/LAZY-BENCH-GUIDE.md)。
+
+### 实测（2026-09-21，910B×4 TP=4，后四卡 4-7，图模式）
+
+- **免空闲手术**：2048-token 长生成在途时下发删除，**0.1s 完成**
+  （surgery 30.4ms），生成 7346 字不打断——旧行为需等生成结束（~60s+）。
+- **多会话**：会话隔离 11/11、WAL 重启恢复（`sessions` 重放、ref 状态重建）、
+  引擎缓存已逐出后删除 409 安全降级。
+- **多段合并**：一次删 2 段（ref1+ref3）5/5，幸存 ref2 可续删。
+- **懒删除（`CACHE_EDIT_LAZY_DELETE=4000`）**：功能 21/21——入队回执
+  `deferred`、重复删 409、阈值自动 flush（3 段一次手术）、显式 flush 端点、
+  内联手术自动平移队列坐标（flush 删除 token 数精确）、压缩链命中复用、
+  重启 WAL 恢复 pending + 缓存清空后 flush 安全降级。性能对照（4×1800
+  token 段）：攒批 wall **0.72s** vs 逐次删除 2.50s（**3.5×**），手术
+  **17.8ms** vs 387.5ms（**21.7×**）——逐次删除每次为剩余链重新注入，
+  攒批只在最后注入一次；且合并手术复合旋转浮点误差源更少（精度更优）。
+- **回归**：test_serve_mode 9/9（含 D1 免空闲后空闲路径）+ agent_flow
+  27/27 + real_scenario/sliding_window；懒删除关闭（默认）下行为与旧版
+  完全一致。
+
+### 实测数字汇总（example3，删除档位矩阵 K=1..4）
+
+| K | 删除 token | surgery_ms | B 臂前缀命中 | verdict |
+|---|---|---|---|---|
+| 1 | 67 | 1014.5 | 26112/28416 (92%) | text_sim 0.493 |
+| 2 | 243 | 1735.0 | 24576/28240 (87%) | text_sim 0.27 |
+| 3 | 2783 | 2047.7 | 21504/25700 (84%) | text_sim 0.355 |
+| 4 | 3081 | 2279.8 | 19968/25402 (79%) | text_sim 0.536 |
+
+核心事实（终端总数 1297167/在线 68722/离线 1218445/私接 10007）在 A/B 臂
+逐字一致（AMORTIZE 残影语义，删旧 tool_result 不丢关键数据）。

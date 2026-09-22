@@ -13,24 +13,36 @@
 """
 
 import json
-from types import SimpleNamespace
+
+from . import compat
 
 
-def _shim(token_ids):
-    """构造 request_block_hasher 可食的最小请求垫片。"""
-    return SimpleNamespace(
-        block_hashes=[], all_token_ids=list(token_ids),
-        num_tokens=len(token_ids), mm_features=None, mm_hashes=None,
-        mm_positions=None, mm_items=None, lora_request=None, cache_salt=None,
-        prompt_embeds=None)
+def _compact_map(orig_len, spans):
+    """非重叠 span [A,B) → (src_of[p], delta_of[p])，p ∈ 压缩流 C。
+
+    src_of[p] = C 第 p 个 token 在原流的位置；delta_of[p] = 该位置之前
+    已删除的 token 总数（= 该行需旋转的 R(-Δ) 量；前缀行 delta=0）。
+    """
+    is_del = [False] * orig_len
+    for A, B in spans:
+        for i in range(A, B):
+            is_del[i] = True
+    src_of, delta_of = [], []
+    cumdel = 0
+    for i in range(orig_len):
+        if is_del[i]:
+            cumdel += 1
+        else:
+            src_of.append(i)
+            delta_of.append(cumdel)
+    return src_of, delta_of
 
 
 class SurgeryPlanner:
     def __init__(self, core):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
-        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+        FullAttentionSpec, MambaSpec = compat.get_kv_cache_specs()
 
-        self._mkkey = make_block_hash_with_group_id
+        self._mkkey = compat.get_block_hash_factory()
         self.core = core
         self.kcm = core.scheduler.kv_cache_manager
         self.bp = self.kcm.block_pool
@@ -51,7 +63,7 @@ class SurgeryPlanner:
 
     # ---------------- 哈希 ----------------
     def chain_hashes(self, token_ids):
-        return self.hasher(_shim(token_ids))
+        return self.hasher(compat.make_hasher_shim(token_ids))
 
     def cached_block(self, h, gid):
         blk = self.bp.get_cached_block(h, [gid])
@@ -59,19 +71,32 @@ class SurgeryPlanner:
 
     # ---------------- 手术 ----------------
     def delete_span(self, orig_ids, A, B, skip_blocks=0):
-        """删除 orig_ids[A:B]。orig_ids 须已完整入前缀缓存。
+        """删除 orig_ids[A:B]（单段）。返回回执。兼容入口。"""
+        return self._do_surgery(orig_ids, [(A, B)], skip_blocks)
 
-        skip_blocks=k（W 窗口旋钮）：跳过注入接缝后的前 k 个块 —— 这些块
-        不注入哈希，后续请求自然重算（fresh KV 自动按链哈希注册），其后
-        的块仍注入（旋转 AMORTIZE）。k=0 纯 AMORTIZE；k 覆盖全部后缀
-        块即 EXACT 语义。
+    def delete_spans(self, orig_ids, spans, skip_blocks=0):
+        """一次手术删除多个不重叠 span（[(A,B),...]），接缝注入数收窄为 1。
 
-        返回回执。
+        旋转按复合 R(−ΣΔ) 逐行分解（每行带累计删除量 delta，前缀行 delta=0
+        恒等），与逐段手术数学等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))）。返回回执
+        （含 compact_ids + spans）。
         """
-        assert 0 < A < B <= len(orig_ids)
+        return self._do_surgery(orig_ids, [tuple(s) for s in spans],
+                                skip_blocks)
+
+    def _do_surgery(self, orig_ids, spans, skip_blocks=0):
+        """核心手术：删除 spans 后压缩流 C，行级计划 + mamba 残影 + 注册。
+
+        orig_ids 须已完整入前缀缓存。skip_blocks=k（W 窗口旋钮）：跳过注入
+        接缝后的前 k 个块（后续请求自然重算）；k=0 纯 AMORTIZE。
+        """
         bs = self.bs
-        C = orig_ids[:A] + orig_ids[B:]
-        delta = B - A
+        spans = sorted(spans)
+        for A, B in spans:
+            assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
+        src_of, delta_of = _compact_map(len(orig_ids), spans)
+        C = [orig_ids[i] for i in src_of]
+        total_delta = len(orig_ids) - len(C)
         h_orig = self.chain_hashes(orig_ids)
         h_C = self.chain_hashes(C)
         F_orig, F_C = len(h_orig), len(h_C)
@@ -92,45 +117,51 @@ class SurgeryPlanner:
                 "original chain fully evicted; nothing to operate on")
 
         # ---- C 的注入块（full-attn）----
+        # 已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复用：只注入
+        # 缺失块，既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
         copies, reg, new_blocks = [], [], []
-        start_j = A // bs
+        injected_j = []
+        start_j = spans[0][0] // bs
         for j in range(start_j + skip_blocks, F_C):
-            src_abs, dst_rows, rotate = [], [], []
+            key = self._mkkey(h_C[j], self.fa_group_id)
+            if self.bp.cached_block_hash_to_block.get_one_block(key) is not None:
+                continue  # 已缓存 → 复用，无需注入
+            src_abs, dst_rows, deltas = [], [], []
             ok = True
             for p in range(j * bs, (j + 1) * bs):
-                sp = p if p < A else p + delta
+                sp = src_of[p]
                 if sp >= avail * bs:      # 源行超出连续可用前缀（尾区/逐出）
                     ok = False
                     break
                 src_abs.append(sp)
                 dst_rows.append(p % bs)
-                rotate.append(p >= A)
+                deltas.append(delta_of[p])
             if not ok:
                 break
             blk = self.bp.get_new_blocks(1)[0]
             copies.append({"dst_block": blk.block_id,
                            "src_abs": src_abs,
                            "dst_rows": dst_rows,
-                           "rotate": rotate})
+                           "deltas": deltas})
             new_blocks.append(blk)
-            reg.append((self._mkkey(h_C[j], self.fa_group_id), blk))
+            reg.append((key, blk))
+            injected_j.append(j)
 
         # ---- mamba 状态注入（残影：复用最深可用快照）----
-        # hybrid 前缀命中被 mamba 门控：C 链上若无任何已注册的 mamba 状态，
-        # 下一请求零命中——即使 full-attn 纯前缀块全部在缓存（实测：
-        # 删除靠会话尾部的段时 start_j ≥ F_C → copies=0 → 旧代码跳过
-        # mamba 注册 → 压缩流完全丢失前缀命中）。因此 copies=0 且非
-        # W 窗口（mini-prefill 会自行注册）时，也必须在 C 链最深块
-        # 注册一份 mamba 快照（源取原链最深可用快照 = 残影语义）。
-        if copies:
-            j_deep = start_j + skip_blocks + len(copies) - 1  # C 侧最深注入块
+        # hybrid 前缀命中被 mamba 门控：C 链上若无任何 mamba 状态则下一请求
+        # 零命中。已缓存快照复用，这里只注入缺失的。
+        if injected_j:
+            j_deep = max(injected_j)      # C 侧最深注入块
         elif skip_blocks == 0 and F_C > 0:
-            j_deep = F_C - 1  # 纯前缀场景兜底：C 链最深整块
+            j_deep = F_C - 1              # 纯前缀场景兜底：C 链最深整块
         else:
-            j_deep = None  # W 窗口：mini-prefill 重算并自行注册
+            j_deep = None                 # W 窗口：mini-prefill 重算并自行注册
         mamba_specs = []
         if j_deep is not None:
             for gid, layer_idxs in self.mamba_groups:
+                mkey = self._mkkey(h_C[j_deep], gid)
+                if self.bp.cached_block_hash_to_block.get_one_block(mkey) is not None:
+                    continue  # 快照已缓存 → 复用
                 src_blk = None
                 # 深者优先：多次删除后当前链末块未必注册（上次手术的
                 # 注入深度受限），取最深可用的状态快照（残影语义）
@@ -147,11 +178,30 @@ class SurgeryPlanner:
                                     "src_slot": src_blk.block_id,
                                     "dst_slot": dst.block_id})
                 new_blocks.append(dst)
-                reg.append((self._mkkey(h_C[j_deep], gid), dst))
+                reg.append((mkey, dst))
+
+        # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
+        if not copies and not mamba_specs:
+            self.bp.free_blocks(new_blocks)
+            return {
+                "cache_deleted_input_tokens": total_delta,
+                "orig_len": len(orig_ids),
+                "compact_len": len(C),
+                "src_blocks_available": avail,
+                "blocks_injected": 0,
+                "blocks_skipped": skip_blocks,
+                "mamba_groups_injected": 0,
+                "verify": None,
+                "compact_ids": C,
+                "spans": spans,
+                "already_cached": True,
+                "compact_full_blocks": F_C,
+                "cached_full_blocks": F_C,
+            }
 
         # ---- worker 张量手术（4 rank）----
         # 注意：物理块号 ≠ 链上第 k 块（分配顺序决定），必须传映射表
-        spec = {"delta": delta,
+        spec = {"delta": total_delta,
                 "block_size": bs,
                 "src_blocks": src_block_ids,
                 "full_attn": {"layer_indices": self.fa_layers,
@@ -167,25 +217,38 @@ class SurgeryPlanner:
             verify = d.get("verify", verify)
 
         # ---- 哈希注册 + 释放为已缓存态 ----
+        # reg 里都是分配前已确认缺失的块（引擎主循环单线程，无并发注册竞态），
+        # 直接写入即可。
         for key, blk in reg:
             blk.block_hash = key
             self.bp.cached_block_hash_to_block.insert(key, blk)
         self.bp.free_blocks(new_blocks)
 
+        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
+        # 手术只能从源链完整块取行，压缩链末块若需源链部分块区域则放弃注入
+        # （深度 < F_C）。独立端点删除后无重发兜底，API 侧据此触发补算，
+        # 否则连续删除时 avail 逐轮缩水（级联）直至 409。
+        depth = 0
+        for j in range(F_C):
+            if self.bp.cached_block_hash_to_block.get_one_block(
+                    self._mkkey(h_C[j], self.fa_group_id)) is not None:
+                depth += 1
+            else:
+                break
+
         return {
-            "cache_deleted_input_tokens": delta,
+            "cache_deleted_input_tokens": total_delta,
             "orig_len": len(orig_ids),
             "compact_len": len(C),
             "src_blocks_available": avail,
             "blocks_injected": len(copies),
             "blocks_skipped": skip_blocks,
             "mamba_groups_injected": len(mamba_specs),
-            "expected_hit_tokens": (
-                (start_j + skip_blocks + len(copies)) * bs if copies
-                else min(start_j + skip_blocks, F_C) * bs if skip_blocks
-                else F_C * bs),
             "verify": verify,
             "compact_ids": C,
+            "spans": spans,
+            "compact_full_blocks": F_C,
+            "cached_full_blocks": depth,
         }
 
     # ---------------- 验证辅助 ----------------

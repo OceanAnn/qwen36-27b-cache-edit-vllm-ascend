@@ -18,12 +18,15 @@
 """
 
 import json
+import os
 
 import torch
 
 THETA = 1e7          # Qwen3.6 rope base
 ROTARY_DIM = 64      # partial RoPE：仅前 64/256 维携带位置
 SUB_PAGES = 12       # 1536-token 块 = 12 × 128-token kernel 页
+# 手术 gather/scatter 分批（行数）；0 = 不分批。控制 NPU 临存峰值。
+_SURGERY_BATCH = int(os.environ.get("CACHE_EDIT_SURGERY_BATCH", "0"))
 
 
 def _iter_kv(mr):
@@ -62,18 +65,32 @@ def _rotary_factors(delta: int, dtype, device):
     return cos, sin  # [32]
 
 
+_INV_FREQ_CACHE = {}
+
+
+def _inv_freq(device):
+    """inv_freq [half] 张量（每进程缓存一次，逐行旋转复用）。"""
+    half = ROTARY_DIM // 2
+    key = f"{device}:{half}"
+    if key not in _INV_FREQ_CACHE:
+        inv = [1.0 / (THETA ** (2.0 * i / ROTARY_DIM)) for i in range(half)]
+        _INV_FREQ_CACHE[key] = torch.tensor(inv, dtype=torch.float32,
+                                            device=device)
+    return _INV_FREQ_CACHE[key]
+
+
 def cache_edit_surgery(self, spec_json: str):
     """执行手术（本 rank 分片）。spec 由 engine-core 侧 planner 构造：
 
     {
-      "delta": int,
+      "delta": int,           # 总删除量（单段；多段合并时为 ΣΔ，仅回执用）
       "full_attn": {
         "layer_indices": [3,7,...,63],
         "copies": [
           {"dst_block": int,
            "src_abs":   [int,...],   # 每行的绝对源 token 号（原流坐标）
            "dst_rows":  [int,...],   # 目标块内行号 0..1535
-           "rotate":    [bool,...]}  # 后缀行（需 R(-Δ)）
+           "deltas":    [int,...]}   # 每行旋转量（0=前缀行，恒等）
         ]
       },
       "mamba": {
@@ -97,38 +114,49 @@ def cache_edit_surgery(self, spec_json: str):
 
     fa = spec.get("full_attn")
     if fa:
-        cos = sin = None
-        if delta:
-            cos, sin = _rotary_factors(delta, torch.float32, mr.device)
         for li in fa["layer_indices"]:
             K, V = mr.kv_caches[li][0], mr.kv_caches[li][1]
+            # 批量化：合并本层全部 copies 的行计划，一次 gather→rotate→scatter
+            # （新块彼此互不相交、源块只读，批量无读写冲突）
+            s_pages, s_rows, d_pages, d_rows, deltas = [], [], [], [], []
             for c in fa["copies"]:
-                src_abs = c["src_abs"]
-                dst_rows = c["dst_rows"]
-                rot = c["rotate"]
+                db = c["dst_block"] * SUB_PAGES
+                for sp, dr, dlt in zip(c["src_abs"], c["dst_rows"],
+                                       c["deltas"]):
+                    spg, srw = _phys_page(sp)
+                    s_pages.append(spg)
+                    s_rows.append(srw)
+                    d_pages.append(db + dr // 128)
+                    d_rows.append(dr % 128)
+                    deltas.append(dlt)
+            if not s_pages:
+                continue
+            s_page = torch.tensor(s_pages, device=K.device)
+            s_row = torch.tensor(s_rows, device=K.device)
+            d_page = torch.tensor(d_pages, device=K.device)
+            d_row = torch.tensor(d_rows, device=K.device)
+            dlt_t = torch.tensor(deltas, device=K.device)  # [n] int
 
-                # 源/目标页（行级，支持接缝块跨物理块）
-                s_idx = [_phys_page(sp) for sp in src_abs]
-                d_idx = [(c["dst_block"] * SUB_PAGES + dr // 128, dr % 128)
-                         for dr in dst_rows]
-                s_page = torch.tensor([x[0] for x in s_idx],
-                                      device=K.device)
-                s_row = torch.tensor([x[1] for x in s_idx], device=K.device)
-                d_page = torch.tensor([x[0] for x in d_idx],
-                                      device=K.device)
-                d_row = torch.tensor([x[1] for x in d_idx], device=K.device)
-                rot_t = torch.tensor(rot, device=K.device)
-
-                V[d_page, d_row, 0] = V[s_page, s_row, 0]
-                k = K[s_page, s_row, 0].to(torch.float32)  # [n, 256]
-                if delta:
+            n = len(s_pages)
+            chunk = _SURGERY_BATCH if _SURGERY_BATCH > 0 else n
+            for i in range(0, n, chunk):
+                sl = slice(i, i + chunk)
+                V[d_page[sl], d_row[sl], 0] = V[s_page[sl], s_row[sl], 0]
+                k = K[s_page[sl], s_row[sl], 0].to(torch.float32)  # [m, 256]
+                d = dlt_t[sl]
+                if bool((d != 0).any()):
+                    # 逐行旋转：delta=0 的前缀行角度为 0 → cos=1/sin=0，
+                    # 自然恒等，无需 mask；多段合并的行各自带累计 Δ
                     half = ROTARY_DIM // 2
+                    inv = _inv_freq(K.device)  # [half]
+                    ang = (-d.float()[:, None]) * inv[None, :]  # [m, half]
+                    c = torch.cos(ang)
+                    s = torch.sin(ang)
                     x1, x2 = k[:, :half], k[:, half:ROTARY_DIM]
-                    x1n = x1 * cos - x2 * sin
-                    x2n = x1 * sin + x2 * cos
-                    k_rot = torch.cat([x1n, x2n, k[:, ROTARY_DIM:]], dim=-1)
-                    k = torch.where(rot_t[:, None], k_rot, k)
-                K[d_page, d_row, 0] = k.to(K.dtype)
+                    x1n = x1 * c - x2 * s
+                    x2n = x1 * s + x2 * c
+                    k = torch.cat([x1n, x2n, k[:, ROTARY_DIM:]], dim=-1)
+                K[d_page[sl], d_row[sl], 0] = k.to(K.dtype)
 
     mb = spec.get("mamba")
     if mb:
