@@ -31,6 +31,11 @@ import sys
 import time
 import urllib.request
 
+# 直连 serve，免疫 http_proxy 环境变量（localhost 访问不该走代理，
+# 否则网关返回 502 / bench 全部请求失败）
+urllib.request.install_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from replay_trajectory import (  # noqa: E402
     _serialize_assistant, _serialize_tool_result, _tools_text, load_records)
