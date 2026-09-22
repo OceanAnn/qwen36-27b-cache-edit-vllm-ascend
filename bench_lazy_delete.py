@@ -35,11 +35,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from replay_trajectory import (  # noqa: E402
     _serialize_assistant, _serialize_tool_result, _tools_text, load_records)
 
-BASE = "http://localhost:8000"
+BASE = os.environ.get("BENCH_BASE_URL", "http://localhost:8000")
 HONEST = ["不知道", "无法", "没有相关", "未提供", "缺少", "无法确定",
           "没有数据", "未获取", "无法获取", "暂无"]
 LOOKUP = ["查看", "提取", "返回结果", "回顾", "查询", "需要从", "读取"]
-LAZY_TOKENS = 4096
+LAZY_TOKENS = 4096   # 缺省回退值；--lazy-tokens / health 回显优先
 
 ROWS = []                       # 逐请求明细（requests.jsonl）
 CUR = {"traj": "-", "arm": "-"}  # 当前轨迹/臂标记（log 用）
@@ -524,6 +524,7 @@ def aggregate(trajs):
 
 
 def main():
+    global BASE, LAZY_TOKENS
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", default="dataset",
                     help="轨迹 JSON 文件或目录（目录取全部 *.json）")
@@ -531,11 +532,20 @@ def main():
     ap.add_argument("--arms", default="A,B,C,D")
     ap.add_argument("--keep-recent", type=int, default=5)
     ap.add_argument("--gen-tokens", type=int, default=8)
+    ap.add_argument("--base-url", default=BASE,
+                    help="serve 地址（默认 %s，可用 BENCH_BASE_URL 环境变量）"
+                         % BASE)
+    ap.add_argument("--lazy-tokens", type=int, default=None,
+                    help="懒删除阈值；缺省读服务端 health 回显"
+                         "（CACHE_EDIT_LAZY_DELETE），再回退 4096")
     args = ap.parse_args()
+    BASE = args.base_url.rstrip("/")
     os.makedirs(args.out_dir, exist_ok=True)
 
     if os.path.isdir(args.dataset):
-        files = sorted(glob.glob(os.path.join(args.dataset, "*.json")))
+        files = sorted(set(
+            glob.glob(os.path.join(args.dataset, "*.json"))
+            + glob.glob(os.path.join(args.dataset, "*.jsonl"))))
     else:
         files = [args.dataset]
     if not files:
@@ -544,10 +554,13 @@ def main():
     st, h = call("/v1/cache/edit/health")
     if st != 200 or not h.get("ok"):
         raise SystemExit(f"serve not ok: {st}")
+    if args.lazy_tokens is not None:
+        LAZY_TOKENS = args.lazy_tokens
     ttft_ok, has_pc = probe_metrics_support()
 
     report = {"meta": {
         "datasets": files, "keep_recent": args.keep_recent,
+        "base_url": BASE,
         "lazy_threshold": LAZY_TOKENS, "gen_tokens": args.gen_tokens,
         "ttft_metrics_ok": ttft_ok, "pc_counters": has_pc,
         "tpot_note": ("TPOT=(E2E-TTFT)/(gen-1) 定义式；引擎 TPOT 直方图"
