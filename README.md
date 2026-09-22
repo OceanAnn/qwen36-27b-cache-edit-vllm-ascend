@@ -34,16 +34,10 @@ qwen36-27b-cache-edit-vllm-ascend/
 │   │                            #   懒删除 pending 队列 + flush/reset 端点）
 │   ├── surgery_planner.py       #   engine-core 侧：哈希链复算/块分配/行级手术计划/
 │   │                            #   哈希注册/W 窗口/幂等删除/部分缓存复用/uncache
-│   ├── session_state.py         #   会话键控注册表（链单调 cid）+ WAL
-│   │                            #   持久化（有界压缩）+ 懒删除队列
-│   ├── compat.py                #   vLLM/vllm-ascend 内部 API 适配层
-│   │                            #   （五点探测 + 模型常量第六点校验）
-│   ├── textutil.py              #   纯函数（标签定位/span 平移/offset 边界）
-│   │                            #   —— serving/registry 单一来源，零依赖
+│   ├── session_state.py         #   会话键控注册表 + WAL 持久化 + 懒删除队列
+│   ├── compat.py                #   vLLM/vllm-ascend 内部 API 适配层（五点探测）
 │   └── worker_ops.py            #   worker 侧（collective_rpc 触达 TP ranks）：
 │                                #   paged K δ-rotation + K/V 行拷贝 + GDN 槽拷贝
-├── tests/                       # ★ 纯函数单元测试（无 NPU/无 torch，任何
-│                                #   机器可跑：python -m pytest tests/）
 ├── pyproject.toml               # vllm.general_plugins entry point 注册
 ├── replay_trajectory.py         # 轨迹解析库（伪 JSON 修复/消息序列化，
 │                                #   被 serve 测试工具引用；CLI 面向已移除的
@@ -133,38 +127,25 @@ EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行
 2. 删除后客户端重发的 messages 应是**去掉已删段后**的形态（与压缩链
    逐字对齐，前缀才能命中）；
 3. `cache_reference` 全局单次使用：未声明→404、已删→409；批内重复/跨链
-   混删→400；打标请求暂不支持 `stream=true` 与 `n>1`（v1，均 400）；
+   混删→400；打标请求暂不支持 `stream=true`（v1）；
 4. `window_blocks`：0=纯 AMORTIZE（毫秒级删除、零重算、保留残影）；
-   ≥后缀块数=EXACT（真遗忘）；
-5. **删除段不能从 prompt 首 token 开始**（标签位于渲染后 prompt 最前
-   → 400，v1 不支持；chat template 前缀使实际几乎不可触发）；
-6. **采样参数白名单透传**：带扩展字段的请求透传
-   `temperature / top_p / top_k / min_p / stop / stop_token_ids / seed /
-   repetition_penalty / presence_penalty / frequency_penalty /
-   max_tokens`（未携带的字段用引擎默认，与原生请求一致）；
-   `CACHE_EDIT_PASSTHROUGH_SAMPLING=0` 回退旧行为（仅
-   temperature/max_tokens）；
-7. 数值字段非法（非数值/越界，含 `occurrence≤0`）→ 400 带字段名
-   （不再以 500 暴露未捕获异常）。
+   ≥后缀块数=EXACT（真遗忘）。
 
 响应在标准字段之外附加：`usage.cached_tokens / recomputed_tokens /
 cache_deleted_input_tokens`、`deleted[]`（手术回执：tokens/surgery_ms/
-blocks_injected/**verify_checked_rows/verify_mismatch/verify_coverage**
-——写回自检摘要，披露实际校验范围，默认首拷贝项前 64 行，
-`CACHE_EDIT_VERIFY_ROWS` 可调）、`cache_labels_registered`。
+blocks_injected）、`cache_labels_registered`。
 
 专属端点：
 
 | 端点 | 用途 |
 |---|---|
 | `POST /v1/cache_edits` `{"edits":[...], "window_blocks":0}` | 独立批量删除（原子） |
-| `GET /v1/cache/inspect` | 链账本（含链 `cid`）+ 引擎块级审计（**近似快照**：非互斥读，值可能瞬时滞后） |
+| `GET /v1/cache/inspect` | 链账本 + 引擎块级审计 |
 | `POST /v1/cache/verify` `{"text":"hi","max_tokens":64}` | 自包含 A/B 命中验证（debug） |
-| `GET /v1/cache/edit/health` | 健康检查（compat 六点：五点 API + model-constants） |
+| `GET /v1/cache/edit/health` | 健康检查 |
 
-错误码：`400` 校验/歧义（含非法数值字段、A=0 边界、n>1）；`404` 引用未
-声明；`409` 已删过/手术目标不在缓存（链不足一块或被逐出）/模型常量
-不符时手术拒绝。
+错误码：`400` 校验/歧义；`404` 引用未声明；`409` 已删过/手术目标不在缓存
+（链不足一块或被逐出）。
 
 ### 最小流程（agent 视角）
 
@@ -178,17 +159,6 @@ blocks_injected/**verify_checked_rows/verify_mismatch/verify_coverage**
 ---
 
 ## 测试体系
-
-### 纯函数单元测试（无 NPU，任何机器）
-
-```bash
-python -m pytest tests/        # 期望：78 passed
-```
-
-覆盖：`shift_span`（作废三态/多段/同源断言）、标签 occurrence 定位、
-offset 边界定位、伪 JSON 修复状态机、删除策略、答案对比、被删段三态
-判定、行级压缩映射、模型常量校验、SessionRegistry（WAL 压缩重放
-等价/TTL 清扫/cid/旧格式兼容）。
 
 ### 冒烟（9 项，~8 分钟）
 
@@ -297,9 +267,6 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 | `CACHE_EDIT_STATE_DIR` | `/tmp/cache_edit_state` | WAL 持久化目录（API 进程重启重建账本，含懒删除 pending 队列）|
 | `CACHE_EDIT_REF_TTL` | `86400` | 已删 ref 记录过期秒数（24h）|
 | `CACHE_EDIT_SURGERY_BATCH` | `0` | `>0` = 手术 gather/scatter 分批行数 |
-| `CACHE_EDIT_PASSTHROUGH_SAMPLING` | `1` | `0` = 打标请求采样参数回退旧行为（仅 temperature/max_tokens，其余忽略）|
-| `CACHE_EDIT_VERIFY_ROWS` | `64` | 手术写回自检行数上限（性能换覆盖，实际值随回执披露）|
-| `CACHE_EDIT_WAL_COMPACT_LINES` | `512` | WAL 压缩行数阈值（另有 32MB 字节阈值，先到先压缩）|
 
 ### 新增协议字段 / 端点
 
@@ -321,39 +288,6 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 - **`POST /v1/cache/reset`**：清空引擎 prefix cache（基准测试臂间隔离用，
   不影响账本/WAL）。
 - **health** 响应增加 `compat` 字段（五点内部 API 探测报告）。
-
----
-
-## 质量收口（cache-edit-hardening-v2）
-
-在 prod-hardening 之后对全插件做代码审查收口，五类短板一次修复，
-**全部向后兼容**（无扩展字段请求仍 100% 原生透传）：
-
-- **引擎状态访问一致性**：`/v1/cache/reset` 改经引擎主循环派发执行
-  （与手术同一互斥路径，不再在命令通道线程直写 block pool）；
-  `inspect`/`probe` 保持即时直读（近似快照，语义已标注）；
-  空闲 drain 回调一次性注册（不再随删除次数无限累积）；ZMQ 命令通道
-  异常分级日志 + 上下文终止优雅退出。
-- **协议契约硬化**：数值字段非法（`window_blocks`/`max_tokens`/
-  `occurrence` 等）→ 400 带字段名（不再 500）；打标请求**采样参数
-  白名单透传**（`n>1`/`stream` 显式 400）；手术回执新增写回自检摘要
-  `verify_checked_rows/verify_mismatch/verify_coverage`。
-- **注册表存储维护**：WAL 有界压缩（行/字节阈值触发全量快照重写 +
-  原子替换，重放语义不变）；已删 ref TTL 惰性全量清扫（静默会话不再
-  永久残留）；链身份改**单调 cid**（消除同 tick float== 二义），
-  旧 WAL 重放自动兼容（ts 兜底匹配补 cid）。
-- **离线测试基建**：`tests/` 纯函数单元测试（78 项，无 NPU/无 torch，
-  任何机器 `python -m pytest tests/`）；模型常量启动校验第六点
-  （θ/rotary 维/子页数 vs hf_config + worker 张量布局，不符
-  **fail-closed** 拒绝手术）；`bench_lazy_delete` 参数化
-  （`--base-url`/`--lazy-tokens`）；runner 脚本路径自定位。
-- **标签定位去 O(n²)**：全文单次编码 + offset mapping 定位（不支持
-  的 tokenizer 自动回退逐前缀路径）；`shift_span` 等纯函数单一来源
-  （`textutil.py`）；死代码清理（`_rotary_factors`、失效 CLI）。
-
-e2e 测试回执修复：`expected_hit_tokens`（已移除键）改为
-`cached_full_blocks × block_size` 推导；D0/D1 阶段后重播种原链
-（`uncache(C)` 会连带弹出与 ids 共享的首块哈希注册）。
 
 ---
 

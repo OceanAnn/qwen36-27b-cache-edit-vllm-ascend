@@ -1,5 +1,5 @@
 #!/bin/bash
-cd "$(dirname "$(readlink -f "$0")")" || exit 1
+cd /workspace/qwen36-27b-cache-edit/vllm_plugin
 if ! curl -s -m 3 http://localhost:8000/v1/cache/edit/health | grep -q '"ok":true'; then
   echo "ERROR: serve not reachable (先运行 run_vllm_serve.sh)"; exit 1
 fi

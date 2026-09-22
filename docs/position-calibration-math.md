@@ -5,9 +5,8 @@
 > 的位置校准机制对比。纯数学视角，不含实现代码。
 > 所有标注"实测"的数字来自四卡（Ascend 910B × 4）真实模型运行。
 > 注：文中引用的验证脚本（probe_arch.py / test_math.py 等）属开发期的
-> HF 参照实现，**未随本包发布**；本包的对应验证为 test_surgery_e2e.py /
-> test_surgery_e2e_graph.py 与 serve 模式套件（test_serve_mode /
-> test_agent_flow，见 DESIGN.md §7）。
+> HF 参照实现，不在本包内；本包的对应验证为 test_surgery_e2e.py /
+> test_vllm_service.py（见 DESIGN.md §7）。
 
 ---
 
@@ -251,8 +250,7 @@ NaN，自动回退 reference——一步路径反而比 32B 的两步内核**精
 
 ## 8. 实测证据锚点
 
-每条数学性质在开发期参照实现中都有对应验证（下列脚本未随本包发布，
-结论由本包的 e2e / serve 套件继承）：
+每条数学性质在本仓库都有对应的验证：
 
 | 数学性质 | 验证 | 实测结果 |
 |---|---|---|

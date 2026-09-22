@@ -8,14 +8,5 @@ version = "0.1.0"
 description = "AMORTIZE cache edit plugin for vLLM-Ascend (Qwen3.6-27B hybrid)"
 requires-python = ">=3.10"
 
-[project.optional-dependencies]
-# 纯函数单元测试（无 NPU / torch / vllm 依赖）：pip install -e .[test]
-test = ["pytest"]
-
-# 显式包发现：项目根还有 dataset/、tests/ 等非包目录，避免 setuptools
-# flat-layout 多顶层包误报
-[tool.setuptools]
-packages = ["cache_edit_plugin"]
-
 [project.entry-points."vllm.general_plugins"]
 cache_edit = "cache_edit_plugin:register"

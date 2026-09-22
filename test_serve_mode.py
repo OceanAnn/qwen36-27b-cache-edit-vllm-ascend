@@ -121,14 +121,9 @@ def main():
                   {"edits": [{"type": "delete", "cache_reference": "toolu_b"}]})
     check("re-delete -> 409", st == 409, f"st={st}")
     st, ins = call("/v1/cache/inspect")
-    # inspect 返回按会话分组的结构：{"sessions": {sid: {"chains", "deleted",
-    # "pending"}}, "engine": {...}}；engine 侧字段为近似快照（非互斥读）
-    sessions = (ins.get("sessions") or {}) if st == 200 else {}
-    n_chains = sum(len(v.get("chains", [])) for v in sessions.values())
-    n_deleted = sum(len(v.get("deleted", [])) for v in sessions.values())
     check("inspect", st == 200 and ins.get("engine", {}).get("status") == "ok",
-          f"sessions={len(sessions)} chains={n_chains} "
-          f"deleted={n_deleted}")
+          f"chains={len(ins.get('registry_chains', []))} "
+          f"deleted={ins.get('known_deleted')}")
 
     print("== T5 verify（debug）==")
     st, v = call("/v1/cache/verify", {"text": "刚才讨论了什么？",
