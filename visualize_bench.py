@@ -110,6 +110,40 @@ def overview_html(rep):
             f"</small></h2><table>{head}{rows}</table>{charts}{note}")
 
 
+def questions_html(rep):
+    """问题清单：每条轨迹一行（问题 / 期望 / 三臂判定 + 性能）。"""
+    rows = []
+    for i, t in enumerate(rep["trajectories"], 1):
+        arms = t.get("arms", {})
+        if not any("ask" in (arms.get(a) or {}) for a in ARMS):
+            continue
+        a0 = next(arms[a] for a in ARMS
+                  if a in arms and "ask" in arms[a])
+        fact = a0.get("fact")
+        cells = []
+        for a in ARMS:
+            d = arms.get(a)
+            if not d or "ask" not in d:
+                cells.append('<td class=muted>—</td>')
+                continue
+            q = d["ask"]
+            cells.append(
+                f"<td>{verdict_badge(d.get('verdict'))}<br><small>"
+                f"TTFT {fmt_ms(q.get('ttft'))} · E2E {q.get('wall')}s"
+                f"</small></td>")
+        rows.append(
+            f"<tr><td>{i}</td><td>{esc(t['file'])}</td>"
+            f"<td>{esc(a0.get('question', ''))}</td>"
+            f"<td>{esc(f'{fact[0]} = {fact[1]}') if fact else '—'}</td>"
+            + "".join(cells) + "</tr>")
+    if not rows:
+        return ""
+    return ("<h2>② 问题清单</h2><table><tr><th>#</th><th>轨迹</th>"
+            "<th>问题</th><th>期望事实</th><th>A 原生</th>"
+            "<th>B cache-edit</th><th>C 修剪重算</th></tr>"
+            + "".join(rows) + "</table>")
+
+
 def traj_html(traj):
     arms = traj.get("arms", {})
     avail = [a for a in ARMS if a in arms]
@@ -220,7 +254,8 @@ td small{{color:#777}}
 <p class=muted>{len(m['datasets'])} 条轨迹 · 保留最近 {m['keep_recent']} 条
 tool_result · 生成 {m['gen_tokens']} token · 臂间 /v1/cache/reset 冷启动</p>
 {overview_html(rep)}
-<h2>② 每条数据明细</h2>
+{questions_html(rep)}
+<h2>③ 每条数据明细</h2>
 {trajs_html}
 <p class=muted>逐请求原始记录见 requests.jsonl。</p>
 </body></html>"""
