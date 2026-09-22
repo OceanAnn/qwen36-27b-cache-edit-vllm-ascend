@@ -227,11 +227,13 @@ def build_msgs(record, drop_ids=None):
             out.append({"role": m["role"], "content": c + "\n"})
             continue
         segs = []
+        dropped_here = False
         for b in c or []:
             t = b.get("type")
             if t == "tool_result":
                 tid = b.get("tool_use_id")
                 if tid in drop:
+                    dropped_here = True
                     continue
                 txt = _serialize_tool_result(b) + "\n"
                 segs.append(txt)
@@ -246,6 +248,13 @@ def build_msgs(record, drop_ids=None):
                 segs.append(b.get("text", "") + "\n")
         if segs:
             out.append({"role": m["role"], "content": "".join(segs)})
+        elif dropped_here:
+            # 消息壳保留：手术只删段文本，不删 <|im_start|>user…
+            # <|im_end|> 壳。客户端修剪若跳过空消息，ask 序列会在
+            # 第一个被删消息处与压缩链分叉 → B 臂命中崩到 C 水平。
+            # 保留空壳（content=""）使两序列逐 token 对齐（AMORTIZE
+            # 语义：位置保留、内容删除）。
+            out.append({"role": m["role"], "content": ""})
     return out, labels
 
 
