@@ -10,3 +10,7 @@ requires-python = ">=3.10"
 
 [project.entry-points."vllm.general_plugins"]
 cache_edit = "cache_edit_plugin:register"
+
+[tool.setuptools]
+# 显式声明唯一包，避免 flat-layout 自动发现把 results_* 等目录误判为包
+packages = ["cache_edit_plugin"]

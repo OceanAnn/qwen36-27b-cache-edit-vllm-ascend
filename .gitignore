@@ -1,7 +1,6 @@
+results_*/
 __pycache__/
 *.pyc
-*.log
-kernel_meta/
-.vllm_cache/
+/tmp/
 dataset/
-results/
+
