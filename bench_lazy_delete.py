@@ -107,24 +107,33 @@ def log(kind, **kw):
     return row
 
 
-# ---------------- /metrics（TTFT 逐请求差分）----------------
+# ---------------- /metrics（TTFT / 前缀命中 逐请求差分）----------------
 def _parse_metrics():
     with urllib.request.urlopen(BASE + "/metrics", timeout=30) as r:
         text = r.read().decode()
     out = {}
     for line in text.splitlines():
-        if not line.startswith("vllm:time_to_first_token_seconds"):
+        if line.startswith("#") or not line.strip():
             continue
+        name_part, _, val = line.rpartition(" ")
         try:
-            name_part, _, val = line.rpartition(" ")
             v = float(val)
         except Exception:
             continue
-        d = out.setdefault("ttft", {"sum": 0.0, "count": 0})
-        if "_sum" in name_part:
-            d["sum"] = v
-        elif "_count" in name_part:
-            d["count"] = int(v)
+        if name_part.startswith("vllm:time_to_first_token_seconds"):
+            d = out.setdefault("ttft", {"sum": 0.0, "count": 0})
+            if "_sum" in name_part:
+                d["sum"] = v
+            elif "_count" in name_part:
+                d["count"] = int(v)
+            continue
+        m = re.match(r"^(vllm:[a-zA-Z_]+)", name_part)
+        if m:
+            nm = m.group(1)
+            # 前缀命中计数器（跨 gpu/cpu/npu 标签求和；hit_rate 是 gauge 跳过）
+            if ("prefix_cache" in nm or "cache_query" in nm) \
+                    and "hit" in nm and "rate" not in nm:
+                out.setdefault("hits", {"sum": 0.0})["sum"] += v
     return out
 
 
@@ -140,16 +149,39 @@ def ttft_probe():
     return n >= 2
 
 
-def ask_with_ttft(msgs, sid, labels, gen):
-    """提问并做 TTFT 逐请求差分（窗口内只有这一个请求）。"""
+def cache_hit_probe():
+    """验证 /metrics 有前缀命中计数器（A 臂原生请求的命中计量来源：
+    原生 usage 不报 cached_tokens，只能从计数器差分）。计数器按整块
+    （block=1536 tok）计——探针 prompt 须超过一个块才可见增量。"""
+    b = _parse_metrics()
+    msgs = [{"role": "user",
+             "content": "缓存命中探针，用于验证前缀缓存计数器。" * 400}]
+    chat(msgs, max_tokens=2)
+    chat(msgs, max_tokens=2)  # 同 prompt 第二次应命中整块前缀
+    a = _parse_metrics()
+    d = a.get("hits", {}).get("sum", 0) - b.get("hits", {}).get("sum", 0)
+    ok = d > 0
+    print(f"  [probe] prefix-cache 命中计数器 Δ={d:.0f} "
+          f"({'OK' if ok else 'N/A，A 臂命中将不计量'})", flush=True)
+    return ok
+
+
+def ask_with_ttft(msgs, sid, labels, gen, want_cached=False):
+    """提问并做逐请求差分（窗口内只有这一个请求）：
+    TTFT = Δttft_sum/Δcount；cached = Δ命中计数器（可选）。"""
     m0 = _parse_metrics()
     g = chat(msgs, sid=sid, labels=labels, max_tokens=gen)
-    ttft = None
     a = _parse_metrics()
+    ttft = None
     b, ta = m0.get("ttft"), a.get("ttft")
     if b and ta and ta["count"] > b["count"]:
         ttft = round((ta["sum"] - b["sum"]) / (ta["count"] - b["count"]), 4)
-    return g, ttft
+    cached_m = None
+    if want_cached and m0.get("hits") and a.get("hits"):
+        d = a["hits"]["sum"] - m0["hits"]["sum"]
+        if d >= 0:
+            cached_m = int(round(d))
+    return g, ttft, cached_m
 
 
 # ---------------- 轨迹 ----------------
@@ -183,6 +215,9 @@ def build_msgs(record, drop_ids=None):
     drop = set(drop_ids or [])
     out = [{"role": "system", "content": record["_system"]}]
     labels = []
+    seen_tid = set()   # 同 tool_use_id 多处出现只标第一处
+    seen_txt = {}      # 相同内容 → occurrence 消歧（否则插件都定位到
+                       # 第一处出现，删除时 span 塌缩 → 后续 404）
     for m in record["request"]["messages"]:
         if m["role"] == "assistant":
             out.append({"role": "assistant", "content": _serialize_assistant(m)})
@@ -200,7 +235,13 @@ def build_msgs(record, drop_ids=None):
                     continue
                 txt = _serialize_tool_result(b) + "\n"
                 segs.append(txt)
-                labels.append({"cache_reference": tid, "content": txt})
+                if tid and tid not in seen_tid:
+                    seen_tid.add(tid)
+                    seen_txt[txt] = seen_txt.get(txt, 0) + 1
+                    lb = {"cache_reference": tid, "content": txt}
+                    if seen_txt[txt] > 1:
+                        lb["occurrence"] = seen_txt[txt]
+                    labels.append(lb)
             elif t == "text":
                 segs.append(b.get("text", "") + "\n")
         if segs:
@@ -217,6 +258,18 @@ def seg_text(record, tid):
             if b.get("type") == "tool_result" and b.get("tool_use_id") == tid:
                 return _serialize_tool_result(b)
     return ""
+
+
+def get_question(record):
+    """轨迹自带的原始用户问题（首条 user 消息的 text，与 sw_test 一致）。"""
+    msgs = record["request"]["messages"]
+    c0 = msgs[0].get("content") if msgs else None
+    if isinstance(c0, str):
+        texts = [c0]
+    else:
+        texts = [b.get("text", "") for b in c0 or []
+                 if b.get("type") == "text"]
+    return texts[-1].strip() if texts else ""
 
 
 def extract_fact(text):
@@ -259,17 +312,23 @@ def run_arm(arm, record, keep, gen, out):
     all_tids = [t for t, _ in tool_refs(record)]
     keep_tids = all_tids[-keep:] if len(all_tids) > keep else all_tids
     del_tids = [t for t in all_tids if t not in set(keep_tids)]
-    # 问题：优先保留段特征事实（可判定）；否则固定总结题
+    # 问题：轨迹自带的原始用户问题（提问时重新追加，模拟用户再次询问，
+    # 与 sw_test 一致）；提取不到才退回 fact 题/固定总结题
     fact = None
-    for t in reversed(keep_tids):
-        fact = extract_fact(seg_text(record, t))
+    question = get_question(record)
+    q_src = "original"
+    if not question:
+        for t in reversed(keep_tids):
+            fact = extract_fact(seg_text(record, t))
+            if fact:
+                break
         if fact:
-            break
-    if fact:
-        question = (f"根据之前的工具调用结果，{fact[0]} 的值是多少？"
-                    f"请给出详细分析过程与最终数字。")
-    else:
-        question = GEN_FALLBACK_Q
+            question = (f"根据之前的工具调用结果，{fact[0]} 的值是多少？"
+                        f"请给出详细分析过程与最终数字。")
+            q_src = "fact"
+        else:
+            question = GEN_FALLBACK_Q
+            q_src = "fallback"
 
     # 1) 准备：全量入缓存（模拟 agent 历史已在缓存；三臂一致）
     full_msgs, full_labels = build_msgs(record)
@@ -305,32 +364,43 @@ def run_arm(arm, record, keep, gen, out):
     drop = set() if arm == "A" else set(del_tids)
     ask_msgs, ask_labels = build_msgs(record, drop_ids=drop)
     ask_labels = None if arm == "A" else ask_labels
-    g, ttft = ask_with_ttft(ask_msgs + [{"role": "user", "content": question}],
-                            sid=(None if arm == "A" else sid),
-                            labels=ask_labels, gen=gen)
+    g, ttft, cached_m = ask_with_ttft(
+        ask_msgs + [{"role": "user", "content": question}],
+        sid=(None if arm == "A" else sid),
+        labels=ask_labels, gen=gen, want_cached=(arm == "A"))
     if g["st"] != 200:
         print(f"    !! ask st={g['st']} "
               f"{json.dumps(g['resp'], ensure_ascii=False)[:300]}",
               flush=True)
-    answer, cached, prompt = "", 0, 0
+    answer, cached, prompt, cached_src = "", 0, 0, "usage"
     if g["st"] == 200:
         try:
             answer = g["resp"]["choices"][0]["message"]["content"] or ""
         except Exception:
             pass
         cached, prompt = usage_cached(g["resp"])
+        if arm == "A":
+            # 原生 usage 不报 cached_tokens → 用 /metrics 计数器差分
+            if cached_m is not None:
+                cached, cached_src = cached_m, "metrics"
+            else:
+                cached, cached_src = None, "unmeasured"
     kept_text = "".join(m["content"] for m in ask_msgs
                         if isinstance(m.get("content"), str))
-    if fact:
+    if fact and q_src == "fact":
+        # fact 题才有标准答案可判定；原始问题无标准答案 → open-qa
         verdict = ("correct" if fact[1] in answer else
                    judge_deleted(answer, fact[1], kept_text))
     else:
         verdict = "open-qa"
     out["ask"] = {"st": g["st"], "wall": g["wall"], "ttft": ttft,
                   "prompt": prompt, "cached": cached,
-                  "recomputed": max(0, prompt - cached),
+                  "cached_src": cached_src,
+                  "recomputed": (None if cached is None
+                                 else max(0, prompt - cached)),
                   "answer": answer[:4000]}
     out["question"] = question
+    out["q_src"] = q_src
     out["fact"] = fact
     out["verdict"] = verdict
     out["prep_wall"] = prep["wall"]
@@ -338,9 +408,11 @@ def run_arm(arm, record, keep, gen, out):
                      "surgery_ms": round(surgery_ms, 1),
                      "tokens": deleted_tokens}
     log("ask", st=g["st"], wall=g["wall"], ttft=ttft, prompt=prompt,
-        cached=cached, answer=answer[:2000], verdict=verdict)
+        cached=cached, cached_src=cached_src, answer=answer[:2000],
+        verdict=verdict)
+    c_disp = "—" if cached is None else cached
     print(f"    ask: st={g['st']} TTFT={ttft} E2E={g['wall']}s "
-          f"cached={cached}/{prompt} verdict={verdict}"
+          f"cached={c_disp}/{prompt} verdict={verdict}"
           + (f" 删除={del_wall:.2f}s/手术{surgery_ms:.0f}ms"
              if arm == "B" else ""), flush=True)
 
@@ -357,9 +429,12 @@ def aggregate(trajs, arms):
             q = d["ask"]
             acc["e2e"] = acc.get("e2e", 0) + (q["wall"] or 0)
             acc["ttft"] = acc.get("ttft", 0) + (q["ttft"] or 0)
-            acc["recomputed"] = acc.get("recomputed", 0) + q["recomputed"]
             acc["prompt"] = acc.get("prompt", 0) + q["prompt"]
-            acc["cached"] = acc.get("cached", 0) + q["cached"]
+            # cached 可能 None（A 臂原生未计量）——未计量不进聚合
+            if q.get("cached") is not None:
+                acc["cached"] = (acc.get("cached") or 0) + q["cached"]
+                acc["recomputed"] = (acc.get("recomputed") or 0) \
+                    + (q.get("recomputed") or 0)
             acc["del_wall"] = acc.get("del_wall", 0) + d["delete"]["wall"]
             acc["surgery"] = acc.get("surgery", 0) + d["delete"]["surgery_ms"]
             acc["del_tokens"] = (acc.get("del_tokens", 0)
@@ -368,12 +443,15 @@ def aggregate(trajs, arms):
                 correct += 1
         if not n:
             continue
+        has_cached = acc.get("cached") is not None
         out[a] = {"n": n, "e2e_mean_s": round(acc["e2e"] / n, 3),
                   "ttft_mean_s": (round(acc["ttft"] / n, 4)
                                   if acc.get("ttft") else None),
-                  "recomputed_mean": round(acc["recomputed"] / n),
+                  "recomputed_mean": (round(acc["recomputed"] / n)
+                                      if has_cached else None),
                   "hit_rate": (round(acc["cached"] / acc["prompt"], 4)
-                               if acc.get("prompt") else None),
+                               if has_cached and acc.get("prompt")
+                               else None),
                   "del_wall_mean_s": round(acc["del_wall"] / n, 3),
                   "surgery_mean_ms": round(acc["surgery"] / n, 1),
                   "del_tokens_mean": round(acc.get("del_tokens", 0) / n),
@@ -411,10 +489,12 @@ def main():
     if st != 200 or not h.get("ok"):
         raise SystemExit(f"serve not ok: {st} {json.dumps(h)[:200]}")
     ttft_ok = ttft_probe()
+    cache_metrics_ok = cache_hit_probe()
 
     report = {"meta": {
         "datasets": files, "keep_recent": args.keep_recent,
         "gen_tokens": args.gen_tokens, "ttft_metrics_ok": ttft_ok,
+        "cache_metrics_ok": cache_metrics_ok,
         "tpot_note": ("TPOT 需流式逐 token 时延，插件 v1 不支持 "
                       "stream+扩展字段，本报告不采集")}, "trajectories": []}
 

@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """cache-edit 三臂基准报告：report.json → report.html。
 
-结构：① 总览（全轨迹聚合：TTFT / E2E / 命中 / 答对率）② 每条数据一节
-（问题与删除摘要 + 三臂输入输出对照 + 性能）。纯 Python 单文件 HTML。
+风格参考 sw_test_results/ex3_k5：顶部指标卡片 + 逐轨迹白卡
+（性能表 + 原始问题蓝框 + 三臂回答三列对照）。纯 Python 单文件 HTML。
 用法：python3 visualize_bench.py results_lazy_bench
 """
 import json
@@ -11,37 +11,8 @@ import os
 import sys
 
 ARMS = ["A", "B", "C"]
-ARM_NAME = {"A": "A 原生", "B": "B cache-edit", "C": "C 修剪重算"}
-COLOR = {"A": "#6b7280", "B": "#2563eb", "C": "#dc2626"}
-
-W, H, PAD = 720, 190, 46
-
-
-def svg_bars(data, title, fmt="{:.2f}", unit=""):
-    arms = [a for a in ARMS if data.get(a) is not None]
-    if not arms:
-        return "<p class=muted>（该指标不可用）</p>"
-    ymax = max(data[a] for a in arms)
-    bw = (W - 2 * PAD) / len(arms) * 0.5
-    p = [f'<svg viewBox="0 0 {W} {H}" class=chart>']
-    for gy in range(3):
-        v = ymax * 1.15 * (gy + 1) / 3
-        y = H - PAD - v * (H - 2 * PAD) / (ymax * 1.15)
-        p.append(f'<line x1={PAD} y1={y:.1f} x2={W-PAD} y2={y:.1f} '
-                 f'stroke=#e5e7eb/><text x={PAD-5} y={y+4:.1f} '
-                 f'text-anchor=end class=tick>{fmt.format(v)}</text>')
-    for i, a in enumerate(arms):
-        x = PAD + (i + 0.5) * (W - 2 * PAD) / len(arms) - bw / 2
-        h = data[a] * (H - 2 * PAD) / (ymax * 1.15)
-        p.append(f'<rect x={x:.1f} y={H-PAD-h:.1f} width={bw:.1f} '
-                 f'height={h:.1f} fill={COLOR[a]} rx=3/>')
-        p.append(f'<text x={x+bw/2:.1f} y={H-PAD-h-5:.1f} text-anchor=middle '
-                 f'class=bval>{fmt.format(data[a])}{unit}</text>')
-        p.append(f'<text x={x+bw/2:.1f} y={H-PAD+14} text-anchor=middle '
-                 f'class=tick>{ARM_NAME[a]}</text>')
-    p.append(f'<text x={W//2} y=14 text-anchor=middle class=ctitle>'
-             f'{title}</text></svg>')
-    return "".join(p)
+ARM_NAME = {"A": "A · 原生", "B": "B · cache-edit", "C": "C · 修剪重算"}
+HD_CLS = {"A": "hd-a", "B": "hd-b", "C": "hd-c"}
 
 
 def esc(s):
@@ -57,26 +28,69 @@ def pct(v):
     return f"{v*100:.1f}%" if v is not None else "N/A"
 
 
+def fmt_tok(v):
+    return f"{v:.0f}" if v is not None else "—"
+
+
+def hit_of(q):
+    if q.get("cached") is None or not q.get("prompt"):
+        return None
+    return q["cached"] / q["prompt"]
+
+
 def verdict_badge(v):
     if v == "correct":
-        return '<span class=b-ok>答对</span>'
+        return '<span class="vb ok">答对</span>'
     if v == "open-qa":
-        return '<span class=b-blue>开放问答（未判定）</span>'
+        return '<span class="vb blue">开放问答</span>'
     if v in ("honest", "lookup", "abnormal"):
-        return f'<span class=b-warn>{v}</span>'
+        return f'<span class="vb warn">{v}</span>'
     if v == "residual":
-        return '<span class=b-warn>residual</span>'
+        return '<span class="vb warn">residual</span>'
     if v == "hallucinate":
-        return '<span class=b-red>hallucinate</span>'
+        return '<span class="vb bad">hallucinate</span>'
     return esc(v or "-")
+
+
+def arm_perf_line(d):
+    q = d.get("ask") or {}
+    hit = hit_of(q)
+    return (f"TTFT {fmt_ms(q.get('ttft'))} · E2E {q.get('wall')}s · "
+            f"命中 {pct(hit)} · 重算 {fmt_tok(q.get('recomputed'))} tok")
 
 
 def overview_html(rep):
     ov = rep.get("overall", {})
+    trajs = rep["trajectories"]
+    n_ok = sum(1 for t in trajs for a in ARMS
+               if (t.get("arms", {}).get(a) or {}).get("ask"))
+    cards = []
+
+    def card(v, k):
+        cards.append(f'<div class="card"><div class="v">{v}</div>'
+                     f'<div class="k">{k}</div></div>')
+
+    card(len(trajs), "轨迹文件")
+    card(f"{n_ok}/{len(trajs) * 3}", "三臂成功")
+    for a in ARMS:
+        card(pct((ov.get(a) or {}).get("hit_rate")),
+             f"{ARM_NAME[a].split(' · ')[0]} 提问命中")
+    for a in ("B", "C"):
+        card(fmt_tok((ov.get(a) or {}).get("recomputed_mean")),
+             f"{ARM_NAME[a].split(' · ')[0]} 重算 tok 均值")
+    b_r = (ov.get("B") or {}).get("recomputed_mean")
+    c_r = (ov.get("C") or {}).get("recomputed_mean")
+    if b_r is not None and c_r is not None:
+        card(f"{c_r - b_r:.0f}", "B vs C 每条节省 tok")
+    if (ov.get("B") or {}).get("del_tokens_mean") is not None:
+        card(f"{ov['B']['del_tokens_mean']:.0f}", "B 删除 tok 均值")
+        card(f"{ov['B'].get('del_wall_mean_s', 0):.2f}s", "B 删除耗时均值")
+        card(f"{ov['B'].get('surgery_mean_ms', 0):.0f}ms", "B 手术耗时均值")
+
     head = ("<tr><th>指标</th>" + "".join(f"<th>{ARM_NAME[a]}</th>"
                                           for a in ARMS) + "</tr>")
 
-    def row(label, key, f=lambda v: v if v is not None else "N/A"):
+    def row(label, key, f=lambda v: "N/A" if v is None else v):
         return ("<tr><td>" + label + "</td>" + "".join(
             f"<td>{f((ov.get(a) or {}).get(key))}</td>" for a in ARMS)
             + "</tr>")
@@ -85,90 +99,75 @@ def overview_html(rep):
         row("提问 TTFT 均值", "ttft_mean_s", fmt_ms),
         row("提问 E2E 均值 (s)", "e2e_mean_s"),
         row("前缀命中率", "hit_rate", pct),
-        row("提问重算 token 均值", "recomputed_mean",
-            lambda v: f"{v:.0f}" if v is not None else "N/A"),
+        row("提问重算 token 均值", "recomputed_mean", fmt_tok),
         row("事实题答对率", "correct_rate", pct),
-        row("删除 token 均值<br><small>仅 B 臂</small>", "del_tokens_mean",
-            lambda v: f"{v:.0f}" if v is not None else "—"),
-        row("删除总耗时均值 (s)<br><small>仅 B 臂</small>", "del_wall_mean_s"),
-        row("手术时间均值 (ms)<br><small>仅 B 臂</small>", "surgery_mean_ms",
-            lambda v: f"{v:.0f}" if v is not None else "—"),
-    ])
-    charts = "".join([
-        svg_bars({a: (ov.get(a) or {}).get("ttft_mean_s") for a in ARMS},
-                 "提问 TTFT 均值（越低越好）", "{:.2f}", "s"),
-        svg_bars({a: (ov.get(a) or {}).get("e2e_mean_s") for a in ARMS},
-                 "提问 E2E 均值（越低越好）", "{:.2f}", "s"),
+        row("删除 token 均值<br><small>仅 B</small>", "del_tokens_mean",
+            fmt_tok),
+        row("删除总耗时均值 (s)<br><small>仅 B</small>", "del_wall_mean_s"),
+        row("手术时间均值 (ms)<br><small>仅 B</small>", "surgery_mean_ms",
+            lambda v: fmt_tok(v)),
     ])
     m = rep["meta"]
-    note = (f"<p class=muted>每臂流程：全量入缓存（模拟历史）→ "
-            f"[B: 插件删除旧段] → 修剪后提问（保留最近 {m['keep_recent']} 条 "
-            f"tool_result，A 臂不删全量提问）· 生成 {m['gen_tokens']} token · "
-            f"TTFT 逐请求 /metrics 差分 · "
-            f"{esc(m.get('tpot_note', ''))}</p>")
-    return (f"<h2>① 总览 <small>({len(rep['trajectories'])} 条轨迹聚合)"
-            f"</small></h2><table>{head}{rows}</table>{charts}{note}")
+    a_note = ("A 臂命中经 /metrics 计数器差分计量（原生 usage 不报 "
+              "cached_tokens）" if m.get("cache_metrics_ok")
+              else "A 臂命中未计量（本引擎 /metrics 无前缀命中计数器）")
+    note = (f"<p class=meta>每臂：重新注入（性能不计）→ [B: 插件删除旧段，"
+            f"单独计时] → 提问（保留最近 {m['keep_recent']} 条 tool_result，"
+            f"A 臂不删全量提问）· 生成 {m['gen_tokens']} token · "
+            f"臂间 reset 冷启动 · {a_note}</p>")
+    return (f'<h2>总览</h2><div class="cards">{"".join(cards)}</div>'
+            f"<table>{head}{rows}</table>{note}")
 
 
 def questions_html(rep):
-    """问题清单：每条轨迹一行（问题 / 期望 / 三臂判定 + 性能）。"""
     rows = []
     for i, t in enumerate(rep["trajectories"], 1):
         arms = t.get("arms", {})
         if not any("ask" in (arms.get(a) or {}) for a in ARMS):
             continue
-        a0 = next(arms[a] for a in ARMS
-                  if a in arms and "ask" in arms[a])
-        fact = a0.get("fact")
         cells = []
         for a in ARMS:
             d = arms.get(a)
             if not d or "ask" not in d:
                 cells.append('<td class=muted>—</td>')
                 continue
-            q = d["ask"]
             cells.append(
                 f"<td>{verdict_badge(d.get('verdict'))}<br><small>"
-                f"TTFT {fmt_ms(q.get('ttft'))} · E2E {q.get('wall')}s"
-                f"</small></td>")
-        rows.append(
-            f"<tr><td>{i}</td><td>{esc(t['file'])}</td>"
-            f"<td>{esc(a0.get('question', ''))}</td>"
-            f"<td>{esc(f'{fact[0]} = {fact[1]}') if fact else '—'}</td>"
-            + "".join(cells) + "</tr>")
+                f"TTFT {fmt_ms(d['ask'].get('ttft'))} · "
+                f"E2E {d['ask'].get('wall')}s</small></td>")
+        q = next((arms[a].get("question") for a in ARMS
+                  if a in arms and arms[a].get("question")), "")
+        rows.append(f"<tr><td>{i}</td><td>{esc(t['file'])}</td>"
+                    f"<td>{esc(q)}</td>" + "".join(cells) + "</tr>")
     if not rows:
         return ""
-    return ("<h2>② 问题清单</h2><table><tr><th>#</th><th>轨迹</th>"
-            "<th>问题</th><th>期望事实</th><th>A 原生</th>"
+    return ("<h2>问题清单</h2><table><tr><th>#</th><th>轨迹</th>"
+            "<th>提问（原始用户问题）</th><th>A 原生</th>"
             "<th>B cache-edit</th><th>C 修剪重算</th></tr>"
             + "".join(rows) + "</table>")
 
 
-def traj_html(traj):
+def traj_html(i, traj):
     arms = traj.get("arms", {})
     avail = [a for a in ARMS if a in arms]
-    h = [f'<details open class=traj><summary><b>数据：{esc(traj["file"])}</b> '
-         f'<small>({traj.get("n_segs")} 段 · 删除 {traj.get("n_del")} 保'
-         f'{len(traj.get("keep_ids", [])) or ""}留最近)</small></summary>']
-    a0 = arms.get(avail[0], {}) if avail else {}
-    q = a0.get("question", "")
-    fact = a0.get("fact")
-    h.append(f'<h3>输入</h3><table>'
-             f'<tr><td style="width:110px"><b>问题</b></td><td>{esc(q)}</td>'
-             f'</tr>'
-             + (f'<tr><td><b>期望事实</b></td><td>{esc(fact[0])} = '
-                f'{esc(fact[1])}</td></tr>' if fact else "")
-             + f'<tr><td><b>上下文</b></td><td>原始 {traj.get("n_segs")} 条 '
-             f'tool_result，保留最近 5 条、删除 {traj.get("n_del")} 条'
-             f'（A 臂全量；B 臂插件删除后命中压缩链；C 臂客户端修剪重算）'
-             f'</td></tr></table>')
-    # 性能表
-    head = ("<tr><th>指标</th>" + "".join(f"<th>{ARM_NAME[a]}</th>"
-                                          for a in avail) + "</tr>")
+    keep_n = len(traj.get("keep_ids", [])) or ""
+    h = [f'<div class="file"><h3>#{i} {esc(traj["file"])}'
+         f'（tool_result {traj.get("n_segs")} 个，删除 '
+         f'{traj.get("n_del")} 段，保留最近 {keep_n}）</h3>']
+
+    head = ("<tr><th></th>" + "".join(f"<th>{ARM_NAME[a]}</th>"
+                                      for a in avail) + "</tr>")
 
     def prow(label, f):
         return ("<tr><td>" + label + "</td>" + "".join(
             f"<td>{f(arms[a])}</td>" for a in avail) + "</tr>")
+
+    def g_hit(d):
+        return pct(hit_of(d.get("ask") or {}))
+
+    def g_rec(d):
+        v = (d.get("ask") or {}).get("recomputed")
+        return "—（原生未计量）" if v is None else f"{v}"
 
     def g_ttf(d):
         return fmt_ms((d.get("ask") or {}).get("ttft"))
@@ -176,14 +175,6 @@ def traj_html(traj):
     def g_e2e(d):
         v = (d.get("ask") or {}).get("wall")
         return f"{v}s" if v is not None else "N/A"
-
-    def g_hit(d):
-        q = d.get("ask") or {}
-        return pct(q["cached"] / q["prompt"]) if q.get("prompt") else "N/A"
-
-    def g_rec(d):
-        v = (d.get("ask") or {}).get("recomputed")
-        return f"{v}" if v is not None else "N/A"
 
     def g_del(d):
         dd = d.get("delete") or {}
@@ -195,26 +186,29 @@ def traj_html(traj):
     perf = "".join([
         prow("提问 TTFT", g_ttf),
         prow("提问 E2E", g_e2e),
-        prow("命中率", g_hit),
-        prow("重算 token", g_rec),
+        prow("提问 命中/重算 tok", lambda d: (
+            f"{(d.get('ask') or {}).get('cached')}/"
+            f"{g_rec(d)}")),
         prow("删除耗时", g_del),
     ])
-    # 输出对照
-    orows = []
+
+    q0 = next((arms[a].get("question") for a in avail
+               if arms[a].get("question")), "")
+    h.append(f"<table>{head}{perf}</table>")
+    h.append(f'<div class="qbox"><div class="qh">提问（原始用户问题）'
+             f"</div><pre>{esc(q0)}</pre></div>")
+
+    boxes = []
     for a in avail:
         d = arms[a]
         q = d.get("ask") or {}
-        orows.append(
-            f"<td><b>{ARM_NAME[a]}</b> · {verdict_badge(d.get('verdict'))}"
-            f"<br><small>TTFT {fmt_ms(q.get('ttft'))} · E2E "
-            f"{q.get('wall')}s · 命中 "
-            f"{pct(q['cached']/q['prompt']) if q.get('prompt') else 'N/A'}"
-            f"</small><details open><summary>回答全文</summary><pre>"
-            f"{esc(q.get('answer') or '')}</pre></details></td>")
-    h.append(f"<h3>性能</h3><table>{head}{perf}</table>")
-    h.append("<h3>输出（三臂回答对照）</h3><table><tr>"
-             + "".join(orows) + "</tr></table>")
-    h.append("</details>")
+        boxes.append(
+            f'<div class="box"><div class="hd {HD_CLS[a]}">{ARM_NAME[a]}'
+            f" · {verdict_badge(d.get('verdict'))}</div>"
+            f'<div class="meta">{arm_perf_line(d)}</div>'
+            f"<pre>{esc(q.get('answer') or '')}</pre></div>")
+    h.append(f'<div class="ans">{"".join(boxes)}</div>')
+    h.append("</div>")
     return "".join(h)
 
 
@@ -222,43 +216,55 @@ def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "results_lazy_bench"
     with open(os.path.join(out_dir, "report.json"), encoding="utf-8") as f:
         rep = json.load(f)
-    trajs_html = "".join(traj_html(t) for t in rep["trajectories"])
     m = rep["meta"]
-    html = f"""<!doctype html><html lang=zh><head><meta charset=utf-8>
+    trajs_html = "".join(traj_html(i, t)
+                         for i, t in enumerate(rep["trajectories"], 1))
+    html = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
 <title>cache-edit 三臂基准报告</title><style>
-body{{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;
-margin:24px auto;max-width:960px;color:#111;background:#fafafa}}
-h1{{font-size:22px}} h2{{font-size:18px;border-bottom:2px solid #ddd;
-padding-bottom:6px;margin-top:36px}} h3{{font-size:14px;margin:18px 0 6px}}
-table{{border-collapse:collapse;width:100%;background:#fff;
-font-size:13px;margin:8px 0}}
-th,td{{border:1px solid #e5e7eb;padding:6px 9px;text-align:left;
-vertical-align:top}}
-th{{background:#f3f4f6;font-size:12px}}
-pre{{white-space:pre-wrap;font-size:11.5px;background:#f9fafb;
-padding:6px;border-radius:6px;max-height:320px;overflow:auto}}
-.chart{{width:100%;height:auto;background:#fff;border:1px solid #e5e7eb;
-border-radius:10px;margin:10px 0}}
-.tick{{font-size:10px;fill:#888}} .ctitle{{font-size:12px;fill:#333}}
-.bval{{font-size:11px;font-weight:700}}
-.b-ok{{color:#16a34a;font-weight:700}} .b-red{{color:#dc2626;font-weight:700}}
-.b-warn{{color:#d97706;font-weight:700}} .b-blue{{color:#2563eb;font-weight:700}}
+body{{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+margin:0;background:#f5f6f8;color:#1a1a2e}}
+.wrap{{max-width:1200px;margin:0 auto;padding:24px}}
+h1{{font-size:22px}}h2{{font-size:17px;margin:32px 0 12px;
+border-left:4px solid #4a6cf7;padding-left:10px}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+gap:12px;margin:16px 0}}
+.card{{background:#fff;border-radius:10px;padding:14px 16px;
+box-shadow:0 1px 4px rgba(0,0,0,.08)}}
+.card .v{{font-size:22px;font-weight:700;color:#4a6cf7}}
+.card .k{{font-size:12px;color:#666;margin-top:2px}}
+.file{{background:#fff;border-radius:12px;margin:18px 0;padding:18px 20px;
+box-shadow:0 1px 4px rgba(0,0,0,.08)}}
+.file h3{{margin:0 0 6px;font-size:16px}}
+table{{border-collapse:collapse;font-size:13px;margin:8px 0;width:100%}}
+td,th{{border:1px solid #e3e5ea;padding:4px 10px;text-align:left}}
+th{{background:#f0f2f7}}
+.ans{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:10px}}
+@media(max-width:900px){{.ans{{grid-template-columns:1fr}}}}
+.ans .box{{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}}
+.ans .hd{{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}}
+.hd-a{{background:#5b7c99}}.hd-b{{background:#2e9e5b}}.hd-c{{background:#b0653a}}
+.ans pre{{margin:0;padding:12px;max-height:340px;overflow:auto;
+font-size:12.5px;white-space:pre-wrap;word-break:break-word}}
+.meta{{font-size:12.5px;color:#555;margin:4px 0;padding:6px 12px 0}}
+.qbox{{border:1px solid #d7dce8;border-left:4px solid #4a6cf7;
+background:#f4f6fd;border-radius:8px;margin-top:10px;overflow:hidden}}
+.qbox .qh{{padding:5px 12px;font-size:12px;font-weight:600;color:#4a6cf7}}
+.qbox pre{{margin:0;padding:10px 12px;font-size:13px;white-space:pre-wrap;
+word-break:break-word;background:#fff}}
+.vb{{font-weight:600}} .vb.ok{{color:#16a34a}} .vb.bad{{color:#dc2626}}
+.vb.warn{{color:#d97706}} .vb.blue{{color:#2563eb}}
 .muted{{color:#999;font-size:12px}}
-details.traj{{background:#fff;border:1px solid #e5e7eb;border-radius:10px;
-padding:12px 16px;margin:12px 0}}
-details.traj summary{{cursor:pointer;font-size:15px}}
-details summary{{cursor:pointer;color:#2563eb;font-size:12px}}
 td small{{color:#777}}
-</style></head><body>
-<h1>cache-edit 三臂基准报告</h1>
-<p class=muted>{len(m['datasets'])} 条轨迹 · 保留最近 {m['keep_recent']} 条
-tool_result · 生成 {m['gen_tokens']} token · 臂间 /v1/cache/reset 冷启动</p>
+</style></head><body><div class="wrap">
+<h1>cache-edit 三臂基准报告（终态单轮场景）</h1>
+<div class="meta">{len(m['datasets'])} 条轨迹 · 保留最近 {m['keep_recent']} 条
+tool_result · 生成上限 {m['gen_tokens']} tok · 臂间 /v1/cache/reset 冷启动</div>
 {overview_html(rep)}
 {questions_html(rep)}
-<h2>③ 每条数据明细</h2>
+<h2>逐条数据</h2>
 {trajs_html}
 <p class=muted>逐请求原始记录见 requests.jsonl。</p>
-</body></html>"""
+</div></body></html>"""
     path = os.path.join(out_dir, "report.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
