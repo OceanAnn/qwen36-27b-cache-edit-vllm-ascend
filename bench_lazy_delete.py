@@ -389,7 +389,12 @@ def main():
     ap.add_argument("--arms", default="A,B,C")
     ap.add_argument("--keep-recent", type=int, default=5)
     ap.add_argument("--gen-tokens", type=int, default=2048)
+    ap.add_argument("--port", type=int,
+                    default=int(os.environ.get("BENCH_PORT", "8000")),
+                    help="serve 端口（默认 8000，可 BENCH_PORT 覆盖）")
     args = ap.parse_args()
+    global BASE
+    BASE = f"http://localhost:{args.port}"
     os.makedirs(args.out_dir, exist_ok=True)
 
     if os.path.isdir(args.dataset):
