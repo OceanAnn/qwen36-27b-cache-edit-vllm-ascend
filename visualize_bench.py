@@ -32,6 +32,13 @@ def fmt_tok(v):
     return f"{v:.0f}" if v is not None else "—"
 
 
+def fmt_cnt(v):
+    """计数显示：整值去掉 .0（均值语义，并发时可为小数）。"""
+    if v is None:
+        return "—"
+    return f"{v:.0f}" if float(v).is_integer() else f"{v:.1f}"
+
+
 def hit_of(q):
     if q.get("cached") is None or not q.get("prompt"):
         return None
@@ -216,12 +223,10 @@ def traj_html(i, traj):
         return f"{v} ms/字符" if v is not None else "—"
 
     def g_gtok(d):
-        v = (d.get("ask") or {}).get("gen_tokens")
-        return f"{v}" if v is not None else "—"
+        return fmt_cnt((d.get("ask") or {}).get("gen_tokens"))
 
     def g_gchar(d):
-        v = (d.get("ask") or {}).get("gen_chars")
-        return f"{v}" if v is not None else "—"
+        return fmt_cnt((d.get("ask") or {}).get("gen_chars"))
 
     def g_hit(d):
         return pct(hit_of(d.get("ask") or {}))

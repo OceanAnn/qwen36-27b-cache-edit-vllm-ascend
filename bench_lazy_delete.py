@@ -495,6 +495,11 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1):
             xs = [x for x in xs if x is not None]
             return round(sum(xs) / len(xs), 3) if xs else None
 
+        def _mcnt(xs):
+            """计数均值：整值保持整数显示。"""
+            m = _mean(xs)
+            return int(m) if m is not None and m.is_integer() else m
+
         ttfts = [r["ttft"] for r in oks]
         walls = [r["wall"] for r in oks]
         gtoks = [int(r["usage"].get("completion_tokens") or 0)
@@ -519,9 +524,9 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1):
             "recomputed": (None if cached is None
                            else max(0, prompt - cached)),
             # 计数（口径见 chat_stream 文档串）
-            "gen_tokens": _mean(gtoks),   # token 增量计数（usage 权威）
-            "gen_chars": _mean(gchars),   # 字符增量计数（累计文本长度）
-            "n_chunks": _mean(nchks),     # token 增量计数（SSE 增量帧数）
+            "gen_tokens": _mcnt(gtoks),   # token 增量计数（usage 权威）
+            "gen_chars": _mcnt(gchars),   # 字符增量计数（累计文本长度）
+            "n_chunks": _mcnt(nchks),     # token 增量计数（SSE 增量帧数）
             # 增量速度（ms）
             "inc_ms_tok": _mean(inc_toks),        # 增量token性能 ms/token
             "inc_ms_tok_p90": _mean(inc_toks_p90),
