@@ -383,6 +383,29 @@ async def _chat_with_cache_edit(request, body):
     ids = tok.encode(text, add_special_tokens=False)
 
     # 3) 标签 span 定位（content 须在渲染文本中逐字出现；occurrence 消歧）
+    #    token 偏移：优先全文一次编码 + offset_mapping 二分（O(N)，
+    #    替代逐 label 两次前缀编码的 O(N×labels)——23K tok × 5 label
+    #    曾耗 ~300ms，是插件路径 TTFT 的主要中间件开销）；slow
+    #    tokenizer 不支持 offsets 时降级旧法。
+    _tok_starts = None
+
+    def _tok_idx(char_pos):
+        """字符位置 → 其前的完整 token 数（与 len(encode(text[:p])) 等
+        价：label 边界在 token 边界——消息由模板特殊 token 分隔）。"""
+        nonlocal _tok_starts
+        if _tok_starts is None:
+            try:
+                enc = tok(text, add_special_tokens=False,
+                          return_offsets_mapping=True)
+                _tok_starts = [o[0] for o in enc["offset_mapping"]]
+            except Exception:
+                _tok_starts = False   # 不支持 → 降级逐次编码
+        if _tok_starts is False:
+            return len(tok.encode(text[:char_pos],
+                                  add_special_tokens=False))
+        import bisect
+        return bisect.bisect_left(_tok_starts, char_pos)
+
     spans = {}
     for lb in labels:
         ref, content = lb.get("cache_reference"), lb.get("content")
@@ -402,10 +425,7 @@ async def _chat_with_cache_edit(request, body):
             return _err(400, f"label {ref!r} content not found verbatim in "
                              "rendered prompt (messages 必须含该 tool_result "
                              "全文)")
-        a = len(tok.encode(text[:pos], add_special_tokens=False))
-        b = len(tok.encode(text[:pos + len(content)],
-                           add_special_tokens=False))
-        spans[ref] = (a, b)
+        spans[ref] = (_tok_idx(pos), _tok_idx(pos + len(content)))
 
     # 4) 生成
     from vllm import SamplingParams
