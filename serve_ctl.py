@@ -52,12 +52,12 @@ def cmd_start(a):
                ASCEND_RT_VISIBLE_DEVICES=a.cards,
                VLLM_WORKER_MULTIPROC_METHOD="spawn",
                CACHE_EDIT_RPC_PORT=str(a.rpc_port),
-               QWEN36_MAX_LEN="32768",
+               QWEN36_MAX_LEN=str(a.max_len),
                CACHE_EDIT_MERGE_SPANS="1")
     cmd = ["vllm", "serve", a.model,
            "--served-model-name", "qwen36-27b",
-           "--tensor-parallel-size", "4",
-           "--max-model-len", "32768",
+           "--tensor-parallel-size", str(a.tp),
+           "--max-model-len", str(a.max_len),
            "--gpu-memory-utilization", str(a.gpu_util),
            "--enable-prefix-caching",
            "--trust-remote-code",
@@ -68,7 +68,8 @@ def cmd_start(a):
                             stdin=subprocess.DEVNULL,
                             start_new_session=True)
     print(f"serve 启动 pid={proc.pid} port={a.port} "
-          f"model={a.model} cards={a.cards}（加载约 5-8 分钟）")
+          f"model={a.model} cards={a.cards} TP={a.tp} "
+          f"max_len={a.max_len}（加载约 5-8 分钟）")
     for _ in range(120):
         st, h = health(a.port)
         if st == 200 and h.get("ok"):
@@ -107,8 +108,17 @@ def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--port", type=int, default=8915)
     p1 = sub.add_parser("start", parents=[common])
-    p1.add_argument("--model", default="/models/Qwen3.6-27B")
-    p1.add_argument("--cards", default="4,5,6,7")
+    # 三处可覆盖：命令行参数 > 环境变量（MODEL_PATH/CARDS/MAX_LEN/TP）
+    # > 默认值（远程容器路径）
+    p1.add_argument("--model",
+                    default=os.environ.get("MODEL_PATH",
+                                           "/models/Qwen3.6-27B"))
+    p1.add_argument("--cards", default=os.environ.get("CARDS", "4,5,6,7"))
+    p1.add_argument("--tp", type=int,
+                    default=int(os.environ.get("TP", "4")))
+    p1.add_argument("--max-len", type=int,
+                    default=int(os.environ.get("MAX_LEN", "32768")),
+                    help="上下文长度（--max-model-len 与 QWEN36_MAX_LEN）")
     p1.add_argument("--gpu-util", default="0.78")
     p1.add_argument("--rpc-port", type=int, default=25890)
     p2 = sub.add_parser("status", parents=[common])
