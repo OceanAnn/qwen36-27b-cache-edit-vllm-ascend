@@ -576,7 +576,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
               + f" 增量token={r['inc_ms_tok']}ms/token"
               f"(p90 {r['inc_ms_tok_p90']})"
               f" 增量字符={r['inc_ms_char']}ms/字符"
-              + (f" 删除={del_wall:.2f}s/手术{surgery_ms:.0f}ms"
+              + (f" 删除={del_wall:.2f}s/KVCache操作{surgery_ms:.0f}ms"
                  if arm == "B" else ""), flush=True)
         out["question"] = question
         out["verdict"] = "open-qa"
@@ -628,7 +628,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
     c_disp = "—" if cached is None else cached
     print(f"    {tag}ask: st={g['st']} TTFT={ttft} E2E={g['wall']}s "
           f"cached={c_disp}/{prompt} verdict={verdict}"
-          + (f" 删除={del_wall:.2f}s/手术{surgery_ms:.0f}ms"
+          + (f" 删除={del_wall:.2f}s/KVCache操作{surgery_ms:.0f}ms"
              if arm == "B" else ""), flush=True)
 
 

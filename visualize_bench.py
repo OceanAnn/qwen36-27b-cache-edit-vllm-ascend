@@ -113,7 +113,8 @@ def overview_html(rep):
     if (ov.get("B") or {}).get("del_tokens_mean") is not None:
         card(f"{ov['B']['del_tokens_mean']:.0f}", "B 删除 tok 均值")
         card(f"{ov['B'].get('del_wall_mean_s', 0):.2f}s", "B 删除耗时均值")
-        card(f"{ov['B'].get('surgery_mean_ms', 0):.0f}ms", "B 手术耗时均值")
+        card(f"{ov['B'].get('surgery_mean_ms', 0):.0f}ms",
+             "B KVCache 操作耗时均值")
 
     head = ("<tr><th>指标</th>" + "".join(f"<th>{ARM_NAME[a]}</th>"
                                           for a in ARMS) + "</tr>")
@@ -144,7 +145,8 @@ def overview_html(rep):
         row("删除 token 均值<br><small>仅 B</small>", "del_tokens_mean",
             fmt_tok),
         row("删除总耗时均值 (s)<br><small>仅 B</small>", "del_wall_mean_s"),
-        row("手术时间均值 (ms)<br><small>仅 B</small>", "surgery_mean_ms",
+        row("KVCache 操作时间均值 (ms)<br><small>仅 B</small>",
+            "surgery_mean_ms",
             lambda v: fmt_tok(v)),
     ])
     m = rep["meta"]
@@ -253,7 +255,8 @@ def traj_html(i, traj):
         if not dd.get("n"):
             return "—"
         return (f"{dd.get('tokens')} tok / {dd.get('n')} 段 · "
-                f"{dd.get('wall')}s（手术 {dd.get('surgery_ms')}ms）")
+                f"{dd.get('wall')}s（KVCache 操作 "
+                f"{dd.get('surgery_ms')}ms）")
 
     perf = "".join([
         prow("提问 TTFT", g_ttf),
