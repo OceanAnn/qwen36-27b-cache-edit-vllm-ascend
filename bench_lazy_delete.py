@@ -87,14 +87,15 @@ def usage_cached(r):
 
 
 def chat_stream(messages, sid=None, labels=None, max_tokens=1):
-    """流式 chat（SSE）。增量统计口径：
-    - n_chunks：content 增量帧数 → token 增量（引擎每步 1 token，
-      正常每帧恰 1 token；帧内多 token 时为近似）
-    - chars：增量帧内容累计长度 → 字符增量（UTF-8 字符，非 token）
-    - usage.completion_tokens：token 增量（权威）
-    TTFT = 首个非空增量帧到达时刻（逐请求精确，无需 /metrics）。
-    插件路径尾帧始终带 usage（含 cached_tokens）；A 臂原生请求带
-    stream_options.include_usage 取尾帧 usage。"""
+    """流式 chat（SSE）。**增量速度**（ms 单位，逐帧实测）：
+    - inc_ms_tok：相邻增量帧间隔均值（ms/帧）→ **增量token性能**
+      （引擎每步 1 token，每帧 ≈1 token，即 ms/token 的实测 TPOT）
+    - inc_ms_tok_p90 / max：间隔分布（尾延迟）
+    - inc_ms_char：(E2E−TTFT)/生成字符 ×1000 → **增量字符性能**
+      （ms/字符，解码窗口摊到每个字符）
+    计数口径：n_chunks=增量帧数（≈token 数）、chars=累计字符、
+    usage.completion_tokens=token 权威值。
+    TTFT = 首个非空增量帧到达时刻（逐请求精确）。"""
     body = {"model": "qwen36-27b", "messages": messages,
             "max_tokens": max_tokens, "temperature": 0, "stream": True}
     if sid:
@@ -105,6 +106,23 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1):
         body["stream_options"] = {"include_usage": True}
     t0 = time.time()
     ttft, n_chunks, chars, text, usage, finish = None, 0, 0, "", {}, None
+    t_last, gaps = None, []
+
+    def _summary(wall):
+        inc_tok = (round(sum(gaps) / len(gaps), 2) if gaps else None)
+        p90 = None
+        if gaps:
+            gs = sorted(gaps)
+            p90 = round(gs[min(len(gs) - 1, int(len(gs) * 0.9))], 2)
+        inc_char = (round((wall - ttft) * 1000 / chars, 3)
+                    if ttft is not None and chars else None)
+        return {"st": 200, "wall": round(wall, 3), "ttft": ttft,
+                "n_chunks": n_chunks, "chars": chars, "text": text,
+                "usage": usage, "finish": finish,
+                "inc_ms_tok": inc_tok, "inc_ms_tok_p90": p90,
+                "inc_ms_tok_max": round(max(gaps), 2) if gaps else None,
+                "inc_ms_char": inc_char}
+
     try:
         req = urllib.request.Request(
             BASE + "/v1/chat/completions",
@@ -130,8 +148,12 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1):
                     d = ch.get("delta") or {}
                     c = d.get("content")
                     if c:
+                        now = time.time()
                         if ttft is None:
-                            ttft = round(time.time() - t0, 4)
+                            ttft = round(now - t0, 4)
+                        else:
+                            gaps.append((now - t_last) * 1000)  # ms
+                        t_last = now
                         n_chunks += 1
                         chars += len(c)
                         text += c
@@ -142,16 +164,15 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1):
             err = {}
         return {"st": e.code, "wall": round(time.time() - t0, 3),
                 "ttft": None, "n_chunks": 0, "chars": 0, "text": "",
-                "usage": {}, "finish": None, "err": err}
+                "usage": {}, "finish": None, "inc_ms_tok": None,
+                "inc_ms_tok_p90": None, "inc_ms_tok_max": None,
+                "inc_ms_char": None, "err": err}
     except Exception as e:
         # 断流（无 [DONE]）等异常
-        return {"st": 502, "wall": round(time.time() - t0, 3),
-                "ttft": ttft, "n_chunks": n_chunks, "chars": chars,
-                "text": text, "usage": usage, "finish": finish,
-                "err": repr(e)}
-    return {"st": 200, "wall": round(time.time() - t0, 3), "ttft": ttft,
-            "n_chunks": n_chunks, "chars": chars, "text": text,
-            "usage": usage, "finish": finish}
+        s = _summary(time.time() - t0)
+        s["st"], s["err"] = 502, repr(e)
+        return s
+    return _summary(time.time() - t0)
 
 
 def ask_stream_conc(msgs, sid, labels, gen, conc):
@@ -480,12 +501,13 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1):
                  for r in oks]
         gchars = [r["chars"] for r in oks]
         nchks = [r["n_chunks"] for r in oks]
-        rates = [round(g / (w - t), 2) for g, w, t in
-                 zip(gtoks, walls, ttfts)
-                 if t is not None and w > t and g > 1]
-        tpots = [round((w - t) / max(1, g - 1) * 1000, 1)
-                 for w, t, g in zip(walls, ttfts, gtoks)
-                 if t is not None]
+        # 增量速度（ms，逐帧实测）：token=相邻帧间隔；字符=解码窗口/字符
+        inc_toks = [r["inc_ms_tok"] for r in oks
+                    if r.get("inc_ms_tok") is not None]
+        inc_toks_p90 = [r["inc_ms_tok_p90"] for r in oks
+                        if r.get("inc_ms_tok_p90") is not None]
+        inc_chars = [r["inc_ms_char"] for r in oks
+                     if r.get("inc_ms_char") is not None]
         answer = oks[0]["text"][:4000] if oks else ""
         out["ask"] = {
             "st": (200 if len(oks) == conc
@@ -496,18 +518,26 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1):
             "prompt": prompt, "cached": cached, "cached_src": cached_src,
             "recomputed": (None if cached is None
                            else max(0, prompt - cached)),
-            # 增量统计（口径见 chat_stream 文档串）
-            "gen_tokens": _mean(gtoks),   # token 增量（usage 权威）
-            "gen_chars": _mean(gchars),   # 字符增量（累计文本长度）
-            "n_chunks": _mean(nchks),     # token 增量（SSE 增量帧数）
-            "tok_rate": _mean(rates),     # 首 token 后 tok/s
-            "tpot_ms": _mean(tpots),      # 定义式 TPOT=(E2E-TTFT)/(N-1)
+            # 计数（口径见 chat_stream 文档串）
+            "gen_tokens": _mean(gtoks),   # token 增量计数（usage 权威）
+            "gen_chars": _mean(gchars),   # 字符增量计数（累计文本长度）
+            "n_chunks": _mean(nchks),     # token 增量计数（SSE 增量帧数）
+            # 增量速度（ms）
+            "inc_ms_tok": _mean(inc_toks),        # 增量token性能 ms/token
+            "inc_ms_tok_p90": _mean(inc_toks_p90),
+            "inc_ms_tok_max": _mean([r["inc_ms_tok_max"] for r in oks
+                                     if r.get("inc_ms_tok_max")
+                                     is not None]),
+            "inc_ms_char": _mean(inc_chars),      # 增量字符性能 ms/字符
             "answer": answer}
         out["asks"] = [{"st": r["st"], "wall": r["wall"],
                         "ttft": r["ttft"], "n_chunks": r["n_chunks"],
                         "chars": r["chars"],
                         "gen_tokens": r["usage"].get("completion_tokens"),
                         "cached": usage_cached({"usage": r["usage"]})[0],
+                        "inc_ms_tok": r.get("inc_ms_tok"),
+                        "inc_ms_tok_p90": r.get("inc_ms_tok_p90"),
+                        "inc_ms_char": r.get("inc_ms_char"),
                         "answer": r["text"][:4000]} for r in rs]
         log("ask", **{k: v for k, v in out["ask"].items()
                       if k != "answer"}, answer=answer[:2000])
@@ -519,10 +549,11 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1):
               f"E2E均值={out['ask']['wall']}"
               f"(max {out['ask']['wall_max']}) "
               f"cached={c_disp}/{prompt}"
-              f" 增量: tok(usage)={out['ask']['gen_tokens']}"
-              f" tok(帧)={out['ask']['n_chunks']}"
-              f" 字符={out['ask']['gen_chars']}"
-              f" 速率={out['ask']['tok_rate']}tok/s"
+              f" 增量token={out['ask']['inc_ms_tok']}ms/token"
+              f"(p90 {out['ask']['inc_ms_tok_p90']})"
+              f" 增量字符={out['ask']['inc_ms_char']}ms/字符"
+              f" 生成tok={out['ask']['gen_tokens']}"
+              f"/字符={out['ask']['gen_chars']}"
               + (f" 删除={del_wall:.2f}s/手术{surgery_ms:.0f}ms"
                  if arm == "B" else ""), flush=True)
         out["question"] = question
@@ -596,8 +627,8 @@ def aggregate(trajs, arms):
                 acc["cached"] = (acc.get("cached") or 0) + q["cached"]
                 acc["recomputed"] = (acc.get("recomputed") or 0) \
                     + (q.get("recomputed") or 0)
-            for k in ("gen_tokens", "gen_chars", "n_chunks", "tok_rate",
-                      "tpot_ms"):
+            for k in ("gen_tokens", "gen_chars", "n_chunks", "inc_ms_tok",
+                      "inc_ms_tok_p90", "inc_ms_tok_max", "inc_ms_char"):
                 if q.get(k) is not None:
                     acc[k] = (acc.get(k) or 0) + q[k]
             acc["del_wall"] = acc.get("del_wall", 0) + d["delete"]["wall"]
@@ -623,8 +654,10 @@ def aggregate(trajs, arms):
                   "gen_tokens_mean": _m("gen_tokens"),
                   "gen_chars_mean": _m("gen_chars"),
                   "n_chunks_mean": _m("n_chunks"),
-                  "tok_rate_mean": _m("tok_rate", 2),
-                  "tpot_mean_ms": _m("tpot_ms", 1),
+                  "inc_ms_tok_mean": _m("inc_ms_tok", 2),
+                  "inc_ms_tok_p90_mean": _m("inc_ms_tok_p90", 2),
+                  "inc_ms_tok_max_mean": _m("inc_ms_tok_max", 2),
+                  "inc_ms_char_mean": _m("inc_ms_char", 3),
                   "del_wall_mean_s": _m("del_wall"),
                   "surgery_mean_ms": _m("surgery", 1),
                   "del_tokens_mean": round(acc.get("del_tokens", 0) / n),
@@ -679,12 +712,16 @@ def main():
         "gen_tokens": args.gen_tokens, "ttft_metrics_ok": ttft_ok,
         "cache_metrics_ok": cache_metrics_ok,
         "stream": stream, "concurrency": conc,
-        "incr_note": ("增量口径：token 增量=usage.completion_tokens"
-                      "（权威）与 SSE 增量帧数（引擎每步 1 token，≈帧数）；"
-                      "字符增量=增量帧内容累计长度（UTF-8 字符，非 token）"),
-        "tpot_note": ("流式已启用：TTFT=首个增量帧时刻（逐请求精确）；"
-                      "TPOT=(E2E−TTFT)/(生成token−1) 定义式" if stream else
-                      "非流式：TTFT 用 /metrics 逐请求差分；TPOT 不采集")},
+        "incr_note": ("增量速度口径（ms，逐帧实测）：增量token性能="
+                      "相邻 SSE 增量帧间隔均值（每帧≈1 token，即实测"
+                      " ms/token TPOT），另报 p90/max；增量字符性能="
+                      "(E2E−TTFT)/生成字符（ms/字符）。计数：生成 token="
+                      "usage.completion_tokens（权威）、帧数≈token 数、"
+                      "字符=增量帧内容累计长度（UTF-8，非 token）"),
+        "tpot_note": ("流式已启用：TTFT=首个增量帧时刻（逐请求精确）"
+                      if stream else
+                      "非流式：TTFT 用 /metrics 逐请求差分；增量速度"
+                      " 需流式，不采集")},
         "trajectories": []}
 
     for f in files:

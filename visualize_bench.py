@@ -57,10 +57,10 @@ def arm_perf_line(d):
     hit = hit_of(q)
     s = (f"TTFT {fmt_ms(q.get('ttft'))} · E2E {q.get('wall')}s · "
          f"命中 {pct(hit)} · 重算 {fmt_tok(q.get('recomputed'))} tok")
-    if q.get("tok_rate") is not None:
-        s += f" · {q['tok_rate']} tok/s"
-    if q.get("gen_tokens") is not None:
-        s += f" · 生成 {fmt_tok(q['gen_tokens'])} tok"
+    if q.get("inc_ms_tok") is not None:
+        s += f" · 增量token {q['inc_ms_tok']}ms/tok"
+    if q.get("inc_ms_char") is not None:
+        s += f" · 增量字符 {q['inc_ms_char']}ms/字"
     return s
 
 
@@ -105,16 +105,19 @@ def overview_html(rep):
         row("提问 E2E 均值 (s)", "e2e_mean_s"),
         row("前缀命中率", "hit_rate", pct),
         row("提问重算 token 均值", "recomputed_mean", fmt_tok),
-        row("生成 token 均值<br><small>token 增量·usage</small>",
-            "gen_tokens_mean", fmt_tok),
-        row("生成字符均值<br><small>字符增量·累计文本</small>",
-            "gen_chars_mean", fmt_tok),
-        row("SSE 增量帧数均值<br><small>token 增量·帧计数</small>",
-            "n_chunks_mean", fmt_tok),
-        row("首 token 后速率 (tok/s)", "tok_rate_mean",
+        row("<b>增量token性能 (ms/token)</b><br><small>token 增量·逐帧间隔实测</small>",
+            "inc_ms_tok_mean",
             lambda v: f"{v:.2f}" if v is not None else "N/A"),
-        row("TPOT 均值 (ms)<br><small>定义式 (E2E−TTFT)/(N−1)</small>",
-            "tpot_mean_ms", fmt_tok),
+        row("增量token性能 p90 (ms)<br><small>相邻帧间隔 90 分位</small>",
+            "inc_ms_tok_p90_mean",
+            lambda v: f"{v:.2f}" if v is not None else "N/A"),
+        row("<b>增量字符性能 (ms/字符)</b><br><small>字符增量·解码窗口/字符数</small>",
+            "inc_ms_char_mean",
+            lambda v: f"{v:.3f}" if v is not None else "N/A"),
+        row("生成 token 均值<br><small>计数·usage</small>",
+            "gen_tokens_mean", fmt_tok),
+        row("生成字符均值<br><small>计数·累计文本</small>",
+            "gen_chars_mean", fmt_tok),
         row("事实题答对率", "correct_rate", pct),
         row("删除 token 均值<br><small>仅 B</small>", "del_tokens_mean",
             fmt_tok),
@@ -200,6 +203,18 @@ def traj_html(i, traj):
         return f"{(d.get('ask') or {}).get('n', 1)} 并发" \
             if (d.get("ask") or {}).get("n", 1) > 1 else "1"
 
+    def g_inctok(d):
+        q = d.get("ask") or {}
+        v = q.get("inc_ms_tok")
+        s = f"{v} ms/token" if v is not None else "—"
+        if q.get("inc_ms_tok_p90") is not None:
+            s += f"（p90 {q['inc_ms_tok_p90']}）"
+        return s
+
+    def g_incchar(d):
+        v = (d.get("ask") or {}).get("inc_ms_char")
+        return f"{v} ms/字符" if v is not None else "—"
+
     def g_gtok(d):
         v = (d.get("ask") or {}).get("gen_tokens")
         return f"{v}" if v is not None else "—"
@@ -207,15 +222,6 @@ def traj_html(i, traj):
     def g_gchar(d):
         v = (d.get("ask") or {}).get("gen_chars")
         return f"{v}" if v is not None else "—"
-
-    def g_nchk(d):
-        v = (d.get("ask") or {}).get("n_chunks")
-        return f"{v}" if v is not None else "—"
-
-    def g_rate(d):
-        q = d.get("ask") or {}
-        v = q.get("tok_rate")
-        return f"{v} tok/s" if v is not None else "—"
 
     def g_hit(d):
         return pct(hit_of(d.get("ask") or {}))
@@ -239,10 +245,12 @@ def traj_html(i, traj):
         prow("提问 E2E", g_e2e),
         prow("命中率", g_hit),
         prow("重算 token", g_rec),
-        prow("生成 token<br><small>token 增量·usage</small>", g_gtok),
-        prow("生成字符<br><small>字符增量·累计文本</small>", g_gchar),
-        prow("SSE 增量帧数<br><small>token 增量·帧计数</small>", g_nchk),
-        prow("首 token 后速率", g_rate),
+        prow("<b>增量token性能</b><br><small>token 增量·ms/token</small>",
+             g_inctok),
+        prow("<b>增量字符性能</b><br><small>字符增量·ms/字符</small>",
+             g_incchar),
+        prow("生成 token<br><small>计数·usage</small>", g_gtok),
+        prow("生成字符<br><small>计数·累计文本</small>", g_gchar),
         prow("删除耗时", g_del),
     ])
 

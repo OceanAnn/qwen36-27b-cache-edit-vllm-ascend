@@ -72,11 +72,11 @@ reset（/v1/cache/reset，冷启动，保证臂间公平）
 | TTFT | 流式（默认）：首个 SSE 增量帧时刻，逐请求精确；非流式回退：`/metrics` 差分 | 并发时逐请求仍精确 |
 | E2E | 客户端墙钟 | 含排队；并发另报 max |
 | 命中/重算 | B/C：插件响应 usage（`cached_tokens`，流式在尾帧）；A：原生 usage 不报 → `/metrics` 前缀命中计数器差分（并发窗口 ÷N，`cached_src=metrics/N`） | 命中数按整块（block=1536 tok）粒度 |
-| **生成 token** | usage `completion_tokens` | **token 增量（权威）** |
-| **SSE 增量帧数** | content 增量帧计数 | **token 增量（帧计数）**——引擎每步 1 token，正常 ≈生成 token 数 |
-| **生成字符** | 增量帧内容累计长度 | **字符增量**（UTF-8 字符，非 token） |
-| 首 token 后速率 | 生成token/(E2E−TTFT) | tok/s |
-| TPOT | (E2E−TTFT)/(生成token−1) | 定义式，ms |
+| **增量token性能 (ms/token)** | 相邻 SSE 增量帧间隔均值（逐帧实测），另报 p90/max | **token 增量性能**——每帧≈1 token，即实测 TPOT |
+| **增量字符性能 (ms/字符)** | (E2E−TTFT)/生成字符 ×1000 | **字符增量性能**——解码窗口摊到每字符 |
+| 生成 token | usage `completion_tokens` | 计数（token 权威值） |
+| SSE 增量帧数 | content 增量帧计数 | 计数（≈token 数，验证每帧≈1 token） |
+| 生成字符 | 增量帧内容累计长度 | 计数（UTF-8 字符，非 token） |
 | 删除总耗时 del_wall | B 臂全部删除请求的客户端墙钟累加 | 含手术+尾块补算+RPC |
 | 手术时间 surgery_ms | 引擎侧纯 KV 手术（回执字段累加） | 不含补算/网络；毫秒级/段 |
 | 删除 token | 回执 `tokens` 累加 | 实际从缓存移除的量 |
