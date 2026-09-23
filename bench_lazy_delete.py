@@ -67,9 +67,15 @@ def call(path, payload=None, timeout=1800, method=None):
             return e.code, {}
 
 
+# 关思考模式：Qwen 模板把 <think> 预置在 prompt（输出只有 </think>），
+# 直接关闭更干净；prep/ask 同参数保证前缀一致（命中不受影响）
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def chat(messages, sid=None, labels=None, max_tokens=1):
     body = {"model": "qwen36-27b", "messages": messages,
             "temperature": 0}
+    body.update(NO_THINK)
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
     if sid:
@@ -101,6 +107,7 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1):
     TTFT = 首个非空增量帧到达时刻（逐请求精确）。"""
     body = {"model": "qwen36-27b", "messages": messages,
             "temperature": 0, "stream": True}
+    body.update(NO_THINK)
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
     if sid:
@@ -382,13 +389,19 @@ def get_question(record):
 
 
 def strip_think(text):
-    """去掉 <think>…</think>（含未闭合的尾部 think 残段）。"""
+    """去掉思考内容。三种形态：
+    ① 成对 <think>…</think>；② 未闭合 <think>…（截断）；
+    ③ Qwen3 模板把 <think> 预置在 prompt 里——输出只有闭合标签，
+       丢弃开头到首个 </think> 的部分。"""
     if not text:
         return text
     t = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    i = t.find("<think>")          # 截断场景：从 <think> 起全部丢弃
+    i = t.find("<think>")
     if i >= 0:
         t = t[:i]
+    j = t.find("</think>")
+    if j >= 0:
+        t = t[j + len("</think>"):]
     return t.strip()
 
 
@@ -665,6 +678,7 @@ def aggregate(trajs, arms):
                   "ttft_mean_s": _m("ttft", 4),
                   "ttft_max_s": _mx("ttft"),
                   "wall_max_s": _mx("wall"),
+                  "prompt_mean": _m("prompt", 1),
                   "recomputed_mean": (round(acc["recomputed"] / n)
                                       if has_cached else None),
                   "hit_rate": (round(acc["cached"] / acc["prompt"], 4)
@@ -871,7 +885,10 @@ def main():
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
         "ttft_metrics_ok": ttft_ok, "cache_metrics_ok": cache_metrics_ok,
         "stream": stream, "concurrency": conc}
-    report["overall"] = aggregate(report["trajectories"], arms)
+    # 聚合臂 = 已出现过的全部臂的并集（append 分臂运行时各臂都要进总览）
+    agg_arms = sorted({a for t in report["trajectories"]
+                       for a in (t.get("arms") or {})})
+    report["overall"] = aggregate(report["trajectories"], agg_arms)
 
     with open(rep_path, "w", encoding="utf-8") as fo:
         json.dump(report, fo, ensure_ascii=False, indent=1)

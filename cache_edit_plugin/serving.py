@@ -369,12 +369,15 @@ async def _chat_with_cache_edit(request, body):
             # 手术目标不在缓存（链块被逐出/链不足一块）——冲突态而非内部错误
             return _err(409, str(e))
 
-    # 2) 渲染 prompt（标准 messages → chat template）
+    # 2) 渲染 prompt（标准 messages → chat template；
+    #    chat_template_kwargs 透传——如 {"enable_thinking": false} 关思考）
     tok = _get_tokenizer(model)
     try:
+        ctk = body.get("chat_template_kwargs") or {}
         text = tok.apply_chat_template(body.get("messages") or [],
                                        tokenize=False,
-                                       add_generation_prompt=True)
+                                       add_generation_prompt=True,
+                                       **ctk)
     except Exception as e:
         return _err(400, f"chat template render failed: {e}")
     ids = tok.encode(text, add_special_tokens=False)

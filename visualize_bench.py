@@ -17,14 +17,17 @@ HD_CLS = {"A": "hd-a", "B": "hd-b", "C": "hd-c", "O": "hd-o"}
 
 
 def strip_think(text):
-    """去掉 <think>…</think>（含未闭合尾部；渲染层兜底，新报告已存去
-    think 正文）。"""
+    """渲染层兜底去思考：成对块 / 未闭合 / 首个 </think> 之前（Qwen3
+    模板把 <think> 预置在 prompt 里，输出只有闭合标签）。"""
     if not text:
         return text
     t = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     i = t.find("<think>")
     if i >= 0:
         t = t[:i]
+    j = t.find("</think>")
+    if j >= 0:
+        t = t[j + len("</think>"):]
     return t.strip()
 
 
@@ -121,6 +124,7 @@ def overview_html(rep):
             + "</tr>")
 
     rows = "".join([
+        row("平均提问 token 长度", "prompt_mean", fmt_tok),
         row("提问 TTFT 均值", "ttft_mean_s", fmt_ms),
         row("提问 TTFT 最大", "ttft_max_s", fmt_ms),
         row("提问 E2E 均值 (s)", "e2e_mean_s"),
@@ -252,7 +256,6 @@ def traj_html(i, traj):
                 f"{dd.get('wall')}s（手术 {dd.get('surgery_ms')}ms）")
 
     perf = "".join([
-        prow("提问并发", g_conc),
         prow("提问 TTFT", g_ttf),
         prow("提问 E2E", g_e2e),
         prow("命中率", g_hit),
