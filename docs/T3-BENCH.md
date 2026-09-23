@@ -71,7 +71,7 @@ reset（/v1/cache/reset，冷启动，保证臂间公平）
 |---|---|---|
 | TTFT | 流式（默认）：首个 SSE 增量帧时刻，逐请求精确；非流式回退：`/metrics` 差分 | 并发时逐请求仍精确 |
 | E2E | 客户端墙钟 | 含排队；并发另报 max |
-| 命中/重算 | B/C：插件响应 usage（`cached_tokens`，流式在尾帧）；A：原生 usage 不报 → `/metrics` 前缀命中计数器差分（并发窗口 ÷N，`cached_src=metrics/N`） | 命中数按整块（block=1536 tok）粒度 |
+| 命中/重算 | B/C：插件响应 usage（`cached_tokens`，流式在尾帧，逐请求精确含并发）；A：原生 usage 不报 → 单发用 `/metrics` 计数器差分；**并发下不可计量**（多请求交织，窗口差分被各路 prep 公共前缀命中污染，逐请求无法归因） | 命中数按整块（block=1536 tok）粒度 |
 | **增量token性能 (ms/token)** | 相邻 SSE 增量帧间隔均值（逐帧实测），另报 p90/max | **token 增量性能**——每帧≈1 token，即实测 TPOT |
 | **增量字符性能 (ms/字符)** | (E2E−TTFT)/生成字符 ×1000 | **字符增量性能**——解码窗口摊到每字符 |
 | 生成 token | usage `completion_tokens` | 计数（token 权威值） |
@@ -84,8 +84,11 @@ reset（/v1/cache/reset，冷启动，保证臂间公平）
 - 提问默认**流式**（插件已支持 `stream=true` + 扩展字段：SSE 增量流 +
   尾帧 usage 含 `cached_tokens`/`deleted` 回执）；`--no-stream` 回退非流式
   （并发不可用——/metrics 差分会被并发污染）。
-- **`--concurrency N`**：提问阶段 N 个相同请求并发发出（B 臂 N 路同链
-  只读命中、每路独立 usage）；报告给均值 + max。
+- **`--concurrency N`**：**N 条不同轨迹**（各自独立会话 `lzc_<臂>_<i>`）
+  并行执行同臂流程——每路各自 prep/[B: 删除]，全部完成后屏障对齐，
+  **同时发起提问**（跨会话并发，模拟多用户）。需数据集轨迹数 ≥ N
+  （不足自动取全部）。B 臂 N 路删除在引擎侧排队串行执行（安全）；
+  并行下删除墙钟会被拉长（4 路 ≈ 4×串行）属预期。
 - 探针：启动时自动验证 TTFT 与命中计数器可用性（`cache_hit_probe` 需
   超 1 个 block 的长 prompt），不可用的指标在报告标注。
 
@@ -137,8 +140,9 @@ python3 serve_ctl.py stop
    会使 B 臂命中崩到 C 水平。
 2. **重复内容**：内容完全相同的 tool_result 已由 bench 的 occurrence 消歧
    处理；若客户端自行打标，必须传 `occurrence`（1-based 出现序号）。
-3. 命中数块粒度（1536）；A 臂并发时命中 = 窗口 Δhits ÷N（同 prompt 均摊
-   近似）；TPOT 为定义式（帧间含网络抖动）。
-4. 多轨迹共用 `lzc_<arm>` 会话名：臂间/轨迹间靠 reset + 重新注册隔离；
-   注册表按 sid 保留链（LRU 上限 4），并发同 sid 打标/注册已验证安全
+3. 命中数块粒度（1536）；A 臂并发时命中不计量（见 §5）；TPOT 为定义式
+   （帧间含网络抖动）。
+4. 多轨迹单发模式共用 `lzc_<arm>` 会话名：臂间/轨迹间靠 reset + 重新
+   注册隔离；并发模式每路独立 sid（`lzc_<arm>_<i>`）。注册表按 sid
+   保留链（LRU 上限 4），并发同 sid 打标/注册已验证安全
    （concurrency_test C2）；异常时可用 `/v1/cache/inspect` 排查。
