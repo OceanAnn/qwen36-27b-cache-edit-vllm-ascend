@@ -150,6 +150,49 @@ class SessionRegistry:
             raise ValueError("edits span multiple chains; ambiguous")
         return out
 
+    def claim_refs(self, sid, refs):
+        """原子 resolve + 占用（并发删除互斥的关键路径）。
+
+        每轮打标 chat 会在最新链重复注册仍在使用的 ref，旧链上的同名
+        标签即成陈旧副本（坐标已过期）——claim 时从**全部链**移除该
+        标签（与旧 remove_label 语义一致），坐标取最新链上的出现。
+        标签仍在 → 返回 {ref: (chain_idx, A, B)} 并记入 deleted（生命
+        周期消费前移到手术前——与懒删除路径同语义）；任一 ref 不在 →
+        回滚本批全部占用并抛 KeyError（批内原子）；跨链 → 回滚 +
+        ValueError。同步无 await：事件循环内天然原子，并发重复删除的
+        后来者在此处即失败（409 already deleted），不会双双进入手术。
+        """
+        s = self._sessions.get(sid)
+        if s is None:
+            raise KeyError(refs[0])
+        out = {}       # ref -> (最新链 idx, A, B)
+        removed = []   # [(ref, ci, span)] 全部被移除的标签（含旧链陈旧副本）
+
+        def _rollback():
+            for r2, ci2, span2 in removed:
+                s["chains"][ci2]["labels"][r2] = span2
+            for r2 in out:
+                s["deleted"].pop(r2, None)
+
+        for r in refs:
+            found = None
+            for ci in range(len(s["chains"]) - 1, -1, -1):
+                span = s["chains"][ci]["labels"].pop(r, None)
+                if span is not None:
+                    removed.append((r, ci, span))
+                    if found is None:      # 最新的出现提供坐标
+                        found = (ci, span[0], span[1])
+            if found is None:
+                _rollback()
+                raise KeyError(r)
+            s["deleted"][r] = time.time()
+            out[r] = found
+        if len({v[0] for v in out.values()}) > 1:
+            _rollback()
+            raise ValueError("edits span multiple chains; ambiguous")
+        self._persist(sid)
+        return out
+
     def update_chain_after_delete(self, sid, ci, compact_ids, labels_after):
         s = self._sessions.get(sid)
         if s is None or ci >= len(s["chains"]):

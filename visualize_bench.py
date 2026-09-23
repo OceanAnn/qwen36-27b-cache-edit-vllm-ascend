@@ -55,8 +55,13 @@ def verdict_badge(v):
 def arm_perf_line(d):
     q = d.get("ask") or {}
     hit = hit_of(q)
-    return (f"TTFT {fmt_ms(q.get('ttft'))} · E2E {q.get('wall')}s · "
-            f"命中 {pct(hit)} · 重算 {fmt_tok(q.get('recomputed'))} tok")
+    s = (f"TTFT {fmt_ms(q.get('ttft'))} · E2E {q.get('wall')}s · "
+         f"命中 {pct(hit)} · 重算 {fmt_tok(q.get('recomputed'))} tok")
+    if q.get("tok_rate") is not None:
+        s += f" · {q['tok_rate']} tok/s"
+    if q.get("gen_tokens") is not None:
+        s += f" · 生成 {fmt_tok(q['gen_tokens'])} tok"
+    return s
 
 
 def overview_html(rep):
@@ -100,6 +105,16 @@ def overview_html(rep):
         row("提问 E2E 均值 (s)", "e2e_mean_s"),
         row("前缀命中率", "hit_rate", pct),
         row("提问重算 token 均值", "recomputed_mean", fmt_tok),
+        row("生成 token 均值<br><small>token 增量·usage</small>",
+            "gen_tokens_mean", fmt_tok),
+        row("生成字符均值<br><small>字符增量·累计文本</small>",
+            "gen_chars_mean", fmt_tok),
+        row("SSE 增量帧数均值<br><small>token 增量·帧计数</small>",
+            "n_chunks_mean", fmt_tok),
+        row("首 token 后速率 (tok/s)", "tok_rate_mean",
+            lambda v: f"{v:.2f}" if v is not None else "N/A"),
+        row("TPOT 均值 (ms)<br><small>定义式 (E2E−TTFT)/(N−1)</small>",
+            "tpot_mean_ms", fmt_tok),
         row("事实题答对率", "correct_rate", pct),
         row("删除 token 均值<br><small>仅 B</small>", "del_tokens_mean",
             fmt_tok),
@@ -111,11 +126,14 @@ def overview_html(rep):
     a_note = ("A 臂命中经 /metrics 计数器差分计量（原生 usage 不报 "
               "cached_tokens）" if m.get("cache_metrics_ok")
               else "A 臂命中未计量（本引擎 /metrics 无前缀命中计数器）")
+    s_note = (f"流式{('开' if m.get('stream') else '关')} · "
+              f"提问并发 {m.get('concurrency', 1)} · "
+              + esc(m.get("incr_note", "")) + " · "
+              + esc(m.get("tpot_note", "")))
     note = (f"<p class=meta>每臂：重新注入（性能不计）→ [B: 插件删除旧段，"
-            f"单独计时] → 作答请求（同一历史直接生成，真实 agent 语义"
-            f"不重问；保留最近 {m['keep_recent']} 条 tool_result，"
-            f"A 臂不删全量）· 生成 {m['gen_tokens']} token · "
-            f"臂间 reset 冷启动 · {a_note}</p>")
+            f"单独计时] → 提问（保留最近 {m['keep_recent']} 条 tool_result，"
+            f"A 臂不删全量提问）· 生成 {m['gen_tokens']} token · "
+            f"臂间 reset 冷启动 · {a_note}<br>{s_note}</p>")
     return (f'<h2>总览</h2><div class="cards">{"".join(cards)}</div>'
             f"<table>{head}{rows}</table>{note}")
 
@@ -163,19 +181,50 @@ def traj_html(i, traj):
         return ("<tr><td>" + label + "</td>" + "".join(
             f"<td>{f(arms[a])}</td>" for a in avail) + "</tr>")
 
+    def g_ttf(d):
+        q = d.get("ask") or {}
+        t = fmt_ms(q.get("ttft"))
+        if q.get("n", 1) > 1 and q.get("ttft_max") is not None:
+            t += f"（max {fmt_ms(q['ttft_max'])}）"
+        return t
+
+    def g_e2e(d):
+        q = d.get("ask") or {}
+        v = q.get("wall")
+        s = f"{v}s" if v is not None else "N/A"
+        if q.get("n", 1) > 1 and q.get("wall_max") is not None:
+            s += f"（max {q['wall_max']}s）"
+        return s
+
+    def g_conc(d):
+        return f"{(d.get('ask') or {}).get('n', 1)} 并发" \
+            if (d.get("ask") or {}).get("n", 1) > 1 else "1"
+
+    def g_gtok(d):
+        v = (d.get("ask") or {}).get("gen_tokens")
+        return f"{v}" if v is not None else "—"
+
+    def g_gchar(d):
+        v = (d.get("ask") or {}).get("gen_chars")
+        return f"{v}" if v is not None else "—"
+
+    def g_nchk(d):
+        v = (d.get("ask") or {}).get("n_chunks")
+        return f"{v}" if v is not None else "—"
+
+    def g_rate(d):
+        q = d.get("ask") or {}
+        v = q.get("tok_rate")
+        return f"{v} tok/s" if v is not None else "—"
+
     def g_hit(d):
         return pct(hit_of(d.get("ask") or {}))
 
     def g_rec(d):
         v = (d.get("ask") or {}).get("recomputed")
-        return "—（原生未计量）" if v is None else f"{v}"
-
-    def g_ttf(d):
-        return fmt_ms((d.get("ask") or {}).get("ttft"))
-
-    def g_e2e(d):
-        v = (d.get("ask") or {}).get("wall")
-        return f"{v}s" if v is not None else "N/A"
+        if v is None:
+            return "—（原生未计量）"
+        return f"{v}"
 
     def g_del(d):
         dd = d.get("delete") or {}
@@ -185,11 +234,15 @@ def traj_html(i, traj):
                 f"{dd.get('wall')}s（手术 {dd.get('surgery_ms')}ms）")
 
     perf = "".join([
+        prow("提问并发", g_conc),
         prow("提问 TTFT", g_ttf),
         prow("提问 E2E", g_e2e),
-        prow("提问 命中/重算 tok", lambda d: (
-            f"{(d.get('ask') or {}).get('cached')}/"
-            f"{g_rec(d)}")),
+        prow("命中率", g_hit),
+        prow("重算 token", g_rec),
+        prow("生成 token<br><small>token 增量·usage</small>", g_gtok),
+        prow("生成字符<br><small>字符增量·累计文本</small>", g_gchar),
+        prow("SSE 增量帧数<br><small>token 增量·帧计数</small>", g_nchk),
+        prow("首 token 后速率", g_rate),
         prow("删除耗时", g_del),
     ])
 
@@ -260,7 +313,9 @@ td small{{color:#777}}
 </style></head><body><div class="wrap">
 <h1>T3-Bench · 三臂终态基准报告（Tri-Arm Terminal-state）</h1>
 <div class="meta">{len(m['datasets'])} 条轨迹 · 保留最近 {m['keep_recent']} 条
-tool_result · 生成上限 {m['gen_tokens']} tok · 臂间 /v1/cache/reset 冷启动</div>
+tool_result · 生成上限 {m['gen_tokens']} tok · 流式
+{('开' if m.get('stream') else '关')} · 提问并发 {m.get('concurrency', 1)} ·
+臂间 /v1/cache/reset 冷启动</div>
 {overview_html(rep)}
 {questions_html(rep)}
 <h2>逐条数据</h2>

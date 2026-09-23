@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 [project.entry-points."vllm.general_plugins"]
 cache_edit = "cache_edit_plugin:register"
 
+# 显式包发现：项目根含 dataset/、tests/、results_* 等非包目录，避免
+# setuptools flat-layout 多顶层包误报（pip install -e 必需）
 [tool.setuptools]
-# 显式声明唯一包，避免 flat-layout 自动发现把 results_* 等目录误判为包
 packages = ["cache_edit_plugin"]

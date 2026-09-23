@@ -13,8 +13,9 @@
 > 用 T3-Bench（规范见 docs/T3-BENCH.md）对数据集 `<dataset 路径或目录>`
 > 跑三臂基准：`python3 serve_ctl.py start`（端口 8915）→
 > `python3 bench_lazy_delete.py --port 8915 --dataset <...> --out-dir <目录>
-> --keep-recent 5` → `python3 visualize_bench.py <目录>` →
-> `python3 serve_ctl.py stop`。报告 = `<目录>/report.html`。
+> --keep-recent 5 [--concurrency N] [--no-stream]` →
+> `python3 visualize_bench.py <目录>` → `python3 serve_ctl.py stop`。
+> 报告 = `<目录>/report.html`。
 
 需要覆盖默认时追加：`--model <路径>` `--cards <卡号>` `--gen-tokens <n>`。
 跑完必须释放卡（`serve_ctl.py stop`），并核对 `npu-smi` 回到基线。
@@ -68,19 +69,25 @@ reset（/v1/cache/reset，冷启动，保证臂间公平）
 
 | 指标 | 来源 | 说明 |
 |---|---|---|
-| TTFT | `/metrics` 的 `vllm:time_to_first_token_seconds` 逐请求差分（Δsum/Δcount） | 窗口内仅此请求 |
-| E2E | 客户端墙钟 | 含排队 |
-| 命中/重算 | B/C：插件响应 usage（`cached_tokens`）；A：原生 usage 不报 → `/metrics` 前缀命中计数器差分（`cached_src=metrics`） | 命中数按整块（block=1536 tok）粒度 |
+| TTFT | 流式（默认）：首个 SSE 增量帧时刻，逐请求精确；非流式回退：`/metrics` 差分 | 并发时逐请求仍精确 |
+| E2E | 客户端墙钟 | 含排队；并发另报 max |
+| 命中/重算 | B/C：插件响应 usage（`cached_tokens`，流式在尾帧）；A：原生 usage 不报 → `/metrics` 前缀命中计数器差分（并发窗口 ÷N，`cached_src=metrics/N`） | 命中数按整块（block=1536 tok）粒度 |
+| **生成 token** | usage `completion_tokens` | **token 增量（权威）** |
+| **SSE 增量帧数** | content 增量帧计数 | **token 增量（帧计数）**——引擎每步 1 token，正常 ≈生成 token 数 |
+| **生成字符** | 增量帧内容累计长度 | **字符增量**（UTF-8 字符，非 token） |
+| 首 token 后速率 | 生成token/(E2E−TTFT) | tok/s |
+| TPOT | (E2E−TTFT)/(生成token−1) | 定义式，ms |
 | 删除总耗时 del_wall | B 臂全部删除请求的客户端墙钟累加 | 含手术+尾块补算+RPC |
 | 手术时间 surgery_ms | 引擎侧纯 KV 手术（回执字段累加） | 不含补算/网络；毫秒级/段 |
 | 删除 token | 回执 `tokens` 累加 | 实际从缓存移除的量 |
 
+- 提问默认**流式**（插件已支持 `stream=true` + 扩展字段：SSE 增量流 +
+  尾帧 usage 含 `cached_tokens`/`deleted` 回执）；`--no-stream` 回退非流式
+  （并发不可用——/metrics 差分会被并发污染）。
+- **`--concurrency N`**：提问阶段 N 个相同请求并发发出（B 臂 N 路同链
+  只读命中、每路独立 usage）；报告给均值 + max。
 - 探针：启动时自动验证 TTFT 与命中计数器可用性（`cache_hit_probe` 需
   超 1 个 block 的长 prompt），不可用的指标在报告标注。
-- **命中是块粒度**：如 27648 = 18×1536；尾部零头（提问 token + 未对齐
-  块部分）即重算量。
-- A 臂 TTFT 可能略高于 B：A 的 prompt 更长、尾部零头更大（883 vs 628），
-  属正常；B 的删除成本已提前支付（不在提问 TTFT 内）。
 
 ## 6. 环境与命令
 
@@ -97,7 +104,8 @@ python3 serve_ctl.py stop
 
 参数：`--dataset`（目录=遍历 *.json/*.jsonl，单文件=单轨迹；jsonl 多行=
 逐步快照，取终态 records[-1]）· `--keep-recent`（默认 5）·
-`--gen-tokens`（默认 2048）· `--arms A,B,C`（可选子集）· `--port`。
+`--gen-tokens`（默认 2048）· `--concurrency`（默认 1，提问并发）·
+`--no-stream`（回退非流式）· `--arms A,B,C`（可选子集）· `--port`。
 
 ## 7. 输出物
 
@@ -124,13 +132,13 @@ python3 serve_ctl.py stop
 
 ## 9. 已知边界
 
-1. **空消息壳分叉**：某条 user 消息**只含**被删 tool_result 时，手术只删
-   段文本、消息壳（`<|im_start|>user…<|im_end|>`）留在压缩链，而客户端
-   修剪会跳过空消息 → B 的序列在分叉点后退化为 C 水平（真实数据若存在
-   此结构会如实反映）。含多段/含文本的消息不受影响。
+1. **空消息壳对齐**：消息内全部 tool_result 被删时，客户端修剪须保留
+   空壳（content=""）与压缩链逐 token 对齐（bench 已内置）；跳过空消息
+   会使 B 臂命中崩到 C 水平。
 2. **重复内容**：内容完全相同的 tool_result 已由 bench 的 occurrence 消歧
    处理；若客户端自行打标，必须传 `occurrence`（1-based 出现序号）。
-3. 命中数块粒度（1536）；TTFT 为非流式近似（逐请求 metrics 差分）；
-   TPOT 不采集。
+3. 命中数块粒度（1536）；A 臂并发时命中 = 窗口 Δhits ÷N（同 prompt 均摊
+   近似）；TPOT 为定义式（帧间含网络抖动）。
 4. 多轨迹共用 `lzc_<arm>` 会话名：臂间/轨迹间靠 reset + 重新注册隔离；
-   注册表按 sid 保留链（LRU 上限），异常时可用 `/v1/cache/inspect` 排查。
+   注册表按 sid 保留链（LRU 上限 4），并发同 sid 打标/注册已验证安全
+   （concurrency_test C2）；异常时可用 `/v1/cache/inspect` 排查。

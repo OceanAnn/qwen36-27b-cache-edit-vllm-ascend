@@ -559,13 +559,63 @@ def d5():
     return ck
 
 
-@case("D6", "stream=true + cache_labels → 400")
+@case("D6", "stream=true + cache_labels → 200 SSE（流式已支持）")
 def d6():
     ck = Check("D6")
-    st, _ = chat([{"role": "user", "content": "hi"}],
-                 labels=[{"cache_reference": "d6ref", "content": "hi\n"}],
-                 max_tokens=1, stream=True)
-    ck.expect(st == 400, "400", st)
+    # 新契约：流式打标请求返回 SSE——校验帧序（role/增量/finish/usage/
+    # [DONE]）与扩展 usage 字段；随后经流式注册的链可删除（闭环）
+    seg = "[D6 stream] 流式打标段数据行。\n" * 200 + "D6 段结束。\n"
+    body = {"model": MODEL,
+            "messages": [{"role": "user",
+                          "content": seg + "\n简短确认。"}],
+            "max_tokens": 32, "temperature": 0, "stream": True,
+            "session_id": "d6stream",
+            "cache_labels": [{"cache_reference": "d6ref", "content": seg}]}
+    req = urllib.request.Request(
+        BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    events, content, usage, usage_ev, done, first_role, finish = [], "", None, None, False, None, None
+    with urllib.request.urlopen(req, timeout=600) as r:
+        ck.expect(r.status == 200, "SSE 200", r.status)
+        ck.expect("text/event-stream" in (r.headers.get("Content-Type")
+                                          or ""), "event-stream",
+                  r.headers.get("Content-Type"))
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data: "):
+                continue
+            d = line[6:]
+            if d == "[DONE]":
+                done = True
+                break
+            ev = json.loads(d)
+            events.append(ev)
+            chs = ev.get("choices") or []
+            if chs:
+                dl = chs[0].get("delta") or {}
+                if dl.get("role"):
+                    first_role = dl["role"]
+                content += dl.get("content") or ""
+                if chs[0].get("finish_reason"):
+                    finish = chs[0]["finish_reason"]
+            if ev.get("usage"):
+                usage = ev["usage"]
+                usage_ev = ev   # cache_labels_registered 在事件顶层（与非流式结构一致）
+    ck.expect(first_role == "assistant", "首帧 role", first_role)
+    ck.expect(len(content) > 0, "增量内容非空", len(content))
+    ck.expect(finish in ("stop", "length"), "finish_reason", finish)
+    ck.expect(done, "[DONE] 尾帧", done)
+    ck.expect(usage is not None and "cached_tokens" in usage
+              and (usage_ev or {}).get("cache_labels_registered")
+              == ["d6ref"],
+              "usage 尾帧扩展字段",
+              {"cached": (usage or {}).get("cached_tokens"),
+               "labels": (usage_ev or {}).get("cache_labels_registered")})
+    # 流式注册的链可用于删除（闭环验证）
+    st, d = call("/v1/cache_edits", {"session_id": "d6stream", "edits": [
+        {"type": "delete", "cache_reference": "d6ref"}]})
+    ck.expect(st == 200 and d.get("cache_deleted_input_tokens", 0) > 0,
+              "流式链可删除", (st, d.get("cache_deleted_input_tokens")))
     return ck
 
 

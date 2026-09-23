@@ -88,7 +88,7 @@ t4 查私接列表 → t5 **10 路并行阻断** → t6 查菜单技能 → t7 �
 | D3 | 删除后重复删 | 200 → 409 |
 | D4 | 标签 content 不在 prompt 中 | 400 |
 | D5 | edits 内重复 ref | 400 |
-| D6 | stream=true + cache_labels | 400 |
+| D6 | stream=true + cache_labels | 200 SSE（流式已支持：帧序 role/增量/finish/usage/[DONE]，usage 尾帧含扩展字段；流式注册的链可删除） |
 | D7 | 跨链混合删除（链1 ref + 链2 ref 一次请求） | 400（span multiple chains） |
 | D8 | 非法 edit type（"truncate"） | 400 |
 

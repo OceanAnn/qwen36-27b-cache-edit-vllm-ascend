@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""cache-edit 单轮三臂基准（多轨迹数据集）。
+"""T3-Bench：cache-edit 单轮三臂基准（多轨迹数据集）。
 
 场景：终态轨迹 + 保留最近 K 条 tool_result（其余删除）后提问，
 每条轨迹 × 三臂：
@@ -9,14 +9,18 @@
   C 重算    ：不走插件删除，客户端修剪后消息直接提问（与缓存分叉重算）
 
 每臂流程：准备（全量入缓存，模拟 agent 历史）→ [B: 删除] → 提问。
-指标：提问 TTFT（/metrics 逐请求差分）、E2E（客户端实测）、
-命中/重算（usage）、回答全文与判定；B 臂另计删除耗时与手术时间。
-生成 token 数默认 2048。TPOT 需流式（插件 v1 不支持），不采集。
+提问默认走流式（SSE）：TTFT=首个增量帧时刻（逐请求精确），并统计
+增量口径——token 增量（usage.completion_tokens 权威 + SSE 增量帧数）
+与字符增量（增量帧内容累计长度）；支持 --concurrency N 并发提问。
+非流式回退：--no-stream（TTFT 用 /metrics 差分）。
+B 臂另计删除耗时与手术时间。生成 token 数默认 2048。
 
 用法：python3 bench_lazy_delete.py --dataset dataset --out-dir results_lazy_bench
       [--keep-recent 5] [--gen-tokens 2048] [--arms A,B,C]
+      [--concurrency 1] [--no-stream]
 """
 import argparse
+import concurrent.futures
 import glob
 import json
 import os
@@ -80,6 +84,84 @@ def usage_cached(r):
     if v is None:
         v = ((u.get("prompt_tokens_details") or {}).get("cached_tokens"))
     return int(v or 0), int(u.get("prompt_tokens") or 0)
+
+
+def chat_stream(messages, sid=None, labels=None, max_tokens=1):
+    """流式 chat（SSE）。增量统计口径：
+    - n_chunks：content 增量帧数 → token 增量（引擎每步 1 token，
+      正常每帧恰 1 token；帧内多 token 时为近似）
+    - chars：增量帧内容累计长度 → 字符增量（UTF-8 字符，非 token）
+    - usage.completion_tokens：token 增量（权威）
+    TTFT = 首个非空增量帧到达时刻（逐请求精确，无需 /metrics）。
+    插件路径尾帧始终带 usage（含 cached_tokens）；A 臂原生请求带
+    stream_options.include_usage 取尾帧 usage。"""
+    body = {"model": "qwen36-27b", "messages": messages,
+            "max_tokens": max_tokens, "temperature": 0, "stream": True}
+    if sid:
+        body["session_id"] = sid
+    if labels:
+        body["cache_labels"] = labels
+    else:
+        body["stream_options"] = {"include_usage": True}
+    t0 = time.time()
+    ttft, n_chunks, chars, text, usage, finish = None, 0, 0, "", {}, None
+    try:
+        req = urllib.request.Request(
+            BASE + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=1800) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data)
+                except Exception:
+                    continue
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                for ch in ev.get("choices") or []:
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+                    d = ch.get("delta") or {}
+                    c = d.get("content")
+                    if c:
+                        if ttft is None:
+                            ttft = round(time.time() - t0, 4)
+                        n_chunks += 1
+                        chars += len(c)
+                        text += c
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read())
+        except Exception:
+            err = {}
+        return {"st": e.code, "wall": round(time.time() - t0, 3),
+                "ttft": None, "n_chunks": 0, "chars": 0, "text": "",
+                "usage": {}, "finish": None, "err": err}
+    except Exception as e:
+        # 断流（无 [DONE]）等异常
+        return {"st": 502, "wall": round(time.time() - t0, 3),
+                "ttft": ttft, "n_chunks": n_chunks, "chars": chars,
+                "text": text, "usage": usage, "finish": finish,
+                "err": repr(e)}
+    return {"st": 200, "wall": round(time.time() - t0, 3), "ttft": ttft,
+            "n_chunks": n_chunks, "chars": chars, "text": text,
+            "usage": usage, "finish": finish}
+
+
+def ask_stream_conc(msgs, sid, labels, gen, conc):
+    """提问（流式）：conc>1 时 N 个相同请求并发发出。"""
+    if conc <= 1:
+        return [chat_stream(msgs, sid=sid, labels=labels, max_tokens=gen)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+        futs = [ex.submit(chat_stream, msgs, sid, labels, gen)
+                for _ in range(conc)]
+        return [f.result() for f in futs]
 
 
 def delete_req(sid, ref):
@@ -315,8 +397,8 @@ def judge_deleted(answer, expected, kept_text):
 
 
 # ---------------- 三臂场景 ----------------
-def run_arm(arm, record, keep, gen, out):
-    """单轨迹单臂：准备 → [B 删除] → 提问（TTFT 差分）。"""
+def run_arm(arm, record, keep, gen, out, stream=True, conc=1):
+    """单轨迹单臂：准备 → [B 删除] → 提问（流式/非流式，可选并发）。"""
     sid = f"lzc_{arm}"
     all_tids = [t for t, _ in tool_refs(record)]
     keep_tids = all_tids[-keep:] if len(all_tids) > keep else all_tids
@@ -360,9 +442,100 @@ def run_arm(arm, record, keep, gen, out):
     drop = set() if arm == "A" else set(del_tids)
     ask_msgs, ask_labels = build_msgs(record, drop_ids=drop)
     ask_labels = None if arm == "A" else ask_labels
+    ask_sid = None if arm == "A" else sid
+
+    if stream:
+        # 流式：TTFT=首个增量帧（逐请求精确）；B/C 命中取各自 usage 尾帧；
+        # A 臂命中用窗口内 Δhits / N（原生 usage 不报，同 prompt 均摊）
+        m0 = _parse_metrics()
+        rs = ask_stream_conc(ask_msgs, ask_sid, ask_labels, gen, conc)
+        a_m = _parse_metrics()
+        oks = [r for r in rs if r["st"] == 200]
+        for r in rs:
+            if r["st"] != 200:
+                print(f"    !! ask st={r['st']} "
+                      f"{json.dumps(r.get('err', {}), ensure_ascii=False)[:200]}",
+                      flush=True)
+        cached, prompt, cached_src = None, 0, "usage"
+        if oks:
+            prompt = int(oks[0]["usage"].get("prompt_tokens") or 0)
+            if arm == "A":
+                if m0.get("hits") and a_m.get("hits"):
+                    d = a_m["hits"]["sum"] - m0["hits"]["sum"]
+                    cached, cached_src = int(round(d / conc)), "metrics/N"
+                else:
+                    cached, cached_src = None, "unmeasured"
+            else:
+                cs = [usage_cached({"usage": r["usage"]})[0]
+                      for r in oks]
+                cached = round(sum(cs) / len(cs)) if cs else 0
+
+        def _mean(xs):
+            xs = [x for x in xs if x is not None]
+            return round(sum(xs) / len(xs), 3) if xs else None
+
+        ttfts = [r["ttft"] for r in oks]
+        walls = [r["wall"] for r in oks]
+        gtoks = [int(r["usage"].get("completion_tokens") or 0)
+                 for r in oks]
+        gchars = [r["chars"] for r in oks]
+        nchks = [r["n_chunks"] for r in oks]
+        rates = [round(g / (w - t), 2) for g, w, t in
+                 zip(gtoks, walls, ttfts)
+                 if t is not None and w > t and g > 1]
+        tpots = [round((w - t) / max(1, g - 1) * 1000, 1)
+                 for w, t, g in zip(walls, ttfts, gtoks)
+                 if t is not None]
+        answer = oks[0]["text"][:4000] if oks else ""
+        out["ask"] = {
+            "st": (200 if len(oks) == conc
+                   else f"{len(oks)}/{conc}"),
+            "n": conc, "stream": True,
+            "wall": _mean(walls), "wall_max": max(walls) if walls else None,
+            "ttft": _mean(ttfts), "ttft_max": max(ttfts) if ttfts else None,
+            "prompt": prompt, "cached": cached, "cached_src": cached_src,
+            "recomputed": (None if cached is None
+                           else max(0, prompt - cached)),
+            # 增量统计（口径见 chat_stream 文档串）
+            "gen_tokens": _mean(gtoks),   # token 增量（usage 权威）
+            "gen_chars": _mean(gchars),   # 字符增量（累计文本长度）
+            "n_chunks": _mean(nchks),     # token 增量（SSE 增量帧数）
+            "tok_rate": _mean(rates),     # 首 token 后 tok/s
+            "tpot_ms": _mean(tpots),      # 定义式 TPOT=(E2E-TTFT)/(N-1)
+            "answer": answer}
+        out["asks"] = [{"st": r["st"], "wall": r["wall"],
+                        "ttft": r["ttft"], "n_chunks": r["n_chunks"],
+                        "chars": r["chars"],
+                        "gen_tokens": r["usage"].get("completion_tokens"),
+                        "cached": usage_cached({"usage": r["usage"]})[0],
+                        "answer": r["text"][:4000]} for r in rs]
+        log("ask", **{k: v for k, v in out["ask"].items()
+                      if k != "answer"}, answer=answer[:2000])
+        c_disp = "—" if cached is None else cached
+        print(f"    ask[{conc}并发行]: "
+              f"st={out['ask']['st']} "
+              f"TTFT均值={out['ask']['ttft']}"
+              f"(max {out['ask']['ttft_max']}) "
+              f"E2E均值={out['ask']['wall']}"
+              f"(max {out['ask']['wall_max']}) "
+              f"cached={c_disp}/{prompt}"
+              f" 增量: tok(usage)={out['ask']['gen_tokens']}"
+              f" tok(帧)={out['ask']['n_chunks']}"
+              f" 字符={out['ask']['gen_chars']}"
+              f" 速率={out['ask']['tok_rate']}tok/s"
+              + (f" 删除={del_wall:.2f}s/手术{surgery_ms:.0f}ms"
+                 if arm == "B" else ""), flush=True)
+        out["question"] = question
+        out["verdict"] = "open-qa"
+        out["prep_wall"] = prep["wall"]
+        out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
+                         "surgery_ms": round(surgery_ms, 1),
+                         "tokens": deleted_tokens}
+        return
+
     g, ttft, cached_m = ask_with_ttft(
         ask_msgs,
-        sid=(None if arm == "A" else sid),
+        sid=ask_sid,
         labels=ask_labels, gen=gen, want_cached=(arm == "A"))
     if g["st"] != 200:
         print(f"    !! ask st={g['st']} "
@@ -423,6 +596,10 @@ def aggregate(trajs, arms):
                 acc["cached"] = (acc.get("cached") or 0) + q["cached"]
                 acc["recomputed"] = (acc.get("recomputed") or 0) \
                     + (q.get("recomputed") or 0)
+            for k in ("gen_tokens", "gen_chars", "n_chunks", "tok_rate",
+                      "tpot_ms"):
+                if q.get(k) is not None:
+                    acc[k] = (acc.get(k) or 0) + q[k]
             acc["del_wall"] = acc.get("del_wall", 0) + d["delete"]["wall"]
             acc["surgery"] = acc.get("surgery", 0) + d["delete"]["surgery_ms"]
             acc["del_tokens"] = (acc.get("del_tokens", 0)
@@ -432,16 +609,24 @@ def aggregate(trajs, arms):
         if not n:
             continue
         has_cached = acc.get("cached") is not None
-        out[a] = {"n": n, "e2e_mean_s": round(acc["e2e"] / n, 3),
-                  "ttft_mean_s": (round(acc["ttft"] / n, 4)
-                                  if acc.get("ttft") else None),
+
+        def _m(k, r=3):
+            return round(acc[k] / n, r) if acc.get(k) is not None else None
+
+        out[a] = {"n": n, "e2e_mean_s": _m("e2e"),
+                  "ttft_mean_s": _m("ttft", 4),
                   "recomputed_mean": (round(acc["recomputed"] / n)
                                       if has_cached else None),
                   "hit_rate": (round(acc["cached"] / acc["prompt"], 4)
                                if has_cached and acc.get("prompt")
                                else None),
-                  "del_wall_mean_s": round(acc["del_wall"] / n, 3),
-                  "surgery_mean_ms": round(acc["surgery"] / n, 1),
+                  "gen_tokens_mean": _m("gen_tokens"),
+                  "gen_chars_mean": _m("gen_chars"),
+                  "n_chunks_mean": _m("n_chunks"),
+                  "tok_rate_mean": _m("tok_rate", 2),
+                  "tpot_mean_ms": _m("tpot_ms", 1),
+                  "del_wall_mean_s": _m("del_wall"),
+                  "surgery_mean_ms": _m("surgery", 1),
                   "del_tokens_mean": round(acc.get("del_tokens", 0) / n),
                   "correct_rate": round(correct / n, 3)}
     return out
@@ -455,10 +640,20 @@ def main():
     ap.add_argument("--arms", default="A,B,C")
     ap.add_argument("--keep-recent", type=int, default=5)
     ap.add_argument("--gen-tokens", type=int, default=2048)
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="提问阶段并发数（N 个相同请求同时发出；流式逐请求"
+                         "统计 TTFT/增量，报告含均值与 max）")
+    ap.add_argument("--no-stream", action="store_true",
+                    help="退回非流式（TTFT 用 /metrics 差分；并发不可用）")
     ap.add_argument("--port", type=int,
                     default=int(os.environ.get("BENCH_PORT", "8000")),
                     help="serve 端口（默认 8000，可 BENCH_PORT 覆盖）")
     args = ap.parse_args()
+    stream = not args.no_stream
+    conc = args.concurrency if stream else 1
+    if args.concurrency > 1 and not stream:
+        print("  [warn] 并发需要流式（非流式 TTFT 差分会被并发污染），"
+              "已回退 concurrency=1", flush=True)
     global BASE
     BASE = f"http://localhost:{args.port}"
     os.makedirs(args.out_dir, exist_ok=True)
@@ -483,8 +678,14 @@ def main():
         "datasets": files, "keep_recent": args.keep_recent,
         "gen_tokens": args.gen_tokens, "ttft_metrics_ok": ttft_ok,
         "cache_metrics_ok": cache_metrics_ok,
-        "tpot_note": ("TPOT 需流式逐 token 时延，插件 v1 不支持 "
-                      "stream+扩展字段，本报告不采集")}, "trajectories": []}
+        "stream": stream, "concurrency": conc,
+        "incr_note": ("增量口径：token 增量=usage.completion_tokens"
+                      "（权威）与 SSE 增量帧数（引擎每步 1 token，≈帧数）；"
+                      "字符增量=增量帧内容累计长度（UTF-8 字符，非 token）"),
+        "tpot_note": ("流式已启用：TTFT=首个增量帧时刻（逐请求精确）；"
+                      "TPOT=(E2E−TTFT)/(生成token−1) 定义式" if stream else
+                      "非流式：TTFT 用 /metrics 逐请求差分；TPOT 不采集")},
+        "trajectories": []}
 
     for f in files:
         CUR["traj"] = os.path.basename(f)
@@ -504,7 +705,8 @@ def main():
             print(f"  ======== 臂 {arm} ========", flush=True)
             reset_cache()
             arm_out = {}
-            run_arm(arm, record, args.keep_recent, args.gen_tokens, arm_out)
+            run_arm(arm, record, args.keep_recent, args.gen_tokens, arm_out,
+                    stream=stream, conc=conc)
             traj["arms"][arm] = arm_out
         report["trajectories"].append(traj)
     report["overall"] = aggregate(report["trajectories"], arms)

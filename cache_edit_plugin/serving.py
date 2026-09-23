@@ -113,11 +113,6 @@ def _register_chain(sid, ids, labels):
     _REGISTRY.register_chain(sid, ids, labels)
 
 
-def _resolve_refs(sid, refs):
-    """在会话内链注册表定位每个 ref（最新链优先）。返回 {ref: (chain_idx, A, B)}。"""
-    return _REGISTRY.resolve_refs(sid, refs)
-
-
 # ---------------- 删除执行（chat 内联与独立端点共用） ----------------
 async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                        defer=False):
@@ -139,8 +134,10 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     refs = [e["cache_reference"] for e in edits]
     if len(set(refs)) != len(refs):
         raise ValueError("duplicate cache_reference in edits")
+    # 原子 resolve+占用：并发重复删除的后来者在此即失败（409），
+    # 不会双双进入手术（引擎幂等会放行两次 → 双 200 契约违例）
     try:
-        resolved = _resolve_refs(sid, refs)
+        resolved = _REGISTRY.claim_refs(sid, refs)
     except KeyError as e:
         missing = e.args[0]
         raise LookupError(
@@ -155,14 +152,12 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     chain_ids = chains[ci]["ids"]
 
     # ---- 懒删除：入队不手术，达阈值自动 flush（独立端点专用）----
+    # （标签已在 claim_refs 原子移除并记 deleted，此处仅入队）
     if defer and window_blocks == 0:
         ch = chains[ci]
         _REGISTRY.enqueue_pending(sid, [
             {"ref": r, "chain_ts": ch["ts"],
              "A": resolved[r][1], "B": resolved[r][2]} for r in refs])
-        for r in refs:
-            _REGISTRY.remove_label(sid, r)
-            _REGISTRY.mark_deleted(sid, r)
         _REGISTRY.persist(sid)
         if _REGISTRY.pending_tokens(sid) >= _LAZY_THRESHOLD:
             deleted, errors = await _flush_pending(sid)
@@ -203,8 +198,7 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                             "surgery_ms": rec.get("surgery_ms", 0.0),
                             "blocks_injected": rec.get("blocks_injected", 0),
                             "blocks_skipped": 0})
-            _REGISTRY.remove_label(sid, r)
-            _REGISTRY.mark_deleted(sid, r)
+            # 标签/生命周期已在 claim_refs 原子消费，此处仅回执
         _REGISTRY.persist(sid)
         return {"deleted": deleted, "deferred": [], "errors": []}
 
@@ -241,8 +235,7 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                         "surgery_ms": rec.get("surgery_ms", 0.0),
                         "blocks_injected": rec.get("blocks_injected", 0),
                         "blocks_skipped": skipped})
-        _REGISTRY.remove_label(sid, r)
-        _REGISTRY.mark_deleted(sid, r)
+        # 标签/生命周期已在 claim_refs 原子消费
     _REGISTRY.persist(sid)
     return {"deleted": deleted, "deferred": [], "errors": []}
 
@@ -346,7 +339,12 @@ def _shift_span(a, b, spans):
 
 
 async def _chat_with_cache_edit(request, body):
-    """带 cache_labels/cache_edits 的 /v1/chat/completions 处理。"""
+    """带 cache_labels/cache_edits 的 /v1/chat/completions 处理。
+
+    stream=true 走 SSE（chat.completion.chunk）：校验/内联删除/标签定位
+    全部在流开始前完成（错误仍以标准 4xx JSON 返回）；流中仅生成增量；
+    尾帧附 usage（含 cached_tokens/deleted 回执等扩展字段，始终下发）。
+    """
     labels = body.get("cache_labels") or []
     edits = body.get("cache_edits") or []
     window = int(body.get("window_blocks") or 0)
@@ -356,9 +354,6 @@ async def _chat_with_cache_edit(request, body):
     mt = body.get("max_tokens")
     max_tokens = int(mt) if mt else None
     temperature = float(body.get("temperature", 0.0))
-    if body.get("stream"):
-        return _err(400, "stream=true not supported with cache_labels/"
-                         "cache_edits (v1)")
 
     # 1) 内联删除（对上一链手术；本请求 messages 应已是被删内容移除后的形态）
     deleted = []
@@ -371,7 +366,7 @@ async def _chat_with_cache_edit(request, body):
         except ValueError as e:
             return _err(400, str(e))
         except RuntimeError as e:
-            # 手术目标不在缓存（链块被逐出/链不足一个块）——冲突态而非内部错误
+            # 手术目标不在缓存（链块被逐出/链不足一块）——冲突态而非内部错误
             return _err(409, str(e))
 
     # 2) 渲染 prompt（标准 messages → chat template）
@@ -413,10 +408,16 @@ async def _chat_with_cache_edit(request, body):
     from vllm import SamplingParams
     eng = _get_engine_client(request)
     rid = f"chatce-{uuid.uuid4().hex[:12]}"
+    sampling = SamplingParams(temperature=temperature, max_tokens=max_tokens)
+
+    if body.get("stream"):
+        return _stream_chat_response(eng, rid, ids, spans, sid, model,
+                                     sampling, deleted)
+
     out_text, cached, n_gen = "", 0, 0
     async for out in eng.generate(
             {"prompt_token_ids": ids},
-            SamplingParams(temperature=temperature, max_tokens=max_tokens),
+            sampling,
             rid):
         if out.outputs:
             out_text = out.outputs[0].text
@@ -440,6 +441,81 @@ async def _chat_with_cache_edit(request, body):
                   "deleted": deleted},
         "cache_labels_registered": list(spans.keys()),
     }
+
+
+def _stream_chat_response(eng, rid, ids, spans, sid, model, sampling,
+                          deleted):
+    """流式 chat.completion.chunk（SSE）。
+
+    进入本函数时校验/内联删除/标签定位已全部完成——流开始后不再有
+    4xx 时机（中途异常：日志 + 无 [DONE] 直接断流，客户端可感知异常
+    终止）。usage 尾帧始终下发（choices=[] + 扩展字段 cached_tokens/
+    deleted 回执，与非流式响应口径一致；比 OpenAI 的 include_usage
+    约定更宽松，cache-edit 客户端依赖命中数做调度）。链注册放在
+    finally：客户端提前断开也保留账本（后续删除按"链块缺失"安全
+    降级 409）。
+    """
+    from starlette.responses import StreamingResponse
+
+    async def gen():
+        base = {"id": rid, "object": "chat.completion.chunk",
+                "created": int(time.time()), "model": model}
+        out_text, cached, n_gen, finish = "", 0, 0, None
+
+        def sse(obj):
+            return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+        # 首帧：role delta（OpenAI 惯例）
+        yield sse({**base, "choices": [{"index": 0,
+                   "delta": {"role": "assistant", "content": ""},
+                   "finish_reason": None}]})
+        try:
+            async for out in eng.generate({"prompt_token_ids": ids},
+                                          sampling, rid):
+                cached = max(cached, _read_cached(out))
+                if not out.outputs:
+                    continue
+                o = out.outputs[0]
+                n_gen = len(o.token_ids)
+                # o.text 为累积文本；增量 = 尾部差分（异常收缩则全量重发）
+                if o.text.startswith(out_text):
+                    delta = o.text[len(out_text):]
+                else:
+                    delta = o.text
+                out_text = o.text
+                if delta:
+                    yield sse({**base, "choices": [{"index": 0,
+                               "delta": {"content": delta},
+                               "finish_reason": None}]})
+                if o.finish_reason:
+                    finish = o.finish_reason
+                    break
+            if finish is None:
+                finish = "stop"
+            # 终帧：finish_reason
+            yield sse({**base, "choices": [{"index": 0, "delta": {},
+                       "finish_reason": finish}]})
+            # usage 尾帧（始终下发，含扩展字段）
+            yield sse({**base, "choices": [], "usage": {
+                "prompt_tokens": len(ids),
+                "completion_tokens": n_gen,
+                "total_tokens": len(ids) + n_gen,
+                "cached_tokens": cached,
+                "recomputed_tokens": len(ids) - cached,
+                "cache_deleted_input_tokens": sum(d["tokens"]
+                                                  for d in deleted),
+                "deleted": deleted},
+                "cache_labels_registered": list(spans.keys())})
+            yield "data: [DONE]\n\n"
+        except Exception as e:
+            print(f"[cache-edit-serve] stream {rid} aborted: {e!r}",
+                  flush=True)
+            # 不发 [DONE]：客户端以流异常终止感知错误
+        finally:
+            _register_chain(sid, ids, spans)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache"})
 
 
 def _read_cached(out):
@@ -710,6 +786,9 @@ def patch_build_app():
                         if _is_err(result):
                             return _json_response(result["status_code"],
                                                   result["error"])
+                        if not isinstance(result, dict):
+                            # StreamingResponse（stream=true 路径）直通
+                            return result
                         return _json_response(200, result)
 
                     try:
