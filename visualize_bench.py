@@ -222,7 +222,7 @@ def main():
     trajs_html = "".join(traj_html(i, t)
                          for i, t in enumerate(rep["trajectories"], 1))
     html = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<title>cache-edit 三臂基准报告</title><style>
+<title>T3-Bench · cache-edit 三臂终态基准报告</title><style>
 body{{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
 margin:0;background:#f5f6f8;color:#1a1a2e}}
 .wrap{{max-width:1200px;margin:0 auto;padding:24px}}
@@ -258,7 +258,7 @@ word-break:break-word;background:#fff}}
 .muted{{color:#999;font-size:12px}}
 td small{{color:#777}}
 </style></head><body><div class="wrap">
-<h1>cache-edit 三臂基准报告（终态单轮场景）</h1>
+<h1>T3-Bench · 三臂终态基准报告（Tri-Arm Terminal-state）</h1>
 <div class="meta">{len(m['datasets'])} 条轨迹 · 保留最近 {m['keep_recent']} 条
 tool_result · 生成上限 {m['gen_tokens']} tok · 臂间 /v1/cache/reset 冷启动</div>
 {overview_html(rep)}

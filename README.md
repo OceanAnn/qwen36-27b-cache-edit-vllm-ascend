@@ -25,6 +25,7 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── docs/
 │   ├── DESIGN.md                # 设计文档（语义/架构/算法/验证）
 │   ├── AGENT-TEST.md            # 真实 agent 流模拟测试计划（27 用例）与结果
+│   ├── T3-BENCH.md              # ★ T3-Bench 三臂终态基准规范（含 agent 指令模板）
 │   ├── LAZY-BENCH-GUIDE.md      # 懒删除基准测试部署指南（其他机器复现）
 │   └── position-calibration-math.md   # δ-rotation 数学（完整推导与实测锚点）
 ├── cache_edit_plugin/           # ★ 插件本体（pip install -e 安装）
@@ -52,6 +53,8 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── visualize_bench.py           # ★ 基准报告渲染（总览+每条数据明细）
 ├── run_lazy_bench.sh            # ★ 基准一键运行（起 serve→测→报告→释放卡）
 ├── test_serve_mode.py           # serve 模式冒烟（9 项：透传/打标/删除/审计/verify）
+├── concurrency_test.py          # ★ 多并发压测（C1-C7：异/同会话并发、删除竞态、
+│                                #   读压力、生成交织、并发流式 SSE 校验）
 ├── test_agent_flow.py           # 真实 agent 流模拟（27 用例，docs/AGENT-TEST.md）
 ├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc，eager）
 ├── test_surgery_e2e_graph.py    # 引擎级 e2e —— 图模式（入图）变体
@@ -127,9 +130,15 @@ EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行
 2. 删除后客户端重发的 messages 应是**去掉已删段后**的形态（与压缩链
    逐字对齐，前缀才能命中）；
 3. `cache_reference` 全局单次使用：未声明→404、已删→409；批内重复/跨链
-   混删→400；打标请求暂不支持 `stream=true`（v1）；
+   混删→400；
 4. `window_blocks`：0=纯 AMORTIZE（毫秒级删除、零重算、保留残影）；
-   ≥后缀块数=EXACT（真遗忘）。
+   ≥后缀块数=EXACT（真遗忘）；
+5. `stream=true` **已支持**（SSE，`chat.completion.chunk`）：校验/内联
+   删除/标签定位全部在流开始前完成（错误仍以标准 4xx JSON 返回）；流中
+   仅发增量；usage 尾帧**始终**下发（`choices:[]` + 扩展字段
+   `cached_tokens`/`deleted` 回执，与非流式口径一致——比 OpenAI 的
+   `include_usage` 约定更宽松）；客户端提前断开也会注册链（后续删除按
+   链块缺失安全降级 409）。
 
 响应在标准字段之外附加：`usage.cached_tokens / recomputed_tokens /
 cache_deleted_input_tokens`、`deleted[]`（手术回执：tokens/surgery_ms/
@@ -291,27 +300,31 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 
 ---
 
-## 懒删除基准测试（bench_lazy_delete）
+## T3-Bench 三臂终态基准（bench_lazy_delete）
 
-在多轨迹数据集上对**性能（TTFT/TPOT/E2E）、精度（输入输出可审计）、
-KV 收益**做四臂对比（A 原生 / B 立即删 / C 懒-乐观 / D 懒-保守），
-报告结构：总览（聚合）+ 每条数据的性能与问答对照。
+正式名 **T3-Bench（Tri-Arm Terminal-state Benchmark）**，规范见
+[docs/T3-BENCH.md](docs/T3-BENCH.md)（含 agent 指令模板）。对「agent 终态
+单轮提问」场景做三臂对比（A 原生全保留 / B 插件删旧段 / C 客户端修剪
+重算），量化性能（TTFT/E2E）、命中/重算（KV 收益）、精度风险（verdict）。
+每臂流程：reset → 注入（性能不计）→ [B: 逐段删除，单独计时] → 提问
+（性能只统计这轮）；问题取轨迹自带的原始用户问题。
 
 ```bash
-# 数据：dataset/ 下放任意多条 example3 同构轨迹（*.json）
-# 一键运行（起 serve → 多轨迹四臂基准 → report.html → 释放卡）：
-bash run_lazy_bench.sh dataset          # 或指定单文件
+# 数据：dataset/ 下放任意多条轨迹（*.json / *.jsonl，多行=逐步快照取终态）
+python3 serve_ctl.py start --model /models/Qwen3.6-27B --cards 4,5,6,7
+python3 bench_lazy_delete.py --port 8915 --dataset dataset \
+  --out-dir results_t3 --keep-recent 5
+python3 visualize_bench.py results_t3
+python3 serve_ctl.py stop
 
-# 产出：
-#   results_lazy_bench/report.html    浏览器打开（总览 + 每条数据明细）
-#   results_lazy_bench/report.json    全部汇总数据
-#   results_lazy_bench/requests.jsonl 逐请求原始记录（含回答全文）
+# 产出：results_t3/report.html（指标卡片+逐条三臂对照）· report.json ·
+#       requests.jsonl（逐请求原始记录）
 ```
 
-指标口径：E2E/删除时延逐请求实测（非流式）；TTFT 取 vLLM `/metrics`
-臂级差分；**TPOT = (E2E−TTFT)/(生成token数−1)**——引擎 TPOT 直方图仅
-统计流式请求（插件 v1 的 `stream=true` + 扩展字段返回 400），此为定义式
-计算，均值与引擎统计等价、无 P50/P90 分布。
+指标口径：TTFT 逐请求 `/metrics` 差分；命中 B/C 取插件 usage、A 取
+`/metrics` 前缀命中计数器差分（原生 usage 不报，块粒度 1536 tok）；
+删除总耗时=客户端墙钟（含尾块补算），手术时间=引擎纯 KV 手术（毫秒级/段）；
+TPOT 不采集（插件 v1 不支持 stream+扩展字段）。
 
 详细部署指南（其他机器复现）：[docs/LAZY-BENCH-GUIDE.md](docs/LAZY-BENCH-GUIDE.md)。
 

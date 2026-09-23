@@ -1,0 +1,136 @@
+# T3-Bench：Tri-Arm Terminal-state Benchmark（三臂终态基准）
+
+> **一句话**：对「agent 终态单轮提问」场景，用三个对照臂量化 cache-edit
+> 插件的 KV 收益与精度风险的基准方法。
+> **执行器**：`bench_lazy_delete.py`（测试）+ `visualize_bench.py`（报告）
+> + `serve_ctl.py`（服务管理），仓库根目录。
+> **改名史**：内部曾叫 lazy-bench / 三臂单轮场景，正式名 T3-Bench。
+
+---
+
+## 0. Agent 指令模板（指挥其他 agent 直接用）
+
+> 用 T3-Bench（规范见 docs/T3-BENCH.md）对数据集 `<dataset 路径或目录>`
+> 跑三臂基准：`python3 serve_ctl.py start`（端口 8915）→
+> `python3 bench_lazy_delete.py --port 8915 --dataset <...> --out-dir <目录>
+> --keep-recent 5` → `python3 visualize_bench.py <目录>` →
+> `python3 serve_ctl.py stop`。报告 = `<目录>/report.html`。
+
+需要覆盖默认时追加：`--model <路径>` `--cards <卡号>` `--gen-tokens <n>`。
+跑完必须释放卡（`serve_ctl.py stop`），并核对 `npu-smi` 回到基线。
+
+## 1. 场景与定位
+
+**测什么**：agent 轨迹已累积大量 tool_result 历史（终态快照），用户带着
+完整上下文提问一次。量化三种上下文管理策略的 **首字时延（TTFT）、
+端到端时延（E2E）、缓存命中/重算、精度风险**。
+
+**不测什么**：多轮逐轮回放（见 `sliding_window_test.py` / AGENT-TEST.md）、
+并发竞态（见 test_agent_flow）、流式 TPOT（插件 v1 不支持 stream+扩展字段）。
+
+## 2. 三臂定义
+
+| 臂 | 语义 | 提问上下文 | 缓存状态 | 协议路径 |
+|---|---|---|---|---|
+| **A 原生** | 不删、全量保留（上界参照） | 全量历史 + 问题 | prep 注入的全量链 | 原生透传（无 sid/labels） |
+| **B cache-edit** | 插件删除旧段（被测方案） | 修剪后历史 + 问题 | prep 链经手术成压缩链 | 插件路径（sid+labels） |
+| **C 修剪重算** | 客户端自行裁剪、不走插件 | 与 B 相同的修剪序列 | prep 的全量链（分叉） | 插件路径（sid+labels，无删除） |
+
+- **A vs B**：插件删除是否伤害/改善体验（TTFT、内存、decode 成本）。
+- **B vs C**：插件核心价值——同样的短上下文，B 命中压缩链 vs C 大面积重算。
+
+## 3. 每臂执行流程（不变量，三臂一致）
+
+```
+reset（/v1/cache/reset，冷启动，保证臂间公平）
+  → 注入轮 prep：全量历史入缓存（max_tokens=1，全部段带 labels）【性能不计】
+  → [仅 B] 逐段删除：对 del_tids 逐个 POST /v1/cache_edits（defer=false）
+            【单独计时：del_wall / surgery_ms，不混入提问性能】
+  → 提问轮 ask：修剪历史 + 原始问题（重新追加，模拟用户再次询问）
+            【TTFT/E2E/命中/重算 只统计这一轮】
+```
+
+- 保留策略：`keep-recent K`（默认 5）——保留最近 K 条 tool_result，
+  其余为 del_tids。
+- 删除顺序按轨迹顺序逐段；相同内容的 tool_result 由 bench 自动加
+  `occurrence` 消歧（否则 span 塌缩 → 404）。
+
+## 4. 问题来源与判定
+
+1. **优先：轨迹自带的原始用户问题**（首条 user 消息的 text，
+   `get_question`）——提问时作为新 user 消息重新追加。判定 = `open-qa`
+   （无标准答案，三臂回答全文对照供人工审阅）。
+2. 回退：保留段可提取特征数字（`extract_fact`）→ 构造 fact 题，判定 =
+   correct / honest / residual / hallucinate / lookup / abnormal。
+3. 再回退：固定总结题（`GEN_FALLBACK_Q`），open-qa。
+
+## 5. 计量口径（解读数字前必读）
+
+| 指标 | 来源 | 说明 |
+|---|---|---|
+| TTFT | `/metrics` 的 `vllm:time_to_first_token_seconds` 逐请求差分（Δsum/Δcount） | 窗口内仅此请求 |
+| E2E | 客户端墙钟 | 含排队 |
+| 命中/重算 | B/C：插件响应 usage（`cached_tokens`）；A：原生 usage 不报 → `/metrics` 前缀命中计数器差分（`cached_src=metrics`） | 命中数按整块（block=1536 tok）粒度 |
+| 删除总耗时 del_wall | B 臂全部删除请求的客户端墙钟累加 | 含手术+尾块补算+RPC |
+| 手术时间 surgery_ms | 引擎侧纯 KV 手术（回执字段累加） | 不含补算/网络；毫秒级/段 |
+| 删除 token | 回执 `tokens` 累加 | 实际从缓存移除的量 |
+
+- 探针：启动时自动验证 TTFT 与命中计数器可用性（`cache_hit_probe` 需
+  超 1 个 block 的长 prompt），不可用的指标在报告标注。
+- **命中是块粒度**：如 27648 = 18×1536；尾部零头（提问 token + 未对齐
+  块部分）即重算量。
+- A 臂 TTFT 可能略高于 B：A 的 prompt 更长、尾部零头更大（883 vs 628），
+  属正常；B 的删除成本已提前支付（不在提问 TTFT 内）。
+
+## 6. 环境与命令
+
+**要求**：vllm-ascend + 插件已安装（`pip install -e . --no-deps`）；
+NPU ≥4 卡；serve 端口与 bench 端口一致；脚本已内置代理免疫。
+
+```bash
+# 一体化（起服 8915 → 测试 → 报告 → 释放卡）
+python3 serve_ctl.py start --model /models/Qwen3.6-27B --cards 4,5,6,7
+python3 bench_lazy_delete.py --port 8915 --dataset dataset --out-dir results_t3 --keep-recent 5
+python3 visualize_bench.py results_t3
+python3 serve_ctl.py stop
+```
+
+参数：`--dataset`（目录=遍历 *.json/*.jsonl，单文件=单轨迹；jsonl 多行=
+逐步快照，取终态 records[-1]）· `--keep-recent`（默认 5）·
+`--gen-tokens`（默认 2048）· `--arms A,B,C`（可选子集）· `--port`。
+
+## 7. 输出物
+
+- `<out-dir>/report.json`：meta（keep_recent/gen_tokens/探针状态）+
+  trajectories（每条：arms{A,B,C}={ask{st,wall,ttft,prompt,cached,
+  cached_src,recomputed,answer}, question, q_src, fact, verdict,
+  prep_wall, delete{n,wall,surgery_ms,tokens}}）+ overall（逐臂均值、
+  hit_rate、correct_rate）。
+- `<out-dir>/requests.jsonl`：逐请求原始记录（prep/delete/ask 全事件）。
+- `<out-dir>/report.html`：ex3_k5 风格——顶部指标卡片 → 指标总表 →
+  问题清单 → 逐条白卡（性能表 + 原始问题蓝框 + 三臂回答三列对照）。
+
+## 8. 结果解读（典型参照，example3 / keep 5 / 15 段删 10）
+
+| 臂 | TTFT | 命中 | 重算 | 结论 |
+|---|---|---|---|---|
+| A | ~0.43s | ~96.9% | ~883 | 全保留上界：TTFT 最快之一，但内存/decode 最贵 |
+| B | ~0.34s | ~97.4% | ~628 | 删除 4863 tok 后仍近全命中；删除成本 ~10s（离线） |
+| C | ~3.0s | ~45.5% | ~12916 | 同样的短上下文，无插件时大面积重算 |
+
+判读要点：B 的收益看 **B vs C 的重算差**（每条节省 tok）；B 的成本看
+**删除总耗时**（可移到空闲时刻/懒删除摊薄）；风险看 **verdict**
+（hallucinate/residual 必须为 0，honest 可接受）。
+
+## 9. 已知边界
+
+1. **空消息壳分叉**：某条 user 消息**只含**被删 tool_result 时，手术只删
+   段文本、消息壳（`<|im_start|>user…<|im_end|>`）留在压缩链，而客户端
+   修剪会跳过空消息 → B 的序列在分叉点后退化为 C 水平（真实数据若存在
+   此结构会如实反映）。含多段/含文本的消息不受影响。
+2. **重复内容**：内容完全相同的 tool_result 已由 bench 的 occurrence 消歧
+   处理；若客户端自行打标，必须传 `occurrence`（1-based 出现序号）。
+3. 命中数块粒度（1536）；TTFT 为非流式近似（逐请求 metrics 差分）；
+   TPOT 不采集。
+4. 多轨迹共用 `lzc_<arm>` 会话名：臂间/轨迹间靠 reset + 重新注册隔离；
+   注册表按 sid 保留链（LRU 上限），异常时可用 `/v1/cache/inspect` 排查。
