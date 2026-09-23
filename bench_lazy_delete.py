@@ -69,7 +69,9 @@ def call(path, payload=None, timeout=1800, method=None):
 
 def chat(messages, sid=None, labels=None, max_tokens=1):
     body = {"model": "qwen36-27b", "messages": messages,
-            "max_tokens": max_tokens, "temperature": 0}
+            "temperature": 0}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     if sid:
         body["session_id"] = sid
     if labels:
@@ -98,7 +100,9 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1):
     usage.completion_tokens=token 权威值。
     TTFT = 首个非空增量帧到达时刻（逐请求精确）。"""
     body = {"model": "qwen36-27b", "messages": messages,
-            "max_tokens": max_tokens, "temperature": 0, "stream": True}
+            "temperature": 0, "stream": True}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     if sid:
         body["session_id"] = sid
     if labels:
@@ -377,6 +381,29 @@ def get_question(record):
     return texts[-1].strip() if texts else ""
 
 
+def strip_think(text):
+    """去掉 <think>…</think>（含未闭合的尾部 think 残段）。"""
+    if not text:
+        return text
+    t = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    i = t.find("<think>")          # 截断场景：从 <think> 起全部丢弃
+    if i >= 0:
+        t = t[:i]
+    return t.strip()
+
+
+def orig_answer(record):
+    """轨迹里真实发生的最终 assistant 回答（原 response，去 thinking）。"""
+    r = record.get("response") or {}
+    c = r.get("content")
+    if isinstance(c, str):
+        txt = c
+    else:
+        txt = "\n".join(b.get("text", "") for b in c or []
+                        if b.get("type") == "text")
+    return strip_think(txt)[:4000]
+
+
 def extract_fact(text):
     t = re.sub(r'func_\d+_\d+', '', text)
     skip = {"id", "mac", "uuid", "code", "ts", "timestamp", "sn", "no",
@@ -476,15 +503,16 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
         # 并发模式：各路 prep/删除完成后在此对齐，同时发起提问
         if barrier is not None:
             try:
-                barrier.wait(timeout=900)
+                barrier.wait(timeout=1800)
             except threading.BrokenBarrierError:
                 pass          # 某路失败已 abort，其余直接继续
             except Exception:
                 pass
         # A 臂·单发：metrics 计数器差分（须在请求前快照）
         m0 = (_parse_metrics() if arm == "A" and conc == 1 else None)
+        # 提问不设 max_tokens：回答自然结束（EOS）
         r = chat_stream(ask_msgs, sid=ask_sid, labels=ask_labels,
-                        max_tokens=gen)
+                        max_tokens=None)
         if r["st"] != 200:
             print(f"    {tag}!! ask st={r['st']} "
                   f"{json.dumps(r.get('err', {}), ensure_ascii=False)[:200]}",
@@ -506,7 +534,8 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
                     cached, cached_src = None, "unmeasured-conc"
             else:
                 cached, cached_src = usage_cached({"usage": u})[0], "usage"
-        answer = r["text"][:4000] if r["st"] == 200 else ""
+        # 回答去 thinking，只保留正文
+        answer = strip_think(r["text"])[:4000] if r["st"] == 200 else ""
         out["ask"] = {
             "st": r["st"], "n": 1, "conc": conc, "stream": True,
             "wall": r["wall"], "ttft": r["ttft"],
@@ -547,9 +576,9 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
     g, ttft, cached_m = ask_with_ttft(
         ask_msgs,
         sid=ask_sid,
-        labels=ask_labels, gen=gen, want_cached=(arm == "A"))
+        labels=ask_labels, gen=None, want_cached=(arm == "A"))
     if g["st"] != 200:
-        print(f"    !! ask st={g['st']} "
+        print(f"    {tag}!! ask st={g['st']} "
               f"{json.dumps(g['resp'], ensure_ascii=False)[:300]}",
               flush=True)
     answer, cached, prompt, cached_src = "", 0, 0, "usage"
@@ -558,6 +587,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             answer = g["resp"]["choices"][0]["message"]["content"] or ""
         except Exception:
             pass
+        answer = strip_think(answer)[:4000]
         cached, prompt = usage_cached(g["resp"])
         if arm == "A":
             # 原生 usage 不报 cached_tokens → 用 /metrics 计数器差分
@@ -666,6 +696,10 @@ def main():
                     help="并发提问的路数：N 条**不同轨迹**（各自独立会话）"
                          "并行执行同臂流程，prep/删除完成后屏障对齐、"
                          "同时发起提问。需数据集轨迹数 ≥ N（不足则取全部）")
+    ap.add_argument("--append", action="store_true",
+                    help="追加模式：加载 out-dir 已有 report.json/requests.jsonl，"
+                         "合并本次臂结果（配合按臂分次运行、臂间重启 serve："
+                         "先测完 A → 重启 → B → 重启 → C）")
     ap.add_argument("--no-stream", action="store_true",
                     help="退回非流式（TTFT 用 /metrics 差分；并发不可用）")
     ap.add_argument("--port", type=int,
@@ -699,7 +733,8 @@ def main():
 
     report = {"meta": {
         "datasets": files, "keep_recent": args.keep_recent,
-        "gen_tokens": args.gen_tokens, "ttft_metrics_ok": ttft_ok,
+        "gen_tokens": "不设上限（回答自然结束）",
+        "ttft_metrics_ok": ttft_ok,
         "cache_metrics_ok": cache_metrics_ok,
         "stream": stream, "concurrency": conc,
         "conc_note": ("并发语义：N 条不同轨迹（跨会话）并行同臂流程，"
@@ -736,6 +771,7 @@ def main():
                 "file": os.path.basename(f), "record": rec,
                 "n_segs": len(tids),
                 "n_del": max(0, len(tids) - args.keep_recent),
+                "orig_answer": orig_answer(rec),
                 "arms": {}})
         print(f"\n########## 并发模式：{conc} 条不同轨迹 × "
               f"臂 {','.join(arms)}（保留最近 {args.keep_recent}）##########",
@@ -745,6 +781,7 @@ def main():
                   flush=True)
             reset_cache()
             bar = threading.Barrier(conc)
+
             def _run(i_td, _arm=arm, _bar=bar):
                 i, td = i_td
                 out = {}
@@ -776,6 +813,7 @@ def main():
                   flush=True)
             traj = {"file": CUR["traj"], "n_segs": len(all_tids),
                     "n_del": max(0, len(all_tids) - args.keep_recent),
+                    "orig_answer": orig_answer(record),
                     "arms": {}}
             for arm in arms:
                 CUR["arm"] = arm
@@ -786,17 +824,66 @@ def main():
                         arm_out, stream=stream, conc=1)
                 traj["arms"][arm] = arm_out
             report["trajectories"].append(traj)
+
+    # ---- 追加模式：与已有报告合并（按臂分次运行 + 臂间重启 serve）----
+    old_traj, prior_rows = [], []
+    req_path = os.path.join(args.out_dir, "requests.jsonl")
+    rep_path = os.path.join(args.out_dir, "report.json")
+    if args.append:
+        if os.path.exists(rep_path):
+            try:
+                with open(rep_path, encoding="utf-8") as f:
+                    old = json.load(f)
+                old_traj = old.get("trajectories", [])
+                om = old.get("meta") or {}
+                report["meta"]["arm_runs"] = om.get("arm_runs", {})
+                for k in ("datasets",):
+                    merged = list(om.get(k) or [])
+                    for x in report["meta"].get(k) or []:
+                        if x not in merged:
+                            merged.append(x)
+                    report["meta"][k] = merged
+            except Exception as e:
+                print(f"  [warn] 旧报告读取失败（覆盖重写）: {e!r}",
+                      flush=True)
+        if os.path.exists(req_path):
+            try:
+                with open(req_path, encoding="utf-8") as f:
+                    prior_rows = [ln for ln in f.read().splitlines()
+                                  if ln.strip()]
+            except Exception:
+                prior_rows = []
+        if old_traj:
+            new_by_file = {t["file"]: t for t in report["trajectories"]}
+            for t in old_traj:
+                nt = new_by_file.get(t["file"])
+                if nt is None:
+                    report["trajectories"].append(t)
+                else:
+                    merged_arms = dict(t.get("arms") or {})
+                    merged_arms.update(nt.get("arms") or {})
+                    nt["arms"] = merged_arms
+                    if not nt.get("orig_answer"):
+                        nt["orig_answer"] = t.get("orig_answer")
+    # 本次运行的探针/模式信息按臂记录（多次运行各臂时保留历史）
+    report["meta"].setdefault("arm_runs", {})
+    report["meta"]["arm_runs"][",".join(arms)] = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "ttft_metrics_ok": ttft_ok, "cache_metrics_ok": cache_metrics_ok,
+        "stream": stream, "concurrency": conc}
     report["overall"] = aggregate(report["trajectories"], arms)
 
-    with open(os.path.join(args.out_dir, "report.json"), "w",
-              encoding="utf-8") as fo:
+    with open(rep_path, "w", encoding="utf-8") as fo:
         json.dump(report, fo, ensure_ascii=False, indent=1)
-    with open(os.path.join(args.out_dir, "requests.jsonl"), "w",
-              encoding="utf-8") as fo:
+    with open(req_path, "w", encoding="utf-8") as fo:
+        for ln in prior_rows:
+            fo.write(ln + "\n")
         for r in ROWS:
             fo.write(json.dumps(r, ensure_ascii=False) + "\n")
-    print(f"\n完成：{args.out_dir}/report.json + requests.jsonl "
-          f"({len(ROWS)} 条记录, {len(files)} 条轨迹)", flush=True)
+    print(f"\n完成：{rep_path} + {req_path} "
+          f"(本次 {len(ROWS)} 条记录, {len(report['trajectories'])} 条轨迹"
+          + (f", 合并旧记录 {len(prior_rows)} 条" if prior_rows else "")
+          + ")", flush=True)
 
 
 if __name__ == "__main__":

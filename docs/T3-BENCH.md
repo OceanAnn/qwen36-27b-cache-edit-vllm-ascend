@@ -11,13 +11,17 @@
 ## 0. Agent 指令模板（指挥其他 agent 直接用）
 
 > 用 T3-Bench（规范见 docs/T3-BENCH.md）对数据集 `<dataset 路径或目录>`
-> 跑三臂基准：`python3 serve_ctl.py start`（端口 8915）→
-> `python3 bench_lazy_delete.py --port 8915 --dataset <...> --out-dir <目录>
-> --keep-recent 5 [--concurrency N] [--no-stream]` →
-> `python3 visualize_bench.py <目录>` → `python3 serve_ctl.py stop`。
+> 跑三臂基准（**按臂顺序**：测完 A → 重启 serve → B → 重启 → C；
+> 每问先注入再提问；回答不设上限自然结束）：
+> `bash run_t3_seq.sh <dataset> <out_dir> [concurrency]`（内部：
+> serve_ctl 起/停 + bench --append 合并 + visualize）。
+> 或分步：`python3 serve_ctl.py start` →
+> `python3 bench_lazy_delete.py --port 8915 --arms A --dataset <...>
+> --out-dir <目录>` → `python3 serve_ctl.py stop`，B/C 臂同法加
+> `--append` → `python3 visualize_bench.py <目录>`。
 > 报告 = `<目录>/report.html`。
 
-需要覆盖默认时追加：`--model <路径>` `--cards <卡号>` `--gen-tokens <n>`。
+需要覆盖默认时追加：`--model <路径>` `--cards <卡号>` `--concurrency N`。
 跑完必须释放卡（`serve_ctl.py stop`），并核对 `npu-smi` 回到基线。
 
 ## 1. 场景与定位
@@ -40,21 +44,27 @@
 - **A vs B**：插件删除是否伤害/改善体验（TTFT、内存、decode 成本）。
 - **B vs C**：插件核心价值——同样的短上下文，B 命中压缩链 vs C 大面积重算。
 
-## 3. 每臂执行流程（不变量，三臂一致）
+## 3. 执行流程（不变量）
+
+**按臂顺序执行**（不一次性测三臂）：测完 A 的全部轨迹 → **重启 serve**
+→ B → 重启 → C（`run_t3_seq.sh` 自动编排；分步用 `--append` 合并报告）。
+
+每臂内、每条轨迹（每个"问题"）：
 
 ```
-reset（/v1/cache/reset，冷启动，保证臂间公平）
-  → 注入轮 prep：全量历史入缓存（max_tokens=1，全部段带 labels）【性能不计】
-  → [仅 B] 逐段删除：对 del_tids 逐个 POST /v1/cache_edits（defer=false）
-            【单独计时：del_wall / surgery_ms，不混入提问性能】
-  → 提问轮 ask：修剪历史 + 原始问题（重新追加，模拟用户再次询问）
-            【TTFT/E2E/命中/重算 只统计这一轮】
+[serve 冷启动（臂间）]
+  → reset（/v1/cache/reset）
+  → 注入轮 prep：全量历史入缓存（max_tokens=1，全部段带 labels）
+    【提前注入，保证提问可命中；性能不计入统计】
+  → [仅 B] 逐段删除：del_tids 逐个 POST /v1/cache_edits
+    【单独计时：del_wall / surgery_ms】
+  → 提问轮 ask：修剪历史（A 全量），流式、**不设 max_tokens**
+    （回答自然结束到 EOS）【TTFT/E2E/增量速度 只统计这一轮】
 ```
 
-- 保留策略：`keep-recent K`（默认 5）——保留最近 K 条 tool_result，
-  其余为 del_tids。
-- 删除顺序按轨迹顺序逐段；相同内容的 tool_result 由 bench 自动加
-  `occurrence` 消歧（否则 span 塌缩 → 404）。
+- 保留策略：`keep-recent K`（默认 5）——保留最近 K 条 tool_result。
+- 回答展示去掉 `<think>…</think>`，只保留正文；报告第四列展示
+  **轨迹原始 response**（真实发生过的 assistant 回答，ground truth）。
 
 ## 4. 问题来源与判定
 
@@ -107,8 +117,10 @@ python3 serve_ctl.py stop
 
 参数：`--dataset`（目录=遍历 *.json/*.jsonl，单文件=单轨迹；jsonl 多行=
 逐步快照，取终态 records[-1]）· `--keep-recent`（默认 5）·
-`--gen-tokens`（默认 2048）· `--concurrency`（默认 1，提问并发）·
-`--no-stream`（回退非流式）· `--arms A,B,C`（可选子集）· `--port`。
+`--concurrency`（默认 1，N 条不同轨迹并发）· `--no-stream`（回退非流式）·
+`--append`（与已有报告合并，按臂分次运行用）· `--arms A,B,C`
+（臂子集，分次运行的天然入口）· `--port`。**回答不设 max_tokens**
+（自然结束，`--gen-tokens` 参数保留但仅作用于旧语义，不再截断提问）。
 
 ## 7. 输出物
 

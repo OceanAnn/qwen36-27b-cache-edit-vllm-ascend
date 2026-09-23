@@ -8,11 +8,24 @@
 """
 import json
 import os
+import re
 import sys
 
 ARMS = ["A", "B", "C"]
 ARM_NAME = {"A": "A · 原生", "B": "B · cache-edit", "C": "C · 修剪重算"}
-HD_CLS = {"A": "hd-a", "B": "hd-b", "C": "hd-c"}
+HD_CLS = {"A": "hd-a", "B": "hd-b", "C": "hd-c", "O": "hd-o"}
+
+
+def strip_think(text):
+    """去掉 <think>…</think>（含未闭合尾部；渲染层兜底，新报告已存去
+    think 正文）。"""
+    if not text:
+        return text
+    t = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    i = t.find("<think>")
+    if i >= 0:
+        t = t[:i]
+    return t.strip()
 
 
 def esc(s):
@@ -266,7 +279,15 @@ def traj_html(i, traj):
             f'<div class="box"><div class="hd {HD_CLS[a]}">{ARM_NAME[a]}'
             f" · {verdict_badge(d.get('verdict'))}</div>"
             f'<div class="meta">{arm_perf_line(d)}</div>'
-            f"<pre>{esc(q.get('answer') or '')}</pre></div>")
+            f"<pre>{esc(strip_think(q.get('answer') or ''))}</pre></div>")
+    # 原始回答（轨迹真实发生的 response，供对照）
+    oa = traj.get("orig_answer")
+    oa_disp = esc(strip_think(oa)) if oa else \
+        '<span class="muted">（轨迹无 response 记录）</span>'
+    boxes.append(
+        f'<div class="box"><div class="hd hd-o">原始 · 轨迹真实回答</div>'
+        f'<div class="meta">数据集内记录的最终 assistant 回答'
+        f'（ground truth）</div><pre>{oa_disp}</pre></div>')
     h.append(f'<div class="ans">{"".join(boxes)}</div>')
     h.append("</div>")
     return "".join(h)
@@ -298,11 +319,13 @@ box-shadow:0 1px 4px rgba(0,0,0,.08)}}
 table{{border-collapse:collapse;font-size:13px;margin:8px 0;width:100%}}
 td,th{{border:1px solid #e3e5ea;padding:4px 10px;text-align:left}}
 th{{background:#f0f2f7}}
-.ans{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:10px}}
+.ans{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));
+gap:10px;margin-top:10px}}
 @media(max-width:900px){{.ans{{grid-template-columns:1fr}}}}
 .ans .box{{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}}
 .ans .hd{{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}}
 .hd-a{{background:#5b7c99}}.hd-b{{background:#2e9e5b}}.hd-c{{background:#b0653a}}
+.hd-o{{background:#7c5cbf}}
 .ans pre{{margin:0;padding:12px;max-height:340px;overflow:auto;
 font-size:12.5px;white-space:pre-wrap;word-break:break-word}}
 .meta{{font-size:12.5px;color:#555;margin:4px 0;padding:6px 12px 0}}
@@ -318,10 +341,10 @@ td small{{color:#777}}
 </style></head><body><div class="wrap">
 <h1>T3-Bench · 三臂终态基准报告（Tri-Arm Terminal-state）</h1>
 <div class="meta">{len(m['datasets'])} 条轨迹 · 保留最近 {m['keep_recent']} 条
-tool_result · 生成上限 {m['gen_tokens']} tok · 流式
+tool_result · {esc(str(m.get('gen_tokens', '不设上限')))} · 流式
 {('开' if m.get('stream') else '关')} · {esc(m.get('conc_note') or
 ('提问并发 %d 路（不同轨迹）' % m.get('concurrency', 1)))} ·
-臂间 /v1/cache/reset 冷启动</div>
+按臂顺序测试（臂间重启 serve，每问先注入再提问）</div>
 {overview_html(rep)}
 {questions_html(rep)}
 <h2>逐条数据</h2>
