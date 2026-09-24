@@ -72,7 +72,7 @@ def call(path, payload=None, timeout=1800, method=None):
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
-def chat(messages, sid=None, labels=None, max_tokens=1):
+def chat(messages, sid=None, labels=None, max_tokens=1, edits=None):
     body = {"model": "qwen36-27b", "messages": messages,
             "temperature": 0}
     body.update(NO_THINK)
@@ -82,6 +82,8 @@ def chat(messages, sid=None, labels=None, max_tokens=1):
         body["session_id"] = sid
     if labels:
         body["cache_labels"] = labels
+    if edits:
+        body["cache_edits"] = edits
     t0 = time.time()
     st, r = call("/v1/chat/completions", body)
     return {"st": st, "wall": round(time.time() - t0, 3), "resp": r}
@@ -95,7 +97,7 @@ def usage_cached(r):
     return int(v or 0), int(u.get("prompt_tokens") or 0)
 
 
-def chat_stream(messages, sid=None, labels=None, max_tokens=1):
+def chat_stream(messages, sid=None, labels=None, max_tokens=1, edits=None):
     """流式 chat（SSE）。**增量速度**（ms 单位，逐帧实测）：
     - inc_ms_tok：相邻增量帧间隔均值（ms/帧）→ **增量token性能**
       （引擎每步 1 token，每帧 ≈1 token，即 ms/token 的实测 TPOT）
@@ -114,7 +116,9 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1):
         body["session_id"] = sid
     if labels:
         body["cache_labels"] = labels
-    else:
+    if edits:
+        body["cache_edits"] = edits
+    if not labels and not edits:
         body["stream_options"] = {"include_usage": True}
     t0 = time.time()
     ttft, n_chunks, chars, text, usage, finish = None, 0, 0, "", {}, None
@@ -273,11 +277,11 @@ def cache_hit_probe():
     return ok
 
 
-def ask_with_ttft(msgs, sid, labels, gen, want_cached=False):
-    """提问并做逐请求差分（窗口内只有这一个请求）：
+def ask_with_ttft(msgs, sid, labels, gen, want_cached=False, edits=None):
+    """非流式提问并做逐请求差分（窗口内只有这一个请求）：
     TTFT = Δttft_sum/Δcount；cached = Δ命中计数器（可选）。"""
     m0 = _parse_metrics()
-    g = chat(msgs, sid=sid, labels=labels, max_tokens=gen)
+    g = chat(msgs, sid=sid, labels=labels, max_tokens=gen, edits=edits)
     a = _parse_metrics()
     ttft = None
     b, ta = m0.get("ttft"), a.get("ttft")
@@ -511,6 +515,9 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
     ask_msgs, ask_labels = build_msgs(record, drop_ids=drop)
     ask_labels = None if arm == "A" else ask_labels
     ask_sid = None if arm == "A" else sid
+    # B2 臂：内联删除——一个请求先删后答（合并手术计入 TTFT）
+    ask_edits = ([{"type": "delete", "cache_reference": t}
+                  for t in del_tids] if arm == "B2" else None)
 
     if stream:
         # 并发模式：各路 prep/删除完成后在此对齐，同时发起提问
@@ -525,7 +532,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
         m0 = (_parse_metrics() if arm == "A" and conc == 1 else None)
         # 提问不设 max_tokens：回答自然结束（EOS）
         r = chat_stream(ask_msgs, sid=ask_sid, labels=ask_labels,
-                        max_tokens=None)
+                        max_tokens=None, edits=ask_edits)
         if r["st"] != 200:
             print(f"    {tag}!! ask st={r['st']} "
                   f"{json.dumps(r.get('err', {}), ensure_ascii=False)[:200]}",
@@ -549,6 +556,16 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
                 cached, cached_src = usage_cached({"usage": u})[0], "usage"
         # 回答去 thinking，只保留正文
         answer = strip_think(r["text"])[:4000] if r["st"] == 200 else ""
+        # B2 内联回执（usage.deleted）：KVCache操作/删除量。
+        # 注意：合并手术回执按段拆分时每段都带**整次手术**的
+        # surgery_ms → 取 max 即真实值（求和会 ×N 重复计数）
+        if arm == "B2":
+            dels = (u.get("deleted") or [])
+            sur = round(max((x.get("surgery_ms", 0) for x in dels),
+                            default=0.0), 1)
+            toks = sum(x.get("tokens", 0) for x in dels)
+        else:
+            dels, sur, toks = [], 0.0, 0
         out["ask"] = {
             "st": r["st"], "n": 1, "conc": conc, "stream": True,
             "wall": r["wall"], "ttft": r["ttft"],
@@ -577,19 +594,33 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
               f"(p90 {r['inc_ms_tok_p90']})"
               f" 增量字符={r['inc_ms_char']}ms/字符"
               + (f" 删除={del_wall:.2f}s/KVCache操作{surgery_ms:.0f}ms"
-                 if arm == "B" else ""), flush=True)
+                 if arm == "B" else "")
+              + (f" 删除(内联·计入TTFT)=KVCache操作{sur}ms/{toks}tok"
+                 f"/{len(dels)}段"
+                 if arm == "B2" else ""), flush=True)
         out["question"] = question
         out["verdict"] = "open-qa"
         out["prep_wall"] = prep["wall"]
-        out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
-                         "surgery_ms": round(surgery_ms, 1),
-                         "tokens": deleted_tokens}
+        if arm == "B2":
+            # 内联回执：删除发生在本请求内（TTFT 已含手术），
+            # wall 不再单列；KVCache操作/删除量从 usage.deleted 取
+            out["delete"] = {"n": len(dels), "wall": None,
+                             "surgery_ms": sur, "tokens": toks,
+                             "mode": "inline"}
+            log("delete_inline", traj=tn, arm=arm, deleted=dels,
+                surgery_ms=sur, tokens=toks)
+        else:
+            out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
+                             "surgery_ms": round(surgery_ms, 1),
+                             "tokens": deleted_tokens,
+                             "mode": ("endpoint" if arm == "B" else "none")}
         return
 
     g, ttft, cached_m = ask_with_ttft(
         ask_msgs,
         sid=ask_sid,
-        labels=ask_labels, gen=None, want_cached=(arm == "A"))
+        labels=ask_labels, gen=None, want_cached=(arm == "A"),
+        edits=ask_edits)
     if g["st"] != 200:
         print(f"    {tag}!! ask st={g['st']} "
               f"{json.dumps(g['resp'], ensure_ascii=False)[:300]}",
@@ -619,9 +650,23 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
     out["question"] = question
     out["verdict"] = verdict
     out["prep_wall"] = prep["wall"]
-    out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
-                     "surgery_ms": round(surgery_ms, 1),
-                     "tokens": deleted_tokens}
+    if arm == "B2":
+        ru = (g["resp"].get("usage") or {})
+        dels = (ru.get("deleted") or [])
+        # 合并手术回执每段都带整次 surgery_ms → max 即真实值
+        sur = round(max((x.get("surgery_ms", 0) for x in dels),
+                        default=0.0), 1)
+        toks = sum(x.get("tokens", 0) for x in dels)
+        out["delete"] = {"n": len(dels), "wall": None,
+                         "surgery_ms": sur, "tokens": toks,
+                         "mode": "inline"}
+        log("delete_inline", traj=tn, arm=arm, deleted=dels,
+            surgery_ms=sur, tokens=toks)
+    else:
+        out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
+                         "surgery_ms": round(surgery_ms, 1),
+                         "tokens": deleted_tokens,
+                         "mode": ("endpoint" if arm == "B" else "none")}
     log("ask", traj=tn, arm=arm, st=g["st"], wall=g["wall"], ttft=ttft,
         prompt=prompt, cached=cached, cached_src=cached_src,
         answer=answer[:2000], verdict=verdict)
@@ -629,7 +674,11 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
     print(f"    {tag}ask: st={g['st']} TTFT={ttft} E2E={g['wall']}s "
           f"cached={c_disp}/{prompt} verdict={verdict}"
           + (f" 删除={del_wall:.2f}s/KVCache操作{surgery_ms:.0f}ms"
-             if arm == "B" else ""), flush=True)
+             if arm == "B" else "")
+          + (f" 删除(内联·计入TTFT)=KVCache操作"
+             f"{out['delete']['surgery_ms']}ms/"
+             f"{out['delete']['tokens']}tok" if arm == "B2" else ""),
+          flush=True)
 
 
 def aggregate(trajs, arms):
@@ -654,7 +703,10 @@ def aggregate(trajs, arms):
                       "inc_ms_tok_p90", "inc_ms_tok_max", "inc_ms_char"):
                 if q.get(k) is not None:
                     acc[k] = (acc.get(k) or 0) + q[k]
-            acc["del_wall"] = acc.get("del_wall", 0) + d["delete"]["wall"]
+            # B2 内联模式 delete.wall=None（成本在 TTFT 内，不聚合）
+            if d["delete"].get("wall") is not None:
+                acc["del_wall"] = (acc.get("del_wall", 0)
+                                   + d["delete"]["wall"])
             acc["surgery"] = acc.get("surgery", 0) + d["delete"]["surgery_ms"]
             acc["del_tokens"] = (acc.get("del_tokens", 0)
                                  + d["delete"]["tokens"])
@@ -703,7 +755,9 @@ def main():
     ap.add_argument("--dataset", default="dataset",
                     help="轨迹 jsonl/json 文件或目录")
     ap.add_argument("--out-dir", default="results_lazy_bench")
-    ap.add_argument("--arms", default="A,B,C")
+    ap.add_argument("--arms", default="A,B,B2,C",
+                    help="臂集合（默认全四臂；B2=内联删除：一个请求"
+                         "先删后答，手术计入 TTFT）")
     ap.add_argument("--keep-recent", type=int, default=5)
     ap.add_argument("--gen-tokens", type=int, default=2048)
     ap.add_argument("--concurrency", type=int, default=1,

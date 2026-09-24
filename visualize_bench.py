@@ -11,9 +11,10 @@ import os
 import re
 import sys
 
-ARMS = ["A", "B", "C"]
-ARM_NAME = {"A": "A · 原生", "B": "B · cache-edit", "C": "C · 修剪重算"}
-HD_CLS = {"A": "hd-a", "B": "hd-b", "C": "hd-c", "O": "hd-o"}
+ARMS = ["A", "B", "B2", "C"]
+ARM_NAME = {"A": "A · 原生", "B": "B · cache-edit",
+            "B2": "B2 · 内联删除", "C": "C · 修剪重算"}
+HD_CLS = {"A": "hd-a", "B": "hd-b", "B2": "hd-b2", "C": "hd-c", "O": "hd-o"}
 
 
 def strip_think(text):
@@ -142,10 +143,11 @@ def overview_html(rep):
             "inc_ms_char_mean",
             lambda v: f"{v:.3f}" if v is not None else "N/A"),
         row("事实题答对率", "correct_rate", pct),
-        row("删除 token 均值<br><small>仅 B</small>", "del_tokens_mean",
+        row("删除 token 均值<br><small>仅 B / B2</small>", "del_tokens_mean",
             fmt_tok),
-        row("删除总耗时均值 (s)<br><small>仅 B</small>", "del_wall_mean_s"),
-        row("KVCache 操作时间均值 (ms)<br><small>仅 B</small>",
+        row("删除总耗时均值 (s)<br><small>仅 B（独立端点；B2 内联无此项）</small>",
+            "del_wall_mean_s"),
+        row("KVCache 操作时间均值 (ms)<br><small>B 独立 / B2 内联</small>",
             "surgery_mean_ms",
             lambda v: fmt_tok(v)),
     ])
@@ -158,8 +160,9 @@ def overview_html(rep):
                     f"提问并发 {m.get('concurrency', 1)}") + " · "
               + esc(m.get("incr_note", "")) + " · "
               + esc(m.get("tpot_note", "")))
-    note = (f"<p class=meta>每臂：重新注入（性能不计）→ [B: 插件删除旧段，"
-            f"单独计时] → 提问（保留最近 {m['keep_recent']} 条 tool_result，"
+    note = (f"<p class=meta>每臂：重新注入（性能不计）→ [B: 独立端点删除，"
+            f"单独计时 | B2: 内联删除，先删后答同一请求，手术计入 TTFT]"
+            f" → 提问（保留最近 {m['keep_recent']} 条 tool_result，"
             f"A 臂不删全量提问）· 生成 {m['gen_tokens']} token · "
             f"臂间 reset 冷启动 · {a_note}<br>{s_note}</p>")
     return (f'<h2>总览</h2><div class="cards">{"".join(cards)}</div>'
@@ -189,9 +192,9 @@ def questions_html(rep):
     if not rows:
         return ""
     return ("<h2>问题清单</h2><table><tr><th>#</th><th>轨迹</th>"
-            "<th>原始用户问题（模型作答对象）</th><th>A 原生</th>"
-            "<th>B cache-edit</th><th>C 修剪重算</th></tr>"
-            + "".join(rows) + "</table>")
+            "<th>原始用户问题（模型作答对象）</th>"
+            + "".join(f"<th>{ARM_NAME[a]}</th>" for a in ARMS)
+            + "</tr>" + "".join(rows) + "</table>")
 
 
 def traj_html(i, traj):
@@ -254,6 +257,13 @@ def traj_html(i, traj):
         dd = d.get("delete") or {}
         if not dd.get("n"):
             return "—"
+        if dd.get("mode") == "inline":
+            return (f"内联：KVCache 操作 {dd.get('surgery_ms')}ms · "
+                    f"{dd.get('tokens')} tok / {dd.get('n')} 段"
+                    f"（计入 TTFT）")
+        if dd.get("wall") is None:
+            return (f"{dd.get('tokens')} tok / {dd.get('n')} 段 · "
+                    f"KVCache 操作 {dd.get('surgery_ms')}ms")
         return (f"{dd.get('tokens')} tok / {dd.get('n')} 段 · "
                 f"{dd.get('wall')}s（KVCache 操作 "
                 f"{dd.get('surgery_ms')}ms）")
@@ -331,7 +341,7 @@ gap:10px;margin-top:10px}}
 .ans .box{{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}}
 .ans .hd{{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}}
 .hd-a{{background:#5b7c99}}.hd-b{{background:#2e9e5b}}.hd-c{{background:#b0653a}}
-.hd-o{{background:#7c5cbf}}
+.hd-b2{{background:#0e7490}}.hd-o{{background:#7c5cbf}}
 .ans pre{{margin:0;padding:12px;max-height:340px;overflow:auto;
 font-size:12.5px;white-space:pre-wrap;word-break:break-word}}
 .meta{{font-size:12.5px;color:#555;margin:4px 0;padding:6px 12px 0}}

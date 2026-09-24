@@ -11,7 +11,7 @@ CONC=${3:-1}
 cd "$(dirname "$0")" || exit 1
 
 FIRST=1
-for ARM in A B C; do
+for ARM in A B B2 C; do
   echo ""
   echo "############ 臂 $ARM：启动 serve（冷启动，端口 8915）############"
   python3 serve_ctl.py start
