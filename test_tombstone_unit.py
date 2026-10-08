@@ -257,6 +257,69 @@ def u5_registry_wal():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def u6_preflight():
+    """worker 预检：布局不符/索引越界 → RuntimeError（而非 vector core 崩溃）。"""
+    import torch
+    from cache_edit_plugin import worker_ops as wo
+
+    class MR:  # meta 张量模拟 worker 布局（.shape/.dtype 可读，零显存）
+        def __init__(self, fa_pages, mamba_slots):
+            K = torch.empty((fa_pages, 128, 1, 256), dtype=torch.bfloat16,
+                            device="meta")
+            V = torch.empty((fa_pages, 128, 1, 256), dtype=torch.bfloat16,
+                            device="meta")
+            conv = torch.empty((mamba_slots, 3, 2560), dtype=torch.bfloat16,
+                               device="meta")
+            ssm = torch.empty((mamba_slots, 12, 128, 128),
+                              dtype=torch.float32, device="meta")
+            self.kv_caches = {3: [K, V], 0: [conv, ssm]}
+
+    bs = 1536
+    spec_ok = {
+        "full_attn": {"layer_indices": [3], "copies": [
+            {"dst_block": 40, "src_abs": list(range(0, 1536)),
+             "dst_rows": list(range(1536)), "deltas": [0] * 1536}]},
+        "mamba": {"groups": [{"layer_indices": [0], "src_slot": 3,
+                              "dst_slot": 44}]}
+    }
+    src_blocks = [i for i in range(40)]  # 40 个链块 → 物理块 0..39
+
+    # ① 我方布局（600 页 = 50 块×12，mamba 444 槽）：合法 → 返回 diag
+    d = wo._preflight(MR(600, 444), spec_ok, src_blocks, bs)
+    ok1 = d["fa_max_dst_page"] == 40 * 12 + 11 and d["fa_max_src_page"] < 600
+
+    # ② 页越界：dst_block 40 → 页 480..491，但 K 只有 60 页 → 报错
+    try:
+        wo._preflight(MR(60, 444), spec_ok, src_blocks, bs)
+        ok2 = False
+    except RuntimeError as e:
+        ok2 = "page OOB" in str(e) and "diag=" in str(e)
+
+    # ③ 布局疑点：K dim0 不被 12 整除（如源码构建 [num_blocks, ...]）
+    try:
+        wo._preflight(MR(5273, 444), spec_ok, src_blocks, bs)
+        ok3 = False  # 5273 % 12 != 0 → 应报 layout mismatch
+    except RuntimeError as e:
+        ok3 = "layout mismatch" in str(e)
+
+    # ④ mamba 槽越界：dst_slot 44 >= slots 40 → 报错
+    spec_m = {"mamba": {"groups": [{"layer_indices": [0], "src_slot": 3,
+                                    "dst_slot": 44}]}}
+    try:
+        wo._preflight(MR(600, 40), spec_m, src_blocks, bs)
+        ok4 = False
+    except RuntimeError as e:
+        ok4 = "mamba slot OOB" in str(e)
+
+    # ⑤ 无 copies/mamba（幂等空手术）→ 直接过
+    ok5 = wo._preflight(MR(600, 444), {"full_attn": {"layer_indices": [3],
+                                                     "copies": []}},
+                        src_blocks, bs)["SUB_PAGES"] == 12
+    check("U6 worker 预检（越界/布局/槽位/空手术）",
+          ok1 and ok2 and ok3 and ok4 and ok5,
+          f"diag={ok1} page_oob={ok2} layout={ok3} slot={ok4} empty={ok5}")
+
+
 def main():
     print("== U1 纯删除回归 ==")
     u1_regress_pure_delete()
@@ -268,6 +331,8 @@ def main():
     u4_shift_span()
     print("== U5 registry/WAL ==")
     u5_registry_wal()
+    print("== U6 worker 预检 ==")
+    u6_preflight()
     print(f"\nUNIT: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:
         print("FAILED:", FAIL)

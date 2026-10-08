@@ -1087,9 +1087,23 @@ def _start_core_listener(core):
         op = msg.get("op")
         if op == "probe":
             p = planner()
-            return {"status": "ok", "block_size": p.bs,
-                    "free_blocks": p.bp.free_block_queue.num_free_blocks,
-                    "hash_map_size": len(p.bp.cached_block_hash_to_block)}
+            out = {"status": "ok", "block_size": p.bs,
+                   "free_blocks": p.bp.free_block_queue.num_free_blocks,
+                   "hash_map_size": len(p.bp.cached_block_hash_to_block)}
+            # worker 布局探针：各 TP rank 的 kv_caches 张量形状/dtype
+            # （跨环境部署诊断用——手术索引数学按 0.23 pip 构建硬编码，
+            # 源码 nightly 布局可能不同，health 端点透出以便核对）。
+            # ⚠ 经 _run_in_engine 串行：collective_rpc 与手术共用响应
+            # 队列，并发调用会交叉读响应（手术误收 probe 输出 → 假 409）
+            def _worker_probe():
+                wr = p.mex.collective_rpc("cache_edit_probe", args=())
+                return [json.loads(r) for r in
+                        (wr if isinstance(wr, list) else [wr])]
+            try:
+                out["workers"] = _run_in_engine(_worker_probe)
+            except Exception as e:
+                out["workers"] = {"error": repr(e)}
+            return out
         if op == "delete_span":
             return _run_in_engine(lambda: _delete_span_impl(msg))
         if op == "delete_spans":

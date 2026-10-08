@@ -79,6 +79,74 @@ def _inv_freq(device):
     return _INV_FREQ_CACHE[key]
 
 
+def _preflight(mr, spec, src_blocks, bs):
+    """CPU 侧索引/布局预检（防 vector core 崩溃）。
+
+    手术的索引数学（flat page = 物理块×12 + 子页，行 0..127，mamba 槽 =
+    块号）按 vllm-ascend 0.23 pip 构建的 paged KV 布局硬编码；源码
+    nightly / 不同 CANN 构建的布局可能不同。任何索引送上 NPU 前先在此
+    校验边界——不匹配时抛 RuntimeError 并 dump 形状与越界值（可诊断），
+    而不是 vector core 异常炸掉整个 serve。
+
+    返回 diag dict（探针/日志用）；violation 抛 RuntimeError。
+    """
+    fa = spec.get("full_attn")
+    mb = spec.get("mamba")
+    errs, diag = [], {"SUB_PAGES": SUB_PAGES, "block_size": bs,
+                      "n_src_blocks": len(src_blocks)}
+    if fa and fa.get("copies"):
+        li0 = fa["layer_indices"][0]
+        K0, V0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
+        diag["fa_layer0"] = {"layer": li0, "shape": list(K0.shape),
+                             "dtype": str(K0.dtype),
+                             "v_shape": list(V0.shape)}
+        if K0.shape[0] % SUB_PAGES != 0:
+            errs.append(
+                f"layout mismatch suspected: K dim0={K0.shape[0]} not "
+                f"divisible by SUB_PAGES={SUB_PAGES} (expected "
+                f"[num_blocks*{SUB_PAGES}, 128, 1, 256])")
+        mx_s = mx_d = mx_sr = mx_dr = -1
+        bad = []
+        for c in fa["copies"]:
+            db = c["dst_block"] * SUB_PAGES
+            if db + SUB_PAGES > K0.shape[0]:
+                bad.append(("dst_block", c["dst_block"]))
+            for sp, dr in zip(c["src_abs"], c["dst_rows"]):
+                cb, off = divmod(int(sp), bs)
+                if cb >= len(src_blocks):
+                    bad.append(("src_chain_blk", cb))
+                    continue
+                spg = src_blocks[cb] * SUB_PAGES + off // 128
+                mx_s, mx_d = max(mx_s, spg), max(mx_d, db + dr // 128)
+                mx_sr, mx_dr = max(mx_sr, off % 128), max(mx_dr, dr % 128)
+        diag["fa_max_src_page"], diag["fa_max_dst_page"] = mx_s, mx_d
+        if mx_s >= K0.shape[0] or mx_d >= K0.shape[0]:
+            errs.append(f"full-attn page OOB: max_src={mx_s} max_dst={mx_d}"
+                        f" >= K dim0={K0.shape[0]}")
+        if max(mx_sr, mx_dr) >= K0.shape[1]:
+            errs.append(f"full-attn row OOB: max_row={max(mx_sr, mx_dr)}"
+                        f" >= K dim1={K0.shape[1]}")
+        if bad:
+            errs.append(f"block mapping invalid: {bad[:8]}")
+    if mb and mb.get("groups"):
+        g0 = mb["groups"][0]
+        li0 = g0["layer_indices"][0]
+        conv0, ssm0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
+        diag["mamba_layer0"] = {"layer": li0, "conv_shape": list(conv0.shape),
+                                "ssm_shape": list(ssm0.shape)}
+        for g in mb["groups"]:
+            if max(g["src_slot"], g["dst_slot"]) >= conv0.shape[0]:
+                errs.append(f"mamba slot OOB: src={g['src_slot']} "
+                            f"dst={g['dst_slot']} >= slots="
+                            f"{conv0.shape[0]}")
+                break
+    if errs:
+        raise RuntimeError(
+            "cache_edit_surgery PREFLIGHT FAILED (host-side layout/bounds "
+            f"check): {errs} | diag={json.dumps(diag)}")
+    return diag
+
+
 def cache_edit_surgery(self, spec_json: str):
     """执行手术（本 rank 分片）。spec 由 engine-core 侧 planner 构造：
 
@@ -105,6 +173,10 @@ def cache_edit_surgery(self, spec_json: str):
     delta = spec["delta"]
     bs = spec.get("block_size", 1536)
     src_blocks = spec["src_blocks"]  # 链块号 → 物理块号（分配顺序决定）
+
+    # 索引/布局预检：任何 gather/scatter 上 NPU 之前完成（CPU 侧纯形状
+    # 校验，零 kernel）——环境布局不符时明确报错而非 vector core 崩溃
+    _preflight(mr, spec, src_blocks, bs)
 
     def _phys_page(src_abs_val):
         """绝对源 token 号 → (物理页, 行)。链块号经 src_blocks 映射到物理块。"""

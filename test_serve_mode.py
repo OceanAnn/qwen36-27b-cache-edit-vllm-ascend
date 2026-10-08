@@ -60,6 +60,15 @@ def main():
     check("health", st == 200 and h.get("ok"), json.dumps(h)[:100])
     if not h.get("ok"):
         sys.exit(1)
+    # worker 布局探针输出（跨环境部署诊断：手术索引数学按 vllm-ascend
+    # 0.23 pip 构建硬编码，源码 nightly 布局可能不同）
+    wk = h.get("workers")
+    if isinstance(wk, list) and wk:
+        print(f"  [T0] worker kv_caches 布局（rank0）: "
+              f"{json.dumps(wk[0].get('kv_caches'), ensure_ascii=False)[:300]}",
+              flush=True)
+    elif wk is not None:
+        print(f"  [T0] worker probe 不可用: {json.dumps(wk)[:200]}", flush=True)
 
     print("== T1 原生接口透传（无扩展字段）==")
     st, r = chat([{"role": "user",
