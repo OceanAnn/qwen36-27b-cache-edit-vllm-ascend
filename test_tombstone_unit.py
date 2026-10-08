@@ -343,10 +343,19 @@ def u6_preflight():
     ok8 = wo._preflight(mr1, {"full_attn": {"layer_indices": [3],
                                             "copies": []}},
                         src_blocks, bs, 128, 12)["pages_per_block"] == 12
-    check("U6 预检+布局自适应（两代布局/越界/形状/槽位/空手术）",
-          all([ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8]),
+
+    # ⑨ _iter_kv 展开 [K,V] 对（probe 形状采集：dict-of-pairs / list-of-pairs）
+    ents = sorted(str(n) for n, _ in wo._iter_kv(mr1))
+    ok9a = ents == ["0[0]", "0[1]", "3[0]", "3[1]"]
+    mr9 = MR((600, 128, 1, 256), 444)
+    mr9.kv_caches = [mr1.kv_caches[3], mr1.kv_caches[0]]  # list-of-pairs
+    ents9 = sorted(str(n) for n, _ in wo._iter_kv(mr9))
+    ok9b = ents9 == ["0[0]", "0[1]", "1[0]", "1[1]"]
+    check("U6 预检+布局自适应（两代布局/越界/形状/槽位/空手术/probe展开）",
+          all([ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9a, ok9b]),
           f"ours={ok1} oob={ok2} adaptive439={ok3} 5d={ok4} "
-          f"div={ok5} dim2={ok6} slot={ok7} empty={ok8}")
+          f"div={ok5} dim2={ok6} slot={ok7} empty={ok8} "
+          f"probe_dict={ok9a} probe_list={ok9b}")
 
 
 def main():

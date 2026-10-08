@@ -834,6 +834,7 @@ def _build_router():
             core = await _rpc_async({"op": "probe"}, timeout=10)
             return {"ok": True, "engine_core": "up",
                     "block_size": core.get("block_size"),
+                    "workers": core.get("workers"),
                     "rpc_port": _RPC_PORT,
                     "sessions": len(_REGISTRY.all_sessions()),
                     "compat": compat.get_report()}
@@ -1100,7 +1101,9 @@ def _start_core_listener(core):
                 return [json.loads(r) for r in
                         (wr if isinstance(wr, list) else [wr])]
             try:
-                out["workers"] = _run_in_engine(_worker_probe)
+                # timeout=8：忙引擎下不超过 health 端点 10s 上限——超时
+                # 降级为 workers:{error}，health 本身保持 ok
+                out["workers"] = _run_in_engine(_worker_probe, timeout=8)
             except Exception as e:
                 out["workers"] = {"error": repr(e)}
             return out

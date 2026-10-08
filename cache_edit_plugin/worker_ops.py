@@ -30,12 +30,24 @@ _SURGERY_BATCH = int(os.environ.get("CACHE_EDIT_SURGERY_BATCH", "0"))
 
 
 def _iter_kv(mr):
+    """展平 kv_caches 供形状采集：支持 list/dict × 单张量/[K,V] 对两代形态。"""
     kvc = getattr(mr, "kv_caches", None)
     if kvc is None:
         return []
-    if isinstance(kvc, dict):
-        return list(kvc.items())
-    return [(i, t) for i, t in enumerate(kvc)]
+    items = list(kvc.items()) if isinstance(kvc, dict) \
+        else list(enumerate(kvc))
+    out = []
+    for name, t in items:
+        if hasattr(t, "shape"):
+            out.append((str(name), t))
+        else:
+            try:  # [K, V] 对（vllm-ascend 布局）→ 展开为 name[0]/name[1]
+                for j, sub in enumerate(t):
+                    if hasattr(sub, "shape"):
+                        out.append((f"{name}[{j}]", sub))
+            except TypeError:
+                pass
+    return out
 
 
 def cache_edit_probe(self):
