@@ -258,16 +258,14 @@ def u5_registry_wal():
 
 
 def u6_preflight():
-    """worker 预检：布局不符/索引越界 → RuntimeError（而非 vector core 崩溃）。"""
+    """worker 预检 + 布局自适应：两代布局通吃，不支持/越界 → RuntimeError。"""
     import torch
     from cache_edit_plugin import worker_ops as wo
 
     class MR:  # meta 张量模拟 worker 布局（.shape/.dtype 可读，零显存）
-        def __init__(self, fa_pages, mamba_slots):
-            K = torch.empty((fa_pages, 128, 1, 256), dtype=torch.bfloat16,
-                            device="meta")
-            V = torch.empty((fa_pages, 128, 1, 256), dtype=torch.bfloat16,
-                            device="meta")
+        def __init__(self, fa_shape, mamba_slots):
+            K = torch.empty(fa_shape, dtype=torch.bfloat16, device="meta")
+            V = torch.empty(fa_shape, dtype=torch.bfloat16, device="meta")
             conv = torch.empty((mamba_slots, 3, 2560), dtype=torch.bfloat16,
                                device="meta")
             ssm = torch.empty((mamba_slots, 12, 128, 128),
@@ -275,49 +273,80 @@ def u6_preflight():
             self.kv_caches = {3: [K, V], 0: [conv, ssm]}
 
     bs = 1536
-    spec_ok = {
+    src_blocks = list(range(40))
+    spec = {
         "full_attn": {"layer_indices": [3], "copies": [
             {"dst_block": 40, "src_abs": list(range(0, 1536)),
              "dst_rows": list(range(1536)), "deltas": [0] * 1536}]},
         "mamba": {"groups": [{"layer_indices": [0], "src_slot": 3,
-                              "dst_slot": 44}]}
-    }
-    src_blocks = [i for i in range(40)]  # 40 个链块 → 物理块 0..39
+                              "dst_slot": 44}]}}
+    spec439 = {
+        "full_attn": {"layer_indices": [3], "copies": [
+            {"dst_block": 439, "src_abs": list(range(0, 1536)),
+             "dst_rows": list(range(1536)), "deltas": [0] * 1536}]}}
 
-    # ① 我方布局（600 页 = 50 块×12，mamba 444 槽）：合法 → 返回 diag
-    d = wo._preflight(MR(600, 444), spec_ok, src_blocks, bs)
-    ok1 = d["fa_max_dst_page"] == 40 * 12 + 11 and d["fa_max_src_page"] < 600
+    # ① 我方布局 [600,128,1,256]：12 子页 → dst 页 480..491，合法
+    mr1 = MR((600, 128, 1, 256), 444)
+    pr, ppb = wo._fa_layout(mr1, spec["full_attn"], bs)
+    d1 = wo._preflight(mr1, spec, src_blocks, bs, pr, ppb)
+    ok1 = (pr, ppb) == (128, 12) and d1["fa_max_dst_page"] == 40 * 12 + 11
 
-    # ② 页越界：dst_block 40 → 页 480..491，但 K 只有 60 页 → 报错
+    # ② 页越界（我方布局，K 只有 60 页）
     try:
-        wo._preflight(MR(60, 444), spec_ok, src_blocks, bs)
+        wo._preflight(MR((60, 128, 1, 256), 444), spec, src_blocks, bs,
+                      128, 12)
         ok2 = False
     except RuntimeError as e:
         ok2 = "page OOB" in str(e) and "diag=" in str(e)
 
-    # ③ 布局疑点：K dim0 不被 12 整除（如源码构建 [num_blocks, ...]）
-    try:
-        wo._preflight(MR(5273, 444), spec_ok, src_blocks, bs)
-        ok3 = False  # 5273 % 12 != 0 → 应报 layout mismatch
-    except RuntimeError as e:
-        ok3 = "layout mismatch" in str(e)
+    # ③ 自适应布局（用户机构建：[num_blocks, 1536, 1, 256] 整块一行，
+    #    无 12× 子页展开——dst_block 439 在旧公式下越界 5273，自适应后合法）
+    mr3 = MR((5273, 1536, 1, 256), 444)
+    pr3, ppb3 = wo._fa_layout(mr3, spec439["full_attn"], bs)
+    d3 = wo._preflight(mr3, spec439, src_blocks, bs, pr3, ppb3)
+    ok3 = (pr3, ppb3) == (1536, 1) and d3["fa_max_dst_page"] == 439
 
-    # ④ mamba 槽越界：dst_slot 44 >= slots 40 → 报错
-    spec_m = {"mamba": {"groups": [{"layer_indices": [0], "src_slot": 3,
-                                    "dst_slot": 44}]}}
+    # ④ 不支持的形状（5 维）→ 明确报错
     try:
-        wo._preflight(MR(600, 40), spec_m, src_blocks, bs)
+        wo._fa_layout(MR((5273, 12, 128, 1, 256), 444),
+                      spec["full_attn"], bs)
         ok4 = False
     except RuntimeError as e:
-        ok4 = "mamba slot OOB" in str(e)
+        ok4 = "unsupported K layout" in str(e)
 
-    # ⑤ 无 copies/mamba（幂等空手术）→ 直接过
-    ok5 = wo._preflight(MR(600, 444), {"full_attn": {"layer_indices": [3],
-                                                     "copies": []}},
-                        src_blocks, bs)["SUB_PAGES"] == 12
-    check("U6 worker 预检（越界/布局/槽位/空手术）",
-          ok1 and ok2 and ok3 and ok4 and ok5,
-          f"diag={ok1} page_oob={ok2} layout={ok3} slot={ok4} empty={ok5}")
+    # ⑤ block_size 不被每页行数整除（未知 kernel 页粒度）→ 明确报错
+    try:
+        wo._fa_layout(MR((600, 100, 1, 256), 444), spec["full_attn"], bs)
+        ok5 = False
+    except RuntimeError as e:
+        ok5 = "not divisible" in str(e)
+
+    # ⑥ dim2≠1（多头打包布局，本插件不支持）→ 明确报错
+    try:
+        wo._fa_layout(MR((600, 128, 2, 256), 444), spec["full_attn"], bs)
+        ok6 = False
+    except RuntimeError as e:
+        ok6 = "unsupported K layout" in str(e)
+
+    # ⑦ mamba 槽越界 → 报错
+    try:
+        wo._preflight(MR((600, 128, 1, 256), 40),
+                      {"mamba": {"groups": [{"layer_indices": [0],
+                                             "src_slot": 3,
+                                             "dst_slot": 44}]}},
+                      src_blocks, bs, 128, 12)
+        ok7 = False
+    except RuntimeError as e:
+        ok7 = "mamba slot OOB" in str(e)
+
+    # ⑧ 空手术（无 copies）→ 直接过
+    ok8 = wo._preflight(mr1, {"full_attn": {"layer_indices": [3],
+                                            "copies": []}},
+                        src_blocks, bs, 128, 12)["pages_per_block"] == 12
+    check("U6 预检+布局自适应（两代布局/越界/形状/槽位/空手术）",
+          all([ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8]),
+          f"ours={ok1} oob={ok2} adaptive439={ok3} 5d={ok4} "
+          f"div={ok5} dim2={ok6} slot={ok7} empty={ok8}")
 
 
 def main():

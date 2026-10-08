@@ -79,46 +79,72 @@ def _inv_freq(device):
     return _INV_FREQ_CACHE[key]
 
 
-def _preflight(mr, spec, src_blocks, bs):
+def _fa_layout(mr, fa, bs):
+    """从实际张量推导 full-attn 页布局（跨构建自适应）。
+
+    vllm-ascend 的 K/V 张量布局由构建/内核配置决定（worker/v2/attn_utils.py
+    `num_blocks *= block_size // kernel_block_size`——仅当 backend 传入
+    kernel_block_size 时做子页展开）：
+      - 0.23 pip 构建：K = [num_blocks*12, 128, 1, 256]（12 个 128-token
+        kernel 子页/块）→ page_rows=128, pages_per_block=12
+      - 无子页展开的构建：K = [num_blocks, bs, 1, 256]（整块一行）
+        → page_rows=bs, pages_per_block=1
+    返回 (page_rows, pages_per_block)；flat_page = 物理块 × pages_per_block
+    + off // page_rows，row = off % page_rows。布局形状不支持时明确报错。
+    """
+    li0 = fa["layer_indices"][0]
+    K0 = mr.kv_caches[li0][0]
+    shape = tuple(int(x) for x in K0.shape)
+    if len(shape) != 4 or shape[2] != 1:
+        raise RuntimeError(
+            f"unsupported K layout {shape} (expected 4-D "
+            "[pages, rows, 1, dim]) - probe: /v1/cache/edit/health workers")
+    page_rows = shape[1]
+    if page_rows <= 0 or bs % page_rows != 0:
+        raise RuntimeError(
+            f"layout mismatch: block_size {bs} not divisible by page_rows "
+            f"{page_rows} (K {shape}) - probe: /v1/cache/edit/health workers")
+    return page_rows, max(1, bs // page_rows)
+
+
+def _preflight(mr, spec, src_blocks, bs, page_rows, pages_per_block):
     """CPU 侧索引/布局预检（防 vector core 崩溃）。
 
-    手术的索引数学（flat page = 物理块×12 + 子页，行 0..127，mamba 槽 =
-    块号）按 vllm-ascend 0.23 pip 构建的 paged KV 布局硬编码；源码
-    nightly / 不同 CANN 构建的布局可能不同。任何索引送上 NPU 前先在此
-    校验边界——不匹配时抛 RuntimeError 并 dump 形状与越界值（可诊断），
-    而不是 vector core 异常炸掉整个 serve。
+    任何索引送上 NPU 前先在此校验边界——不匹配时抛 RuntimeError 并
+    dump 形状与越界值（可诊断），而不是 vector core 异常炸掉整个 serve。
 
     返回 diag dict（探针/日志用）；violation 抛 RuntimeError。
     """
     fa = spec.get("full_attn")
     mb = spec.get("mamba")
-    errs, diag = [], {"SUB_PAGES": SUB_PAGES, "block_size": bs,
-                      "n_src_blocks": len(src_blocks)}
+    errs, diag = [], {"page_rows": page_rows,
+                      "pages_per_block": pages_per_block,
+                      "block_size": bs, "n_src_blocks": len(src_blocks)}
     if fa and fa.get("copies"):
         li0 = fa["layer_indices"][0]
         K0, V0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
         diag["fa_layer0"] = {"layer": li0, "shape": list(K0.shape),
                              "dtype": str(K0.dtype),
                              "v_shape": list(V0.shape)}
-        if K0.shape[0] % SUB_PAGES != 0:
+        if pages_per_block > 1 and K0.shape[0] % pages_per_block != 0:
             errs.append(
                 f"layout mismatch suspected: K dim0={K0.shape[0]} not "
-                f"divisible by SUB_PAGES={SUB_PAGES} (expected "
-                f"[num_blocks*{SUB_PAGES}, 128, 1, 256])")
+                f"divisible by pages_per_block={pages_per_block}")
         mx_s = mx_d = mx_sr = mx_dr = -1
         bad = []
         for c in fa["copies"]:
-            db = c["dst_block"] * SUB_PAGES
-            if db + SUB_PAGES > K0.shape[0]:
+            db = c["dst_block"] * pages_per_block
+            if db + pages_per_block > K0.shape[0]:
                 bad.append(("dst_block", c["dst_block"]))
             for sp, dr in zip(c["src_abs"], c["dst_rows"]):
                 cb, off = divmod(int(sp), bs)
                 if cb >= len(src_blocks):
                     bad.append(("src_chain_blk", cb))
                     continue
-                spg = src_blocks[cb] * SUB_PAGES + off // 128
-                mx_s, mx_d = max(mx_s, spg), max(mx_d, db + dr // 128)
-                mx_sr, mx_dr = max(mx_sr, off % 128), max(mx_dr, dr % 128)
+                spg = src_blocks[cb] * pages_per_block + off // page_rows
+                mx_s, mx_d = max(mx_s, spg), max(mx_d, db + dr // page_rows)
+                mx_sr, mx_dr = max(mx_sr, off % page_rows), \
+                    max(mx_dr, dr % page_rows)
         diag["fa_max_src_page"], diag["fa_max_dst_page"] = mx_s, mx_d
         if mx_s >= K0.shape[0] or mx_d >= K0.shape[0]:
             errs.append(f"full-attn page OOB: max_src={mx_s} max_dst={mx_d}"
@@ -174,17 +200,24 @@ def cache_edit_surgery(self, spec_json: str):
     bs = spec.get("block_size", 1536)
     src_blocks = spec["src_blocks"]  # 链块号 → 物理块号（分配顺序决定）
 
-    # 索引/布局预检：任何 gather/scatter 上 NPU 之前完成（CPU 侧纯形状
-    # 校验，零 kernel）——环境布局不符时明确报错而非 vector core 崩溃
-    _preflight(mr, spec, src_blocks, bs)
+    fa = spec.get("full_attn")
+
+    # 布局自适应 + 索引/布局预检：任何 gather/scatter 上 NPU 之前完成
+    #（CPU 侧纯形状校验，零 kernel）——布局从实际张量推导（128-token
+    # kernel 子页 / 整块一行两代布局通吃），不符时明确报错而非崩向量核
+    if fa and fa.get("copies"):
+        page_rows, pages_per_block = _fa_layout(mr, fa, bs)
+    else:
+        page_rows, pages_per_block = 128, SUB_PAGES
+    _preflight(mr, spec, src_blocks, bs, page_rows, pages_per_block)
 
     def _phys_page(src_abs_val):
         """绝对源 token 号 → (物理页, 行)。链块号经 src_blocks 映射到物理块。"""
         chain_blk, off = divmod(int(src_abs_val), bs)
         phys = src_blocks[chain_blk]
-        return phys * SUB_PAGES + off // 128, off % 128
+        return (phys * pages_per_block + off // page_rows,
+                off % page_rows)
 
-    fa = spec.get("full_attn")
     if fa:
         for li in fa["layer_indices"]:
             K, V = mr.kv_caches[li][0], mr.kv_caches[li][1]
@@ -192,14 +225,14 @@ def cache_edit_surgery(self, spec_json: str):
             # （新块彼此互不相交、源块只读，批量无读写冲突）
             s_pages, s_rows, d_pages, d_rows, deltas = [], [], [], [], []
             for c in fa["copies"]:
-                db = c["dst_block"] * SUB_PAGES
+                db = c["dst_block"] * pages_per_block
                 for sp, dr, dlt in zip(c["src_abs"], c["dst_rows"],
                                        c["deltas"]):
                     spg, srw = _phys_page(sp)
                     s_pages.append(spg)
                     s_rows.append(srw)
-                    d_pages.append(db + dr // 128)
-                    d_rows.append(dr % 128)
+                    d_pages.append(db + dr // page_rows)
+                    d_rows.append(dr % page_rows)
                     deltas.append(dlt)
             if not s_pages:
                 continue
@@ -249,8 +282,8 @@ def cache_edit_surgery(self, spec_json: str):
         c = fa["copies"][0]
         for sp, dr in zip(c["src_abs"], c["dst_rows"]):
             s_pg, s_rw = _phys_page(sp)
-            d_pg = c["dst_block"] * SUB_PAGES + dr // 128
-            d_rw = dr % 128
+            d_pg = c["dst_block"] * pages_per_block + dr // page_rows
+            d_rw = dr % page_rows
             verify["checked"] += 1
             if verify["checked"] <= 64:
                 diff = float((K[d_pg, d_rw, 0] - K[s_pg, s_rw, 0])
