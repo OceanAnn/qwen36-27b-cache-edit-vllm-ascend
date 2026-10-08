@@ -62,23 +62,48 @@ def _ifname_ip(want=None):
 
     Gloo/vLLM 的通信端点在多网卡/虚拟网卡（docker veth、bond、IB）环境
     下逐接口 connect 探测，超时叠加可拖慢启动数分钟——绑定默认路由网卡
-    可跳过全部探测（Gloo 一直 connect 的启动慢即此问题）。探测失败返回
-    (None, None)（不干预，保持 vllm 原行为）。"""
+    可跳过全部探测（Gloo 一直 connect 的启动慢即此问题；测试容器共享
+    宿主 netns 有 8 个物理网口，正是此场景）。用 /proc/net/route +
+    SIOCGIFADDR ioctl 探测（不依赖 ip 命令——容器里常没有）；探测失败
+    返回 (None, None)（不干预，保持 vllm 原行为）。"""
     try:
         ifname = want
         if not ifname:
-            r = subprocess.run(["ip", "route", "show", "default"],
-                               capture_output=True, text=True, timeout=5)
-            parts = r.stdout.split()
-            ifname = (parts[parts.index("dev") + 1]
-                      if "dev" in parts else None)
+            # /proc/net/route: Destination=00000000 即默认路由，多条时
+            # 取 Metric 最小者；十六进制小端无符号整数
+            best = None  # (metric, ifname)
+            try:
+                with open("/proc/net/route") as f:
+                    for line in f:
+                        parts = line.split()
+                        if (len(parts) >= 8 and parts[1] == "00000000"
+                                and parts[0] != "Iface"):
+                            try:
+                                m = int(parts[6])
+                            except ValueError:
+                                m = 0
+                            if best is None or m < best[0]:
+                                best = (m, parts[0])
+            except OSError:
+                pass
+            ifname = best[1] if best else None
         if not ifname:
             return None, None
-        r2 = subprocess.run(["ip", "-4", "addr", "show", ifname],
-                            capture_output=True, text=True, timeout=5)
-        ip = next((ln.strip().split()[1].split("/")[0]
-                   for ln in r2.stdout.splitlines()
-                   if ln.strip().startswith("inet ")), None)
+        ip = None
+        try:
+            import fcntl
+            import socket as _socket
+            import struct
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            try:
+                ip = _socket.inet_ntoa(fcntl.ioctl(
+                    s.fileno(), 0x8915,  # SIOCGIFADDR
+                    struct.pack("256s",
+                                ifname[:15].encode()))[20:24])
+            finally:
+                s.close()
+        except Exception:
+            pass
         return ifname, ip
     except Exception:
         return None, None
@@ -147,6 +172,13 @@ def cmd_start(a):
         if st == 200 and h.get("ok"):
             print(f"READY: http://localhost:{a.port}")
             return 0
+        if proc.poll() is not None:
+            # vllm serve 主进程已死（如卡被占/显存不足）——快速失败并
+            # 直接给出日志尾部，不再傻等满 1000s
+            print(f"ERROR: vllm serve 已退出（code={proc.returncode}），"
+                  f"日志尾部：")
+            sh("tail -25 /tmp/vllm_serve.log")
+            return 1
         time.sleep(5)
     print("ERROR: 1000s 未就绪，查 /tmp/vllm_serve.log")
     return 1
