@@ -15,6 +15,9 @@
 提问默认走流式（SSE）：TTFT=首个增量帧时刻（逐请求精确），并统计
 增量口径——token 增量（usage.completion_tokens 权威 + SSE 增量帧数）
 与字符增量（增量帧内容累计长度）；支持 --concurrency N 并发提问。
+串行模式（concurrency=1）ask 在前台流式回显回答内容（前 2000 字符
+逐字直出，之后每 2000 字符报尾部摘要；BENCH_ECHO_FULL/BENCH_ECHO_STEP
+env 可调）——便于实时判断回答是否退化。
 非流式回退：--no-stream（TTFT 用 /metrics 差分）。
 B 臂另计删除耗时与手术时间。生成 token 数默认 2048。
 
@@ -52,6 +55,13 @@ GEN_FALLBACK_Q = "请总结之前工具调用返回的关键信息。"
 NOTE_TEXT = ("\n[系统提示：以上对话中部分历史 tool_result 已被清理以节省"
              "空间。若问题涉及的数据不在剩余上下文中，请明确回答不知道"
              "或建议重新查询工具，不要凭记忆猜测具体数字。]\n")
+
+# 前台流式回显（ask 串行模式）：前 ECHO_FULL 字符逐字直出，超出后每
+# ECHO_STEP 字符打一行尾部摘要——长回答/温度0循环不打满屏，但原地
+# 重复等退化一眼可见。env 覆盖：BENCH_ECHO_FULL / BENCH_ECHO_STEP
+# （FULL 设 0 = 不打原文只报摘要；设很大 = 全程直出）。
+ECHO_FULL = int(os.environ.get("BENCH_ECHO_FULL", "2000"))
+ECHO_STEP = int(os.environ.get("BENCH_ECHO_STEP", "2000"))
 
 ROWS = []
 CUR = {"traj": "-", "arm": "-"}
@@ -106,7 +116,8 @@ def usage_cached(r):
     return int(v or 0), int(u.get("prompt_tokens") or 0)
 
 
-def chat_stream(messages, sid=None, labels=None, max_tokens=1, edits=None):
+def chat_stream(messages, sid=None, labels=None, max_tokens=1, edits=None,
+                echo=False):
     """流式 chat（SSE）。**增量速度**（ms 单位，逐帧实测）：
     - inc_ms_tok：相邻增量帧间隔均值（ms/帧）→ **增量token性能**
       （引擎每步 1 token，每帧 ≈1 token，即 ms/token 的实测 TPOT）
@@ -182,6 +193,18 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1, edits=None):
                         n_chunks += 1
                         chars += len(c)
                         text += c
+                        if echo:
+                            if chars <= ECHO_FULL:
+                                print(c, end="", flush=True)
+                            elif (chars - len(c)) < ECHO_FULL \
+                                    or chars // ECHO_STEP \
+                                    > (chars - len(c)) // ECHO_STEP:
+                                # 超出直出额度后：首次越界与每跨一个
+                                # ECHO_STEP 边界打一行尾部摘要（\n 收掉
+                                # 直出留下的未闭合行）
+                                print(f"\n      [已生成 {chars} 字符] "
+                                      f"尾部: …{text[-60:]!r}",
+                                      flush=True)
     except urllib.error.HTTPError as e:
         try:
             err = json.loads(e.read())
@@ -569,9 +592,17 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
                 pass
         # A 臂·单发：metrics 计数器差分（须在请求前快照）
         m0 = (_parse_metrics() if arm == "A" and conc == 1 else None)
-        # 提问不设 max_tokens：回答自然结束（EOS）
+        # 提问不设 max_tokens：回答自然结束（EOS）。串行模式前台流式
+        # 回显回答内容——判断回答是否退化（原地重复/编造循环）只需盯
+        # 前台；并发模式多路交织成乱码，不回显
+        echo = (conc == 1)
+        if echo:
+            print(f"    {tag}回答（流式回显）:", flush=True)
+            print("      ", end="", flush=True)
         r = chat_stream(ask_msgs, sid=ask_sid, labels=ask_labels,
-                        max_tokens=None, edits=ask_edits)
+                        max_tokens=None, edits=ask_edits, echo=echo)
+        if echo:
+            print(flush=True)
         if r["st"] != 200:
             print(f"    {tag}!! ask st={r['st']} "
                   f"{json.dumps(r.get('err', {}), ensure_ascii=False)[:200]}",
