@@ -5,8 +5,13 @@
 用法：
   python3 serve_ctl.py start   [--port 8915] [--model /models/Qwen3.6-27B]
                                [--cards 4,5,6,7] [--gpu-util 0.78]
+                               [--max-len 131072] [--capture-sizes 1,2,4,8,16]
   python3 serve_ctl.py status  [--port 8915]
   python3 serve_ctl.py stop
+
+默认：max-len 128K（131072）；就绪等待 1000s；入图 capture 裁剪为
+1,2,4,8,16（启动加速；none 回退 vllm 默认全列表）。env 覆盖：
+MODEL_PATH / CARDS / TP / MAX_LEN / CAPTURE_SIZES。
 """
 import argparse
 import json
@@ -41,6 +46,14 @@ def pkill_all():
                        stderr=subprocess.DEVNULL)
 
 
+def _parse_sizes(s):
+    """入图 capture 尺寸参数：'1,2,4,8,16' → [1,2,4,8,16]；none/空 → []（不传，vllm 默认全列表）。"""
+    s = (s or "").strip()
+    if not s or s.lower() == "none":
+        return []
+    return [int(x) for x in s.split(",") if x.strip()]
+
+
 def cmd_start(a):
     print("== 卡状态（应为基线占用）==")
     sh("npu-smi info 2>/dev/null | grep 0000:")
@@ -62,21 +75,28 @@ def cmd_start(a):
            "--enable-prefix-caching",
            "--trust-remote-code",
            "--port", str(a.port)]
+    if a.capture_sizes:
+        # 入图尺寸裁剪：默认 33 档（1..256）捕获耗时长，裁到关键 5 档
+        # 显著加快启动（解码 batch >16 的场景请自行调大）
+        cmd += ["--compilation-config",
+                json.dumps({"cudagraph_capture_sizes": a.capture_sizes})]
     log = open("/tmp/vllm_serve.log", "w")
     proc = subprocess.Popen(cmd, env=env, stdout=log,
                             stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL,
                             start_new_session=True)
+    cap = (f" 入图={a.capture_sizes}" if a.capture_sizes
+           else " 入图=vllm默认")
     print(f"serve 启动 pid={proc.pid} port={a.port} "
           f"model={a.model} cards={a.cards} TP={a.tp} "
-          f"max_len={a.max_len}（加载约 5-8 分钟）")
-    for _ in range(120):
+          f"max_len={a.max_len}{cap}（128K 加载+入图可能 8-16 分钟）")
+    for _ in range(200):          # 200 × 5s = 1000s 就绪等待
         st, h = health(a.port)
         if st == 200 and h.get("ok"):
             print(f"READY: http://localhost:{a.port}")
             return 0
         time.sleep(5)
-    print("ERROR: 500s 未就绪，查 /tmp/vllm_serve.log")
+    print("ERROR: 1000s 未就绪，查 /tmp/vllm_serve.log")
     return 1
 
 
@@ -117,9 +137,15 @@ def main():
     p1.add_argument("--tp", type=int,
                     default=int(os.environ.get("TP", "4")))
     p1.add_argument("--max-len", type=int,
-                    default=int(os.environ.get("MAX_LEN", "32768")),
-                    help="上下文长度（--max-model-len 与 QWEN36_MAX_LEN）")
+                    default=int(os.environ.get("MAX_LEN", "131072")),
+                    help="上下文长度（--max-model-len 与 QWEN36_MAX_LEN；"
+                         "默认 128K=131072）")
     p1.add_argument("--gpu-util", default="0.78")
+    p1.add_argument("--capture-sizes", type=_parse_sizes,
+                    default=_parse_sizes(os.environ.get(
+                        "CAPTURE_SIZES", "1,2,4,8,16")),
+                    help="入图 capture 尺寸（逗号分隔，默认 1,2,4,8,16；"
+                         "none=用 vllm 默认全列表。裁剪显著加快启动）")
     p1.add_argument("--rpc-port", type=int, default=25890)
     p2 = sub.add_parser("status", parents=[common])
     sub.add_parser("stop")
