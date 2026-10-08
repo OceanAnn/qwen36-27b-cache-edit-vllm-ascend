@@ -10,8 +10,11 @@
   python3 serve_ctl.py stop
 
 默认：max-len 128K（131072）；就绪等待 1000s；入图 capture 裁剪为
-1,2,4,8,16（启动加速；none 回退 vllm 默认全列表）。env 覆盖：
-MODEL_PATH / CARDS / TP / MAX_LEN / CAPTURE_SIZES。
+1,2,4,8,16（启动加速；none 回退 vllm 默认全列表）；通信网卡自动绑定
+默认路由接口（Gloo/TP/DP/HCCL_SOCKET_IFNAME + VLLM_HOST_IP——跳过
+多网卡环境 Gloo 逐接口 connect 探测的启动慢）。env 覆盖：
+MODEL_PATH / CARDS / TP / MAX_LEN / CAPTURE_SIZES / IFNAME（或直设
+GLOO_SOCKET_IFNAME 等本脚本不覆盖）。
 """
 import argparse
 import json
@@ -54,19 +57,66 @@ def _parse_sizes(s):
     return [int(x) for x in s.split(",") if x.strip()]
 
 
+def _ifname_ip(want=None):
+    """解析通信网卡名 + IPv4（默认路由自动探测；want 显式指定优先）。
+
+    Gloo/vLLM 的通信端点在多网卡/虚拟网卡（docker veth、bond、IB）环境
+    下逐接口 connect 探测，超时叠加可拖慢启动数分钟——绑定默认路由网卡
+    可跳过全部探测（Gloo 一直 connect 的启动慢即此问题）。探测失败返回
+    (None, None)（不干预，保持 vllm 原行为）。"""
+    try:
+        ifname = want
+        if not ifname:
+            r = subprocess.run(["ip", "route", "show", "default"],
+                               capture_output=True, text=True, timeout=5)
+            parts = r.stdout.split()
+            ifname = (parts[parts.index("dev") + 1]
+                      if "dev" in parts else None)
+        if not ifname:
+            return None, None
+        r2 = subprocess.run(["ip", "-4", "addr", "show", ifname],
+                            capture_output=True, text=True, timeout=5)
+        ip = next((ln.strip().split()[1].split("/")[0]
+                   for ln in r2.stdout.splitlines()
+                   if ln.strip().startswith("inet ")), None)
+        return ifname, ip
+    except Exception:
+        return None, None
+
+
+def _net_env(a):
+    """通信接口绑定 env（Gloo/HCCL/vLLM）。
+
+    注入 GLOO/TP/DP/HCCL_SOCKET_IFNAME + VLLM_HOST_IP；用户已设的环境
+    变量**不覆盖**（专家直设优先）；--ifname / IFNAME env 显式指定优先；
+    自动探测失败则不注入任何变量（安全 no-op）。"""
+    ifname, ip = _ifname_ip(a.ifname or os.environ.get("IFNAME"))
+    out = {}
+    if ifname:
+        for k in ("GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME",
+                  "DP_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME"):
+            if k not in os.environ:
+                out[k] = ifname
+    if ip and "VLLM_HOST_IP" not in os.environ:
+        out["VLLM_HOST_IP"] = ip
+    return out
+
+
 def cmd_start(a):
     print("== 卡状态（应为基线占用）==")
     sh("npu-smi info 2>/dev/null | grep 0000:")
     print("== 清理残留 ==")
     pkill_all()
     time.sleep(3)
+    extra = _net_env(a)
     env = dict(os.environ,
                CACHE_EDIT_PLUGIN="1",
                ASCEND_RT_VISIBLE_DEVICES=a.cards,
                VLLM_WORKER_MULTIPROC_METHOD="spawn",
                CACHE_EDIT_RPC_PORT=str(a.rpc_port),
                QWEN36_MAX_LEN=str(a.max_len),
-               CACHE_EDIT_MERGE_SPANS="1")
+               CACHE_EDIT_MERGE_SPANS="1",
+               **extra)
     cmd = ["vllm", "serve", a.model,
            "--served-model-name", "qwen36-27b",
            "--tensor-parallel-size", str(a.tp),
@@ -87,9 +137,11 @@ def cmd_start(a):
                             start_new_session=True)
     cap = (f" 入图={a.capture_sizes}" if a.capture_sizes
            else " 入图=vllm默认")
+    net = (f" ifname={extra.get('GLOO_SOCKET_IFNAME')}"
+           f"({extra.get('VLLM_HOST_IP')})" if extra else " ifname=未绑定")
     print(f"serve 启动 pid={proc.pid} port={a.port} "
           f"model={a.model} cards={a.cards} TP={a.tp} "
-          f"max_len={a.max_len}{cap}（128K 加载+入图可能 8-16 分钟）")
+          f"max_len={a.max_len}{cap}{net}（128K 加载+入图可能 8-16 分钟）")
     for _ in range(200):          # 200 × 5s = 1000s 就绪等待
         st, h = health(a.port)
         if st == 200 and h.get("ok"):
@@ -146,6 +198,11 @@ def main():
                         "CAPTURE_SIZES", "1,2,4,8,16")),
                     help="入图 capture 尺寸（逗号分隔，默认 1,2,4,8,16；"
                          "none=用 vllm 默认全列表。裁剪显著加快启动）")
+    p1.add_argument("--ifname", default=os.environ.get("IFNAME", ""),
+                    help="通信网卡绑定（Gloo/HCCL/vLLM 连接固定走该网卡，"
+                         "跳过多网卡环境逐接口 connect 探测——Gloo 一直 "
+                         "connect 导致启动慢的解法；默认自动探测默认路由"
+                         "网卡；IFNAME env 同效；探测失败不绑定）")
     p1.add_argument("--rpc-port", type=int, default=25890)
     p2 = sub.add_parser("status", parents=[common])
     sub.add_parser("stop")
