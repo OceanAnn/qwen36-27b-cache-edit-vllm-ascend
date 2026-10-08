@@ -10,13 +10,15 @@
   T3 内联删除（cache_edits）+ 下一轮命中压缩链
   T4 /v1/cache_edits 独立删除 + inspect 审计
   T5 /v1/cache/edit/health / verify（debug 端点可用）
+  T6 墓碑删除（tombstone）+ 回执文本替换重发 → 命中替换链（对齐实锚）
 """
 import json
+import os
 import sys
 import time
 import urllib.request
 
-BASE = "http://localhost:8000"
+BASE = f"http://localhost:{os.environ.get('BENCH_PORT', '8000')}"
 
 
 def call(path, payload=None, timeout=600):
@@ -133,6 +135,43 @@ def main():
           f"A cached={v.get('A', {}).get('cached_tokens')} "
           f"B cached={v.get('B', {}).get('cached_tokens')} "
           f"match={v.get('char_match')}")
+
+    print("== T6 墓碑删除（tombstone）+ 替换重发命中 ==")
+    # 独立会话隔离；两段打标 → tombstone 删 toolu_c → 回执文本原位替换重发
+    seg_c = "[tool result C] 在线终端明细行 " * 260 + "aggregate: online 68722\n"
+    seg_d = "[tool result D] 离线终端明细行 " * 240 + "aggregate: offline 1218445\n"
+    st, r1 = chat(
+        [{"role": "user", "content": seg_c + seg_d + "\n数据入库。简短确认。"}],
+        cache_labels=[{"cache_reference": "toolu_c", "content": seg_c},
+                      {"cache_reference": "toolu_d", "content": seg_d}],
+        session_id="tomb")
+    check("tombstone labeled chat", st == 200 and
+          r1["usage"].get("cache_deleted_input_tokens") == 0,
+          f"st={st} labels={r1.get('cache_labels_registered')}")
+    st, d1 = call("/v1/cache_edits",
+                  {"session_id": "tomb",
+                   "tombstone": True,
+                   "edits": [{"type": "delete", "cache_reference": "toolu_c"}]})
+    ok_del = st == 200 and d1.get("cache_deleted_input_tokens", 0) > 0
+    tomb_text = ""
+    if ok_del:
+        ds = d1.get("deleted") or []
+        tomb_text = (ds[0].get("tombstone_text") if ds else "") or ""
+    check("tombstone delete + receipt text", ok_del and "toolu_c" in tomb_text,
+          f"st={st} deleted={d1.get('cache_deleted_input_tokens')} "
+          f"text={tomb_text!r}")
+    # 替换重发：toolu_c 内容 → 墓碑文本（与替换链逐字对齐 → 命中）
+    st, r2 = chat(
+        [{"role": "user", "content": tomb_text + seg_d + "\n数据入库。简短确认。"},
+         {"role": "assistant", "content": "已确认。"},
+         {"role": "user", "content": "离线终端数是多少？只回答数字。"}],
+        cache_labels=[{"cache_reference": "toolu_d", "content": seg_d}],
+        session_id="tomb")
+    u2 = r2.get("usage", {})
+    check("tombstone replace-resend hit", st == 200 and
+          u2.get("cached_tokens", 0) > 0,
+          f"st={st} cached={u2.get('cached_tokens')}/"
+          f"{u2.get('prompt_tokens')}")
 
     print(f"\nSUMMARY: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:

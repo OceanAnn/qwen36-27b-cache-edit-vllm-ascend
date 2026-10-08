@@ -45,6 +45,18 @@ _IDLE_WAIT = os.environ.get("CACHE_EDIT_IDLE_WAIT") == "1"
 # >0 时先入 pending 队列（回执 deferred），达阈值 / 显式 flush / 链被立即
 # 手术时才合并执行（单次 delete_spans 手术）。内联 chat 删除不受影响。
 _LAZY_THRESHOLD = int(os.environ.get("CACHE_EDIT_LAZY_DELETE", "0") or "0")
+# 墓碑（tombstone）：删除段原位替换为服务端模板标记，防止数据缺失时模型
+# 凭 GDN 残影幻觉。请求级 "tombstone" 字段可覆盖；默认关（行为与旧版
+# 完全一致）。模板 {ref} 替换为 cache_reference（多标记唯一化）。
+# ⚠ 模板必须以 \n 结尾（token 边界安全，探针 P2 实测）：无尾 \n 时标记
+# 的 "]" 与后继内容首字符（如 "["）在客户端重渲染中发生 BPE 合并
+# （"][" 单 token），与手术拼接的独立编码错位 → 替换链零命中。尾 \n
+# 复现被删段自身的尾随换行（\n 分隔的段构造下原编码已证明该 junction
+# 合并安全）。勿加首 \n（前段尾 \n 会与其合并成 "\n\n" 单 token）。
+_TOMBSTONE_DEFAULT = os.environ.get("CACHE_EDIT_TOMBSTONE") == "1"
+_TOMBSTONE_TEMPLATE = os.environ.get(
+    "CACHE_EDIT_TOMBSTONE_TEMPLATE",
+    "[tool_result {ref} 已删除，数据不可用]\n")
 
 # ---------------- API 进程侧状态 ----------------
 _TOKENIZER = None
@@ -114,8 +126,40 @@ def _register_chain(sid, ids, labels):
 
 
 # ---------------- 删除执行（chat 内联与独立端点共用） ----------------
+def _tombstone_markers(refs):
+    """服务端模板生成墓碑：{ref: (text, token_ids)}。
+
+    文本经回执下发给客户端逐字替换（对齐契约单一事实源）；token 序列
+    随 ZMQ op 下发 EngineCore 做替换手术。模板含 ref id 保证多标记唯一。
+    尾部 \n 为 token 边界安全硬约束（自定义模板缺失时自动补）。
+    """
+    tok = _get_tokenizer()
+    out = {}
+    for r in refs:
+        text = _TOMBSTONE_TEMPLATE.replace("{ref}", str(r))
+        if not text.endswith("\n"):
+            text += "\n"
+        out[r] = (text, tok.encode(text, add_special_tokens=False))
+    return out
+
+
+async def _fill_holes(compact, hole_blocks):
+    """墓碑洞块精确重算：升序逐块，mini-prefill 终点 = 洞块边界。
+
+    请求结束即在该边界注册 mamba 快照（引擎自带机制），为更深的注入块
+    提供命中锚点（与 W 窗口补算同构，见 design D3）。
+    """
+    if not compact or not hole_blocks:
+        return
+    bs = await _get_bs()
+    for j in sorted(hole_blocks):
+        end = min((j + 1) * bs, len(compact))
+        if end > 0:
+            await _mini_prefill(compact[:end])
+
+
 async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
-                       defer=False):
+                       defer=False, tombstone=False):
     """执行 delete 列表（原子：先全解析，再右到左逐个手术）。
 
     返回 {"deleted": [...], "deferred": [...], "errors": [...]}。
@@ -125,6 +169,10 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     - repair_tail：独立端点置 True——手术注入深度不足（压缩链尾块需源链
       部分块区域，无法行级溯源）时补算压缩链，防止连续删除 avail 级联
       缩水至 409。内联路径不补（客户端重发即等效补算）。
+    - tombstone：删除段原位替换为服务端模板标记（替换语义手术）。回执
+      每段携带 tombstone_text——客户端下一轮将被删 tool_result 内容替换
+      为该文本重发（与替换链逐字对齐）。与 W 窗口组合暂不支持（W 优先，
+      降级纯删除，design D4）。
     """
     for e in edits:
         if e.get("type") != "delete":
@@ -147,46 +195,64 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     except ValueError as e:
         raise ValueError(str(e))
 
+    if tombstone and window_blocks != 0:
+        tombstone = False  # W 窗口优先，降级纯删除（组合留作后续 knob）
+    markers = _tombstone_markers(refs) if tombstone else {}
+
     chains = _REGISTRY.chains(sid)
     ci = next(iter(resolved.values()))[0]
     chain_ids = chains[ci]["ids"]
 
     # ---- 懒删除：入队不手术，达阈值自动 flush（独立端点专用）----
-    # （标签已在 claim_refs 原子移除并记 deleted，此处仅入队）
+    # （标签已在 claim_refs 原子移除并记 deleted，此处仅入队；墓碑时
+    # pending 项携带 marker 文本与 token 数——flush 时重建手术标记，
+    # 且立即手术平移队列坐标需按净平移（B−A−L）计算）
     if defer and window_blocks == 0:
         ch = chains[ci]
         _REGISTRY.enqueue_pending(sid, [
             {"ref": r, "chain_ts": ch["ts"],
-             "A": resolved[r][1], "B": resolved[r][2]} for r in refs])
+             "A": resolved[r][1], "B": resolved[r][2],
+             **({"marker": markers[r][0],
+                 "marker_tokens": len(markers[r][1])}
+                if tombstone else {})}
+            for r in refs])
         _REGISTRY.persist(sid)
         if _REGISTRY.pending_tokens(sid) >= _LAZY_THRESHOLD:
             deleted, errors = await _flush_pending(sid)
             return {"deleted": deleted, "deferred": [], "errors": errors}
         return {"deleted": [],
                 "deferred": [{"cache_reference": r,
-                              "tokens": resolved[r][2] - resolved[r][1]}
+                              "tokens": resolved[r][2] - resolved[r][1],
+                              **({"tombstone_text": markers[r][0]}
+                                 if tombstone else {})}
                              for r in refs],
                 "errors": []}
 
     # 合并手术路径（CACHE_EDIT_MERGE_SPANS=1，且非 W 窗口、多段）：
     # 单次 RPC 删全部 span，接缝注入数收窄为 1；回执按段拆分上报。
     if _MERGE_SPANS and window_blocks == 0 and len(refs) > 1:
-        spans = sorted((A, B) for _, A, B in resolved.values())
+        pairs = sorted((resolved[r][1], resolved[r][2], r) for r in refs)
+        spans = [(a, b) for a, b, _ in pairs]
+        marks = [markers[r][1] if tombstone else None for _, _, r in pairs]
         rec = await _rpc_async({"op": "delete_spans", "ids": chain_ids,
-                                "spans": spans, "skip_blocks": 0})
+                                "spans": spans, "skip_blocks": 0,
+                                **({"markers": marks} if tombstone else {})})
         if rec.get("status") != "ok":
             raise RuntimeError(f"surgery failed: {rec.get('error')}")
         compact = rec.get("compact_ids") or []
+        shift_edits = [(a, b, len(m) if m else 0)
+                       for (a, b), m in zip(spans, marks)]
         ch = chains[ci]
         if compact:
             ch["ids"] = list(compact)
             for ref2, (a2, b2) in list(ch["labels"].items()):
-                s = _shift_span(a2, b2, spans)
+                s = _shift_span(a2, b2, shift_edits)
                 if s is None:
                     ch["labels"].pop(ref2, None)
                 else:
                     ch["labels"][ref2] = s
-            _REGISTRY.shift_pending(sid, ch["ts"], spans)  # 懒队列坐标平移
+            _REGISTRY.shift_pending(sid, ch["ts"], shift_edits)  # 净平移
+        await _fill_holes(compact, rec.get("hole_blocks"))  # 洞块补算
         if (repair_tail and window_blocks == 0 and compact
                 and rec.get("cached_full_blocks", 0)
                 < rec.get("compact_full_blocks", 0)):
@@ -197,7 +263,10 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
             deleted.append({"cache_reference": r, "tokens": B - A,
                             "surgery_ms": rec.get("surgery_ms", 0.0),
                             "blocks_injected": rec.get("blocks_injected", 0),
-                            "blocks_skipped": 0})
+                            "blocks_skipped": 0,
+                            **({"tombstone_text": markers[r][0],
+                                "marker_tokens": len(markers[r][1])}
+                               if tombstone else {})})
             # 标签/生命周期已在 claim_refs 原子消费，此处仅回执
         _REGISTRY.persist(sid)
         return {"deleted": deleted, "deferred": [], "errors": []}
@@ -205,23 +274,29 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     deleted = []
     for r in sorted(refs, key=lambda x: -resolved[x][1]):  # 右到左
         _, A, B = resolved[r]
+        mk = markers[r][1] if tombstone else None
         rec = await _rpc_async({"op": "delete_span", "ids": chain_ids,
-                                "A": A, "B": B, "skip_blocks": window_blocks})
+                                "A": A, "B": B, "skip_blocks": window_blocks,
+                                **({"marker": mk} if tombstone else {})})
         if rec.get("status") != "ok":
             raise RuntimeError(f"surgery failed: {rec.get('error')}")
         compact = rec.get("compact_ids") or []
         skipped = rec.get("blocks_skipped", 0)
-        # 注册链同步更新：ids←compact，幸存 span 左移（后续编辑用新坐标）
+        L = len(mk) if mk else 0
+        # 注册链同步更新：ids←compact，幸存 span 净平移左移（后续编辑用
+        # 新坐标；净平移 = B−A−L——墓碑插入抵消部分删除量）
         ch = chains[ci]
         if compact:
             ch["ids"] = list(compact)
             for ref2, (a2, b2) in list(ch["labels"].items()):
                 if a2 >= B:
-                    ch["labels"][ref2] = (a2 - (B - A), b2 - (B - A))
+                    ch["labels"][ref2] = (a2 - (B - A - L),
+                                          b2 - (B - A - L))
                 elif b2 > A:
                     ch["labels"].pop(ref2, None)
             chain_ids = ch["ids"]
-            _REGISTRY.shift_pending(sid, ch["ts"], [(A, B)])  # 懒队列坐标平移
+            _REGISTRY.shift_pending(sid, ch["ts"], [(A, B, L)])  # 净平移
+        await _fill_holes(compact, rec.get("hole_blocks"))  # 洞块补算
         if window_blocks > 0 and skipped > 0 and compact:
             bs = await _get_bs()
             end = min((A // bs + window_blocks) * bs, len(compact))
@@ -234,7 +309,10 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
         deleted.append({"cache_reference": r, "tokens": B - A,
                         "surgery_ms": rec.get("surgery_ms", 0.0),
                         "blocks_injected": rec.get("blocks_injected", 0),
-                        "blocks_skipped": skipped})
+                        "blocks_skipped": skipped,
+                        **({"tombstone_text": markers[r][0],
+                            "marker_tokens": L}
+                           if tombstone else {})})
         # 标签/生命周期已在 claim_refs 原子消费
     _REGISTRY.persist(sid)
     return {"deleted": deleted, "deferred": [], "errors": []}
@@ -243,6 +321,8 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
 async def _flush_pending(sid):
     """执行会话 pending 队列：按链分组，每组一次 delete_spans 合并手术。
 
+    墓碑 pending 项（入队时携带 marker 文本）在 flush 时重建 token 序列
+    随 op 下发；回执携带 tombstone_text（与入队时的 deferred 明细一致）。
     失败组（链块被逐出 / 链已淘汰）计入 errors 丢弃——与立即删除失败
     语义一致（409 安全降级），错误对调用方透明。
     """
@@ -258,30 +338,44 @@ async def _flush_pending(sid):
                 errors.append({"cache_reference": p["ref"],
                                "error": "chain evicted from registry"})
             continue
-        spans = sorted((p["A"], p["B"]) for p in items)
+        pairs = sorted(items, key=lambda p: (p["A"], p["B"]))
+        spans = [(p["A"], p["B"]) for p in pairs]
+        has_marker = any(p.get("marker") for p in pairs)
+        tok = _get_tokenizer() if has_marker else None
+        marks = [tok.encode(p["marker"], add_special_tokens=False)
+                 if p.get("marker") else None for p in pairs]
         try:
             rec = await _rpc_async({"op": "delete_spans", "ids": ch["ids"],
-                                    "spans": spans, "skip_blocks": 0})
+                                    "spans": spans, "skip_blocks": 0,
+                                    **({"markers": marks}
+                                       if has_marker else {})})
             if rec.get("status") != "ok":
                 raise RuntimeError(rec.get("error"))
             compact = rec.get("compact_ids") or []
+            shift_edits = [(p["A"], p["B"],
+                            len(m) if m else 0)
+                           for p, m in zip(pairs, marks)]
             if compact:
                 ch["ids"] = list(compact)
                 for ref2, (a2, b2) in list(ch["labels"].items()):
-                    s = _shift_span(a2, b2, spans)
+                    s = _shift_span(a2, b2, shift_edits)
                     if s is None:
                         ch["labels"].pop(ref2, None)
                     else:
                         ch["labels"][ref2] = s
+            await _fill_holes(compact, rec.get("hole_blocks"))  # 洞块补算
             if (compact and rec.get("cached_full_blocks", 0)
                     < rec.get("compact_full_blocks", 0)):
                 await _mini_prefill(compact)  # 尾块补算
-            for p in items:
+            for p in pairs:
                 deleted.append({"cache_reference": p["ref"],
                                 "tokens": p["B"] - p["A"],
                                 "surgery_ms": rec.get("surgery_ms", 0.0),
                                 "blocks_injected": rec.get("blocks_injected", 0),
-                                "blocks_skipped": 0})
+                                "blocks_skipped": 0,
+                                **({"tombstone_text": p["marker"],
+                                    "marker_tokens": p.get("marker_tokens")}
+                                   if p.get("marker") else {})})
         except Exception as e:
             for p in items:
                 errors.append({"cache_reference": p["ref"],
@@ -325,17 +419,20 @@ def _find_occurrence(text, content, n):
     return pos
 
 
-def _shift_span(a, b, spans):
-    """删除 spans（升序 [(A,B),...]）后，标签 span (a,b) 的新坐标。
+def _shift_span(a, b, edits):
+    """删除/替换 edits 后，标签 span (a,b) 的新坐标（替换感知）。
 
-    完全落入被删段或跨删除边界 → None（该标签作废）；否则按 a 之前的
-    累计删除量左移。
+    edits = [(A, B, L), ...]（升序；L = 该缝插入的 marker token 数，兼容
+    旧 2 元组视为 L=0）。完全落入被删段或跨删除边界 → None（该标签作废）；
+    否则按 a 之前的净平移左移（累计删除 − 累计插入）。与
+    session_state.shift_span 保持同构（双实现红线，单测对拍守护）。
     """
-    for A, B in spans:
+    eds = [(ed[0], ed[1], ed[2] if len(ed) > 2 else 0) for ed in edits]
+    for A, B, L in eds:
         if a < B and b > A:
             return None
-    before = sum(B - A for A, B in spans if B <= a)
-    return (a - before, b - before)
+    shift = sum((B - A) - L for A, B, L in eds if B <= a)
+    return (a - shift, b - shift)
 
 
 async def _chat_with_cache_edit(request, body):
@@ -350,16 +447,18 @@ async def _chat_with_cache_edit(request, body):
     window = int(body.get("window_blocks") or 0)
     sid = body.get("session_id") or "default"
     model = body.get("model") or "default"
+    tombstone = bool(body.get("tombstone"))  # 内联墓碑删除（替换重发契约同端点）
     # 未传 max_tokens = 不限制（SamplingParams 默认：生成到 EOS/上下文上限）
     mt = body.get("max_tokens")
     max_tokens = int(mt) if mt else None
     temperature = float(body.get("temperature", 0.0))
 
-    # 1) 内联删除（对上一链手术；本请求 messages 应已是被删内容移除后的形态）
+    # 1) 内联删除（对上一链手术；本请求 messages 应已是删除/替换后的形态）
     deleted = []
     if edits:
         try:
-            deleted = (await _apply_edits(edits, sid, window))["deleted"]
+            deleted = (await _apply_edits(edits, sid, window,
+                                          tombstone=tombstone))["deleted"]
         except LookupError as e:
             msg = str(e)
             return _err(409 if "already deleted" in msg else 404, msg)
@@ -584,9 +683,12 @@ def _build_router():
             defer = _LAZY_THRESHOLD > 0 and window == 0
         else:
             defer = bool(d_flag) and window == 0
+        # 请求级 tombstone 覆盖进程级默认（缺省按 CACHE_EDIT_TOMBSTONE）
+        t_flag = body.get("tombstone")
+        tombstone = _TOMBSTONE_DEFAULT if t_flag is None else bool(t_flag)
         try:
             rec = await _apply_edits(edits, sid, window, repair_tail=True,
-                                     defer=defer)
+                                     defer=defer, tombstone=tombstone)
         except LookupError as e:
             msg = str(e)
             return JSONResponse(status_code=409 if "already deleted" in msg
@@ -960,7 +1062,8 @@ def _start_core_listener(core):
     def _delete_span_impl(msg):
         t0 = time.time()
         r = planner().delete_span(msg["ids"], msg["A"], msg["B"],
-                                  skip_blocks=int(msg.get("skip_blocks") or 0))
+                                  skip_blocks=int(msg.get("skip_blocks") or 0),
+                                  marker_ids=msg.get("marker"))
         r.pop("verify", None)
         r["status"] = "ok"
         r["surgery_ms"] = round((time.time() - t0) * 1000, 1)
@@ -969,7 +1072,8 @@ def _start_core_listener(core):
     def _delete_spans_impl(msg):
         t0 = time.time()
         r = planner().delete_spans(msg["ids"], msg["spans"],
-                                   skip_blocks=int(msg.get("skip_blocks") or 0))
+                                   skip_blocks=int(msg.get("skip_blocks") or 0),
+                                   markers=msg.get("markers"))
         r.pop("verify", None)
         r["status"] = "ok"
         r["surgery_ms"] = round((time.time() - t0) * 1000, 1)

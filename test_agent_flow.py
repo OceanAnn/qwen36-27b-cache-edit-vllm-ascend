@@ -146,10 +146,12 @@ def tr_text(record, tid):
     return ""
 
 
-def build_msgs(record, upto, drop_ids=None):
+def build_msgs(record, upto, drop_ids=None, tombstones=None):
     """messages[:upto] → (serve messages, labels)。段尾统一 \\n，
-    删段后重发与压缩链逐字对齐。"""
+    删段后重发与压缩链逐字对齐。tombstones={tid: 墓碑文本}：被删段
+    **原位替换**为回执文本（含尾随 \\n 整段替换，对齐替换链）。"""
     drop = set(drop_ids or [])
+    tomb = tombstones or {}
     out = [{"role": "system", "content": record["_system"]}]
     labels = []
     for m in record["request"]["messages"][:upto]:
@@ -167,6 +169,8 @@ def build_msgs(record, upto, drop_ids=None):
             if t == "tool_result":
                 tid = b.get("tool_use_id")
                 if tid in drop:
+                    if tid in tomb:
+                        segs.append(tomb[tid])
                     continue
                 txt = _serialize_tool_result(b) + "\n"
                 segs.append(txt)
@@ -754,6 +758,77 @@ def f3():
     ck.expect(gen_res and gen_res[0][0] == 200, "在途长生成 200", gen_res)
     ck.expect(st == 200, "删除等待空闲后 200", f"st={st} wait={dt}s")
     print(f"    >>> F3 删除等待 {dt}s（引擎忙时排队）", flush=True)
+    return ck
+
+
+# ================= T 组：墓碑删除（tombstone）=================
+@case("T1", "墓碑删除：端点 tombstone → 回执文本替换重发命中 + 被删段诚实")
+def t1():
+    ck = Check("T1")
+    r2 = EX2["_refs"]
+    # 注入终态（example2 四段全打标）
+    msgs, labels = build_msgs(EX2, 5)
+    st, _ = chat(msgs, labels=labels, max_tokens=1)
+    ck.expect(st == 200, "注入终态 200", st)
+    # 墓碑删除 skill 段（独立端点 + tombstone）
+    tid = r2["skill"]
+    st, d = call("/v1/cache_edits",
+                 {"tombstone": True,
+                  "edits": [{"type": "delete", "cache_reference": tid}]},
+                 timeout=300)
+    dl = (d.get("deleted") or [])
+    tomb = (dl[0].get("tombstone_text") if dl else "") or ""
+    ck.expect(st == 200 and dl and tomb, "墓碑删除回执含 tombstone_text",
+              f"st={st} text={tomb!r} tokens={dl and dl[0].get('tokens')}")
+    # 替换重发：skill 内容 → 墓碑文本（对齐替换链）；问保留段事实
+    tmap = {tid: tomb} if tomb else {}
+    pruned, plabels = build_msgs(EX2, 5, drop_ids={tid}, tombstones=tmap)
+    ck.expect(any(tomb in (m.get("content") or "")
+                  for m in pruned), "重发消息含墓碑文本")
+    ans, au = ask_and_judge(ck, pruned, plabels, Q_STATS)
+    for name, num in EX2["_nums"].items():
+        ck.expect(num in ans, f"回答含{name} {num}", ans[:120])
+    ck.expect((au.get("cached_tokens") or 0) > 0, "替换重发命中替换链",
+              f"cached={au.get('cached_tokens')}/"
+              f"{au.get('prompt_tokens')}")
+    return ck
+
+
+@case("T2", "墓碑 + 懒删除 flush：defer 入队 → flush 路径执行替换手术")
+def t2():
+    ck = Check("T2")
+    r2 = EX2["_refs"]
+    msgs, labels = build_msgs(EX2, 5)
+    st, _ = chat(msgs, labels=labels, max_tokens=1)
+    ck.expect(st == 200, "注入终态 200", st)
+    tid = r2["skill"]
+    # defer=true（进程级阈值 0 时入队即触发 flush → 走 _flush_pending 的
+    # 墓碑路径，回执在 deleted 键）；未执行时显式 flush 端点兜底（flushed 键）
+    st, d = call("/v1/cache_edits",
+                 {"tombstone": True, "defer": True,
+                  "edits": [{"type": "delete", "cache_reference": tid}]},
+                 timeout=300)
+    tomb = ""
+    for x in d.get("deleted") or []:
+        if x.get("tombstone_text"):
+            tomb = x["tombstone_text"]
+    if not tomb:
+        st, d = call("/v1/cache_edits/flush", {}, timeout=300)
+        for x in d.get("flushed") or []:
+            if x.get("tombstone_text"):
+                tomb = x["tombstone_text"]
+    ck.expect(st == 200 and tomb,
+              "defer/flush 墓碑回执含 tombstone_text",
+              f"st={st} text={tomb!r}")
+    # 替换重发命中（flush 路径构造的替换链）
+    tmap = {tid: tomb} if tomb else {}
+    pruned, plabels = build_msgs(EX2, 5, drop_ids={tid}, tombstones=tmap)
+    ans, au = ask_and_judge(ck, pruned, plabels, Q_STATS)
+    for name, num in EX2["_nums"].items():
+        ck.expect(num in ans, f"回答含{name} {num}", ans[:120])
+    ck.expect((au.get("cached_tokens") or 0) > 0, "flush 后替换重发命中",
+              f"cached={au.get('cached_tokens')}/"
+              f"{au.get('prompt_tokens')}")
     return ck
 
 

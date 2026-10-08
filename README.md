@@ -52,11 +52,13 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── bench_lazy_delete.py         # ★ 懒删除基准（多轨迹四臂：性能/精度/KV）
 ├── visualize_bench.py           # ★ 基准报告渲染（总览+每条数据明细）
 ├── run_lazy_bench.sh            # ★ 基准一键运行（起 serve→测→报告→释放卡）
-├── test_serve_mode.py           # serve 模式冒烟（9 项：透传/打标/删除/审计/verify）
+├── test_serve_mode.py           # serve 模式冒烟（10 项：透传/打标/删除/审计/verify/墓碑）
+├── test_tombstone_unit.py       # 墓索单元（无 NPU：替换映射/shift 对拍/WAL）
 ├── concurrency_test.py          # ★ 多并发压测（C1-C7：异/同会话并发、删除竞态、
 │                                #   读压力、生成交织、并发流式 SSE 校验）
-├── test_agent_flow.py           # 真实 agent 流模拟（27 用例，docs/AGENT-TEST.md）
+├── test_agent_flow.py           # 真实 agent 流模拟（29 用例，docs/AGENT-TEST.md）
 ├── test_surgery_e2e.py          # 引擎级端到端验证（离线 in-proc，eager）
+├── test_surgery_e2e_tomb.py     # 引擎级墓碑替换变体（净平移/洞块/链式双墓碑）
 ├── test_surgery_e2e_graph.py    # 引擎级 e2e —— 图模式（入图）变体
 ├── test_surgery_e2e_graph2.py   # 图模式 EXACT 归因实验（W 窗口逐位复现）
 ├── dataset/                     # 真实轨迹样例（生产数据，不入库）
@@ -120,7 +122,9 @@ EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行
   "cache_edits": [                           // 内联删除（先删后答）
     {"type": "delete", "cache_reference": "toolu_000"}
   ],
-  "window_blocks": 0                         // W 窗口旋钮
+  "window_blocks": 0,                        // W 窗口旋钮
+  "tombstone": true                          // 墓碑删除：段原位替换为
+                                             // 服务端标记文本（防残影幻觉）
 }
 ```
 
@@ -128,11 +132,14 @@ EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行
 1. `cache_labels[].content` 必须在渲染后的 prompt 里**逐字出现**（标签恰为
    消息末段时尾随空白由服务端 rstrip 兜底；建议标签后接说明文字）；
 2. 删除后客户端重发的 messages 应是**去掉已删段后**的形态（与压缩链
-   逐字对齐，前缀才能命中）；
+   逐字对齐，前缀才能命中）；**墓碑删除（`"tombstone": true`）时改为
+   将被删 tool_result 内容替换为回执下发的 `tombstone_text` 精确文本**
+   （替换链对齐；标记模板以 `\n` 结尾保证 token 边界安全，勿自行截尾）；
 3. `cache_reference` 全局单次使用：未声明→404、已删→409；批内重复/跨链
    混删→400；
 4. `window_blocks`：0=纯 AMORTIZE（毫秒级删除、零重算、保留残影）；
-   ≥后缀块数=EXACT（真遗忘）；
+   ≥后缀块数=EXACT（真遗忘）；**墓碑与 W 窗口组合暂不支持**（W 优先，
+   请求降级纯删除）；
 5. `stream=true` **已支持**（SSE，`chat.completion.chunk`）：校验/内联
    删除/标签定位全部在流开始前完成（错误仍以标准 4xx JSON 返回）；流中
    仅发增量；usage 尾帧**始终**下发（`choices:[]` + 扩展字段
@@ -142,13 +149,15 @@ EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行
 
 响应在标准字段之外附加：`usage.cached_tokens / recomputed_tokens /
 cache_deleted_input_tokens`、`deleted[]`（手术回执：tokens/surgery_ms/
-blocks_injected）、`cache_labels_registered`。
+blocks_injected；墓碑删除时另有 `tombstone_text`/`marker_tokens`）、
+`cache_labels_registered`。
 
 专属端点：
 
 | 端点 | 用途 |
 |---|---|
-| `POST /v1/cache_edits` `{"edits":[...], "window_blocks":0}` | 独立批量删除（原子） |
+| `POST /v1/cache_edits` `{"edits":[...], "window_blocks":0, "tombstone":true}` | 独立批量删除（原子；tombstone 可选） |
+| `POST /v1/cache_edits/flush` `{"session_id":...}` | 强制执行懒删除 pending 队列 |
 | `GET /v1/cache/inspect` | 链账本 + 引擎块级审计 |
 | `POST /v1/cache/verify` `{"text":"hi","max_tokens":64}` | 自包含 A/B 命中验证（debug） |
 | `GET /v1/cache/edit/health` | 健康检查 |
@@ -169,17 +178,28 @@ blocks_injected）、`cache_labels_registered`。
 
 ## 测试体系
 
-### 冒烟（9 项，~8 分钟）
+### 冒烟（10 项，~8 分钟）
 
 ```bash
-python3 test_serve_mode.py     # 期望：SUMMARY: 9 PASS / 0 FAIL
+python3 test_serve_mode.py     # 期望：SUMMARY: 10 PASS / 0 FAIL
 ```
 
-实测（2026-09-19，图模式 32K）：原生透传 ✓；打标二轮命中 4608/5625；
-内联删除 3020 tok（手术 190.9ms）后命中压缩链 ✓；409/inspect ✓；
-verify A 1536 vs B 0 ✓。
+实测（2026-09-22，图模式 32K）：原生透传 ✓；打标二轮命中 4608/5625；
+内联删除 3020 tok（手术 212ms）后命中压缩链 ✓；409/inspect ✓；
+verify A 1536 vs B 0 ✓；**墓碑删除（T6）：回执
+`[tool_result toolu_c 已删除，数据不可用]\n` → 替换重发命中 1536/2465 ✓**
+（token 边界对齐实锚——模板尾 `\n` 防 `"]["` BPE 合并，探针 P2 实测）。
 
-### 真实 agent 流模拟（27 用例，docs/AGENT-TEST.md）
+### 本地单元（无 NPU，秒级）
+
+```bash
+python3 test_tombstone_unit.py   # 期望：UNIT: 9 PASS / 0 FAIL
+```
+
+替换映射（L=0 回归/净平移不变量 delta=src−p/游走一致性）、双份
+shift_span 对拍、墓碑 pending 净平移 + WAL 重放。
+
+### 真实 agent 流模拟（29 用例，docs/AGENT-TEST.md）
 
 ```bash
 bash run_agent_flow_test.sh    # 期望：AGENT_FLOW_TEST_RESULT: PASS
@@ -240,15 +260,29 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 - **删除性能**（同删除双策略，standalone 路径实测）：AMORTIZE 删除
   **287ms** vs EXACT 331ms（10.8K 会话删 3311 tok）；下轮命中收敛
   6144/6144；手术为纯数据搬运（无前向 FLOPs）。
-- **serve 模式**（`test_serve_mode.py` / `test_agent_flow.py`）：9/9 与
-  27/27 全过（见上）。
+- **墓碑删除**（2026-09-22，图模式，`cache-edit-tombstone`）：冒烟 12/12
+  （替换重发命中 1536/2465，token 边界对齐实锚）；agent flow T1/T2
+  （替换重发命中 **19968/20027 = 99.7%**，保留段三数字全对，defer/flush
+  墓碑路径同命中）；**10 洞块多段墓碑**（example3 删 10 段）命中
+  **23040/23967 = 96.1%**、inspect 链 15/15 整块连续（多洞块命中链路
+  探针 P1 通过）；删除墙钟 14.93s（含 10 次洞块 mini-prefill，~1.5s/段，
+  KVCache 操作 3.6s）。
+- **serve 模式**（`test_serve_mode.py` / `test_agent_flow.py`）：10/10 与
+  29/29 全过（见上）。
 
 ---
 
 ## 语义边界（重要）
 
 - **AMORTIZE（W=0）**：模型仍"记得"被删内容（GDN 状态残影 + 后缀 V 携带
-  被删段影响）。适合"删正确内容腾窗口"，不适合"遗忘错误内容"。
+  被删段影响）。适合"删正确内容腾窗口"，不适合"遗忘错误内容"。**当问题
+  的答案数据在被删段里时，残影会把"数据缺失"放大成自信幻觉**（T3-Bench
+  实测 21 题中 5 题）。
+- **墓碑（tombstone）**：删除段原位替换为显式标记（替换语义手术：净平移
+  旋转 + 洞块 mini-prefill 精确重算，mamba 深快照照旧=AMORTIZE+T 档）。
+  模型明确看到"此处曾有数据、现已不可用"→ 把幻觉**转换为诚实失败/回查**
+  （标记不恢复数据——成功判据是 verdict 从 hallucinate 变 honest/lookup，
+  不是变 correct；需保答对请用摘要式替换，协议预留模板可配）。
 - **EXACT（W 覆盖全部后缀块）**：接缝后全部重算，真遗忘。
 - 中间 k 值 = 混合（接缝邻域精确、远处残影）。
 - 打标段必须与已有段不交叉；块大小 1536 token（mamba 对齐模式决定），
@@ -271,6 +305,8 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 | `CACHE_EDIT_IDLE_WAIT` | `0` | `1` = 回退到旧"等引擎空闲再手术"路径 |
 | `CACHE_EDIT_MERGE_SPANS` | `0` | `1` = 一次删除多段时单次手术（接缝收窄为 1）|
 | `CACHE_EDIT_LAZY_DELETE` | `0` | `>0` = 独立端点删除懒累计阈值（token 数）：先入 pending 队列，达阈值/显式 flush/链被立即手术时才合并执行。`0` = 立即删除（默认，语义不变）|
+| `CACHE_EDIT_TOMBSTONE` | `0` | `1` = 墓碑删除全局默认（请求级 `"tombstone"` 字段可覆盖）：删除段原位替换为服务端标记文本（替换语义手术），防数据缺失时 GDN 残影幻觉 |
+| `CACHE_EDIT_TOMBSTONE_TEMPLATE` | `[tool_result {ref} 已删除，数据不可用]\n` | 墓碑模板（`{ref}` → cache_reference；**必须以 `\n` 结尾**保证 token 边界安全，缺失自动补）|
 | `CACHE_EDIT_MAX_SESSIONS` | `32` | 会话数上限（LRU 淘汰最老）|
 | `CACHE_EDIT_MAX_CHAINS` | `4` | 每会话内链 LRU 容量 |
 | `CACHE_EDIT_STATE_DIR` | `/tmp/cache_edit_state` | WAL 持久化目录（API 进程重启重建账本，含懒删除 pending 队列）|
@@ -304,20 +340,28 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 
 正式名 **T3-Bench（Tri-Arm Terminal-state Benchmark）**，规范见
 [docs/T3-BENCH.md](docs/T3-BENCH.md)（含 agent 指令模板）。对「agent 终态
-单轮提问」场景做三臂对比（A 原生全保留 / B 插件删旧段 / C 客户端修剪
-重算），量化性能（TTFT/E2E）、命中/重算（KV 收益）、精度风险（verdict）。
-每臂流程：reset → 注入（性能不计）→ [B: 逐段删除，单独计时] → 提问
-（性能只统计这轮）；问题取轨迹自带的原始用户问题。
+单轮提问」场景做多臂对比（A 原生全保留 / B 插件删旧段 / B2 内联删除 /
+**BN 尾部提示 / BT 原位墓碑** / C 客户端修剪重算），量化性能（TTFT/E2E）、
+命中/重算（KV 收益）、精度风险（verdict）。每臂流程：reset → 注入（性能
+不计）→ [B 系: 逐段删除，单独计时] → 提问（性能只统计这轮）；问题取轨迹
+自带的原始用户问题。
+
+**反幻觉对照臂**（cache-edit-tombstone）：
+
+| 臂 | 语义 | 判读 |
+|---|---|---|
+| `BN` 尾部提示 | 同 B，ask 末条 user 消息追加固定防幻觉提示（零手术改动，提示在新 token 区不影响命中） | 回答"提示词能否压制残影幻觉"这一前提假设 |
+| `BT` 原位墓碑 | 删除带 `"tombstone": true`，ask 按回执 `tombstone_text` 原位替换被删 tool_result | 被删段数据的题从 hallucinate → honest/lookup 即成功（标记不恢复数据） |
 
 ```bash
 # 数据：dataset/ 下放任意多条轨迹（*.json / *.jsonl，多行=逐步快照取终态）
 python3 serve_ctl.py start --model /models/Qwen3.6-27B --cards 4,5,6,7
 python3 bench_lazy_delete.py --port 8915 --dataset dataset \
-  --out-dir results_t3 --keep-recent 5
+  --out-dir results_t3 --keep-recent 5 --arms B,BN,BT
 python3 visualize_bench.py results_t3
 python3 serve_ctl.py stop
 
-# 产出：results_t3/report.html（指标卡片+逐条三臂对照）· report.json ·
+# 产出：results_t3/report.html（指标卡片+逐条多臂对照）· report.json ·
 #       requests.jsonl（逐请求原始记录）
 ```
 

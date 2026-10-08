@@ -17,25 +17,44 @@ import json
 from . import compat
 
 
-def _compact_map(orig_len, spans):
-    """非重叠 span [A,B) → (src_of[p], delta_of[p])，p ∈ 压缩流 C。
+def _compact_map(orig_len, edits):
+    """非重叠 edits [(A, B, marker_ids)] → (src_of[p], delta_of[p])，p ∈ 替换流 C'。
 
-    src_of[p] = C 第 p 个 token 在原流的位置；delta_of[p] = 该位置之前
-    已删除的 token 总数（= 该行需旋转的 R(-Δ) 量；前缀行 delta=0）。
+    marker_ids 为空/None 即纯删除（与旧实现逐位一致）。src_of[p] = C'
+    第 p 个 token 在原流的位置（marker 位置 = None）；delta_of[p] = 该行
+    需旋转的净平移量 = 源位置前的累计删除 − 累计插入（前缀行 0，marker
+    行 0 且永不注入）。旋转闭包 R(−(Δ−L)) 与多 span 复合同理（数学
+    文档 §1 推论：群元素乘法可交换，插入只改变每行的净平移量）。
     """
-    is_del = [False] * orig_len
-    for A, B in spans:
-        for i in range(A, B):
-            is_del[i] = True
+    edits = sorted((a, b, tuple(m or ())) for a, b, m in edits)
     src_of, delta_of = [], []
-    cumdel = 0
-    for i in range(orig_len):
-        if is_del[i]:
-            cumdel += 1
-        else:
+    i, cumdel, cumins = 0, 0, 0
+    for A, B, marker in edits:
+        while i < A:                      # 保留区 [i, A)：源行 + 净平移
             src_of.append(i)
-            delta_of.append(cumdel)
+            delta_of.append(cumdel - cumins)
+            i += 1
+        cumdel += B - i                   # [A, B) 全部删除
+        i = B
+        src_of.extend([None] * len(marker))   # marker 行：无源、不旋转
+        delta_of.extend([0] * len(marker))
+        cumins += len(marker)
+    while i < orig_len:
+        src_of.append(i)
+        delta_of.append(cumdel - cumins)
+        i += 1
     return src_of, delta_of
+
+
+def _build_compact(orig_ids, edits):
+    """edits [(A, B, marker_ids)] → 替换流 C'（与 _compact_map 的游走一致）。"""
+    out, pos = [], 0
+    for A, B, marker in edits:
+        out.extend(orig_ids[pos:A])
+        out.extend(marker or ())
+        pos = B
+    out.extend(orig_ids[pos:])
+    return out
 
 
 class SurgeryPlanner:
@@ -70,36 +89,62 @@ class SurgeryPlanner:
         return blk[0] if blk else None
 
     # ---------------- 手术 ----------------
-    def delete_span(self, orig_ids, A, B, skip_blocks=0):
-        """删除 orig_ids[A:B]（单段）。返回回执。兼容入口。"""
-        return self._do_surgery(orig_ids, [(A, B)], skip_blocks)
+    def delete_span(self, orig_ids, A, B, skip_blocks=0, marker_ids=None):
+        """删除 orig_ids[A:B]（单段）；marker_ids 非空时原位替换为墓碑
+        标记 token（替换语义，净平移旋转）。返回回执。兼容入口。"""
+        return self._do_surgery(orig_ids, [(A, B)], skip_blocks,
+                                [marker_ids] if marker_ids is not None
+                                else None)
 
-    def delete_spans(self, orig_ids, spans, skip_blocks=0):
+    def delete_spans(self, orig_ids, spans, skip_blocks=0, markers=None):
         """一次手术删除多个不重叠 span（[(A,B),...]），接缝注入数收窄为 1。
+        markers 与 spans 一一对应（None = 该段纯删除）。
 
-        旋转按复合 R(−ΣΔ) 逐行分解（每行带累计删除量 delta，前缀行 delta=0
-        恒等），与逐段手术数学等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))）。返回回执
-        （含 compact_ids + spans）。
+        旋转按每行净平移 R(−(Δ−L)) 分解（前缀行 0 恒等，marker 行不注入），
+        与逐段手术数学等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))；插入只改净平移量）。
+        返回回执（含 compact_ids + spans + hole_blocks）。
         """
-        return self._do_surgery(orig_ids, [tuple(s) for s in spans],
-                                skip_blocks)
+        return self._do_surgery(
+            orig_ids, [tuple(s) for s in spans], skip_blocks, markers)
 
-    def _do_surgery(self, orig_ids, spans, skip_blocks=0):
-        """核心手术：删除 spans 后压缩流 C，行级计划 + mamba 残影 + 注册。
+    def _do_surgery(self, orig_ids, spans, skip_blocks=0, markers=None):
+        """核心手术：删除/替换 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
 
         orig_ids 须已完整入前缀缓存。skip_blocks=k（W 窗口旋钮）：跳过注入
         接缝后的前 k 个块（后续请求自然重算）；k=0 纯 AMORTIZE。
+        markers：每段的墓碑 token 序列（None=纯删除）。含 marker 的块为
+        **洞块**（新内容无源可拷）——跳过注入，回执 hole_blocks 交由
+        serving 侧 mini-prefill 精确重算（复用 W 窗口机制）。
         """
         bs = self.bs
         spans = sorted(spans)
         for A, B in spans:
             assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
-        src_of, delta_of = _compact_map(len(orig_ids), spans)
-        C = [orig_ids[i] for i in src_of]
-        total_delta = len(orig_ids) - len(C)
+        markers = list(markers) if markers else [None] * len(spans)
+        if len(markers) != len(spans):
+            raise ValueError("markers/spans length mismatch")
+        edits = []
+        for (A, B), m in sorted(zip(spans, markers), key=lambda p: p[0]):
+            edits.append((A, B, [int(x) for x in m] if m else []))
+        src_of, delta_of = _compact_map(len(orig_ids), edits)
+        C = _build_compact(orig_ids, edits)
+        assert len(C) == len(src_of)
+        deleted_tokens = sum(B - A for A, B, _ in edits)
+        marker_tokens = sum(len(mk) for _, _, mk in edits)
         h_orig = self.chain_hashes(orig_ids)
         h_C = self.chain_hashes(C)
         F_orig, F_C = len(h_orig), len(h_C)
+
+        def _blk_cached(j):
+            return self.bp.cached_block_hash_to_block.get_one_block(
+                self._mkkey(h_C[j], self.fa_group_id)) is not None
+
+        # 洞块：块内含 marker token（新内容）→ 不可行级注入，需 mini-prefill
+        hole_js = set()
+        for j in range(F_C):
+            lo, hi = j * bs, min((j + 1) * bs, len(C))
+            if any(src_of[p] is None for p in range(lo, hi)):
+                hole_js.add(j)
 
         # 源块定位（full-attn 组）：止于连续可用前缀。缺失的块（录制回复
         # 尾区未入缓存 / LRU 逐出）不硬性报错——手术注入深度自动受限
@@ -116,16 +161,17 @@ class SurgeryPlanner:
             raise RuntimeError(
                 "original chain fully evicted; nothing to operate on")
 
-        # ---- C 的注入块（full-attn）----
+        # ---- C' 的注入块（full-attn）----
         # 已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复用：只注入
         # 缺失块，既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
         copies, reg, new_blocks = [], [], []
         injected_j = []
-        start_j = spans[0][0] // bs
+        start_j = edits[0][0] // bs
         for j in range(start_j + skip_blocks, F_C):
-            key = self._mkkey(h_C[j], self.fa_group_id)
-            if self.bp.cached_block_hash_to_block.get_one_block(key) is not None:
-                continue  # 已缓存 → 复用，无需注入
+            if _blk_cached(j):
+                continue  # 已缓存 → 复用（含幂等墓碑的洞块），无需注入
+            if j in hole_js:
+                continue  # 洞块 → 跳过注入，继续评估更深块（mini-prefill 重算）
             src_abs, dst_rows, deltas = [], [], []
             ok = True
             for p in range(j * bs, (j + 1) * bs):
@@ -144,16 +190,24 @@ class SurgeryPlanner:
                            "dst_rows": dst_rows,
                            "deltas": deltas})
             new_blocks.append(blk)
-            reg.append((key, blk))
+            reg.append((self._mkkey(h_C[j], self.fa_group_id), blk))
             injected_j.append(j)
 
+        # 待补洞块（未缓存的洞；W 窗口内的洞由 W mini-prefill 顺带覆盖）
+        pending_holes = sorted(
+            j for j in hole_js
+            if j >= start_j + skip_blocks and not _blk_cached(j))
+
         # ---- mamba 状态注入（残影：复用最深可用快照）----
-        # hybrid 前缀命中被 mamba 门控：C 链上若无任何 mamba 状态则下一请求
+        # hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一请求
         # 零命中。已缓存快照复用，这里只注入缺失的。
         if injected_j:
-            j_deep = max(injected_j)      # C 侧最深注入块
+            j_deep = max(injected_j)      # C' 侧最深注入块（必非洞块）
         elif skip_blocks == 0 and F_C > 0:
-            j_deep = F_C - 1              # 纯前缀场景兜底：C 链最深整块
+            # 纯前缀兜底：C' 链最深整块；墓碑场景避开洞块（洞块将由
+            # mini-prefill 的请求结束注册自行落快照，预注册会同键冲突）
+            j_deep = next((j for j in range(F_C - 1, -1, -1)
+                           if j not in hole_js), None)
         else:
             j_deep = None                 # W 窗口：mini-prefill 重算并自行注册
         mamba_specs = []
@@ -183,8 +237,9 @@ class SurgeryPlanner:
         # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
         if not copies and not mamba_specs:
             self.bp.free_blocks(new_blocks)
+            depth = self._chain_depth(h_C, F_C)
             return {
-                "cache_deleted_input_tokens": total_delta,
+                "cache_deleted_input_tokens": deleted_tokens,
                 "orig_len": len(orig_ids),
                 "compact_len": len(C),
                 "src_blocks_available": avail,
@@ -194,14 +249,16 @@ class SurgeryPlanner:
                 "verify": None,
                 "compact_ids": C,
                 "spans": spans,
-                "already_cached": True,
+                "already_cached": not pending_holes,
                 "compact_full_blocks": F_C,
-                "cached_full_blocks": F_C,
+                "cached_full_blocks": depth,
+                "hole_blocks": pending_holes,
+                "marker_tokens": marker_tokens,
             }
 
         # ---- worker 张量手术（4 rank）----
         # 注意：物理块号 ≠ 链上第 k 块（分配顺序决定），必须传映射表
-        spec = {"delta": total_delta,
+        spec = {"delta": len(orig_ids) - len(C),
                 "block_size": bs,
                 "src_blocks": src_block_ids,
                 "full_attn": {"layer_indices": self.fa_layers,
@@ -226,18 +283,12 @@ class SurgeryPlanner:
 
         # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
         # 手术只能从源链完整块取行，压缩链末块若需源链部分块区域则放弃注入
-        # （深度 < F_C）。独立端点删除后无重发兜底，API 侧据此触发补算，
-        # 否则连续删除时 avail 逐轮缩水（级联）直至 409。
-        depth = 0
-        for j in range(F_C):
-            if self.bp.cached_block_hash_to_block.get_one_block(
-                    self._mkkey(h_C[j], self.fa_group_id)) is not None:
-                depth += 1
-            else:
-                break
+        # （深度 < F_C）。洞块尚未 mini-prefill 时深度止于首个洞块——
+        # serving 侧补洞后此值自然恢复（repair_tail 判定按补洞后口径）。
+        depth = self._chain_depth(h_C, F_C)
 
         return {
-            "cache_deleted_input_tokens": total_delta,
+            "cache_deleted_input_tokens": deleted_tokens,
             "orig_len": len(orig_ids),
             "compact_len": len(C),
             "src_blocks_available": avail,
@@ -249,7 +300,20 @@ class SurgeryPlanner:
             "spans": spans,
             "compact_full_blocks": F_C,
             "cached_full_blocks": depth,
+            "hole_blocks": pending_holes,
+            "marker_tokens": marker_tokens,
         }
+
+    def _chain_depth(self, h_C, F_C):
+        """压缩链前缀实际已缓存的整块数（遇首个缺失即止）。"""
+        depth = 0
+        for j in range(F_C):
+            if self.bp.cached_block_hash_to_block.get_one_block(
+                    self._mkkey(h_C[j], self.fa_group_id)) is not None:
+                depth += 1
+            else:
+                break
+        return depth
 
     # ---------------- 验证辅助 ----------------
     def block_ids_of(self, token_ids):

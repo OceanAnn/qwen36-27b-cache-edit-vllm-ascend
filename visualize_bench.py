@@ -11,10 +11,19 @@ import os
 import re
 import sys
 
-ARMS = ["A", "B", "B2", "C"]
+ARMS = ["A", "B", "B2", "BN", "BT", "C"]
 ARM_NAME = {"A": "A · 原生", "B": "B · cache-edit",
-            "B2": "B2 · 内联删除", "C": "C · 修剪重算"}
-HD_CLS = {"A": "hd-a", "B": "hd-b", "B2": "hd-b2", "C": "hd-c", "O": "hd-o"}
+            "B2": "B2 · 内联删除", "BN": "BN · 尾部提示",
+            "BT": "BT · 原位墓碑", "C": "C · 修剪重算"}
+HD_CLS = {"A": "hd-a", "B": "hd-b", "B2": "hd-b2", "BN": "hd-bn",
+          "BT": "hd-bt", "C": "hd-c", "O": "hd-o"}
+
+
+def present_arms(rep):
+    """报告中实际在场的臂（顺序按 ARMS）——旧报告无 BN/BT 时不显示空列。"""
+    have = {a for t in rep.get("trajectories", [])
+            for a in (t.get("arms") or {})}
+    return [a for a in ARMS if a in have] or ARMS
 
 
 def strip_think(text):
@@ -91,7 +100,8 @@ def arm_perf_line(d):
 def overview_html(rep):
     ov = rep.get("overall", {})
     trajs = rep["trajectories"]
-    n_ok = sum(1 for t in trajs for a in ARMS
+    disp = present_arms(rep)
+    n_ok = sum(1 for t in trajs for a in disp
                if (t.get("arms", {}).get(a) or {}).get("ask"))
     cards = []
 
@@ -100,13 +110,14 @@ def overview_html(rep):
                      f'<div class="k">{k}</div></div>')
 
     card(len(trajs), "轨迹文件")
-    card(f"{n_ok}/{len(trajs) * 3}", "三臂成功")
-    for a in ARMS:
+    card(f"{n_ok}/{len(trajs) * len(disp)}", f"{len(disp)} 臂成功")
+    for a in disp:
         card(pct((ov.get(a) or {}).get("hit_rate")),
              f"{ARM_NAME[a].split(' · ')[0]} 提问命中")
     for a in ("B", "C"):
-        card(fmt_tok((ov.get(a) or {}).get("recomputed_mean")),
-             f"{ARM_NAME[a].split(' · ')[0]} 重算 tok 均值")
+        if a in disp:
+            card(fmt_tok((ov.get(a) or {}).get("recomputed_mean")),
+                 f"{ARM_NAME[a].split(' · ')[0]} 重算 tok 均值")
     b_r = (ov.get("B") or {}).get("recomputed_mean")
     c_r = (ov.get("C") or {}).get("recomputed_mean")
     if b_r is not None and c_r is not None:
@@ -118,11 +129,11 @@ def overview_html(rep):
              "B KVCache 操作耗时均值")
 
     head = ("<tr><th>指标</th>" + "".join(f"<th>{ARM_NAME[a]}</th>"
-                                          for a in ARMS) + "</tr>")
+                                           for a in disp) + "</tr>")
 
     def row(label, key, f=lambda v: "N/A" if v is None else v):
         return ("<tr><td>" + label + "</td>" + "".join(
-            f"<td>{f((ov.get(a) or {}).get(key))}</td>" for a in ARMS)
+            f"<td>{f((ov.get(a) or {}).get(key))}</td>" for a in disp)
             + "</tr>")
 
     rows = "".join([
@@ -171,12 +182,13 @@ def overview_html(rep):
 
 def questions_html(rep):
     rows = []
+    disp = present_arms(rep)
     for i, t in enumerate(rep["trajectories"], 1):
         arms = t.get("arms", {})
-        if not any("ask" in (arms.get(a) or {}) for a in ARMS):
+        if not any("ask" in (arms.get(a) or {}) for a in disp):
             continue
         cells = []
-        for a in ARMS:
+        for a in disp:
             d = arms.get(a)
             if not d or "ask" not in d:
                 cells.append('<td class=muted>—</td>')
@@ -185,7 +197,7 @@ def questions_html(rep):
                 f"<td>{verdict_badge(d.get('verdict'))}<br><small>"
                 f"TTFT {fmt_ms(d['ask'].get('ttft'))} · "
                 f"E2E {d['ask'].get('wall')}s</small></td>")
-        q = next((arms[a].get("question") for a in ARMS
+        q = next((arms[a].get("question") for a in disp
                   if a in arms and arms[a].get("question")), "")
         rows.append(f"<tr><td>{i}</td><td>{esc(t['file'])}</td>"
                     f"<td>{esc(q)}</td>" + "".join(cells) + "</tr>")
@@ -193,7 +205,7 @@ def questions_html(rep):
         return ""
     return ("<h2>问题清单</h2><table><tr><th>#</th><th>轨迹</th>"
             "<th>原始用户问题（模型作答对象）</th>"
-            + "".join(f"<th>{ARM_NAME[a]}</th>" for a in ARMS)
+            + "".join(f"<th>{ARM_NAME[a]}</th>" for a in disp)
             + "</tr>" + "".join(rows) + "</table>")
 
 
@@ -341,7 +353,8 @@ gap:10px;margin-top:10px}}
 .ans .box{{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}}
 .ans .hd{{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}}
 .hd-a{{background:#5b7c99}}.hd-b{{background:#2e9e5b}}.hd-c{{background:#b0653a}}
-.hd-b2{{background:#0e7490}}.hd-o{{background:#7c5cbf}}
+.hd-b2{{background:#0e7490}}.hd-bn{{background:#8a6d1a}}.hd-bt{{background:#9d3b6b}}
+.hd-o{{background:#7c5cbf}}
 .ans pre{{margin:0;padding:12px;max-height:340px;overflow:auto;
 font-size:12.5px;white-space:pre-wrap;word-break:break-word}}
 .meta{{font-size:12.5px;color:#555;margin:4px 0;padding:6px 12px 0}}

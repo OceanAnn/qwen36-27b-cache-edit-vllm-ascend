@@ -152,6 +152,36 @@ R(−Δ₁)·R(−Δ₂) 数学成立；每段独立回执。
 `C[: (⌈A/bs⌉+k)·bs]` 做一次 mini-prefill 精确重算，fresh KV 按链哈希
 自动注册（引擎自带机制）。
 
+### 5.1 墓碑替换手术（tombstone，cache-edit-tombstone）
+
+删除语义推广为**替换**：C' = `ids[:A] + marker + ids[B:]`（marker =
+服务端模板标记 token，默认 `[tool_result {ref} 已删除，数据不可用]\n`）。
+
+- **净平移旋转**：后缀行（源位置 sp、新位置 p）的校准量为
+  R(p−sp) = R(−(累计删除 − 累计插入))——`_compact_map` 推广为
+  edits `[(A, B, marker_ids)]` 映射（L=0 纯删除与旧实现逐位一致），
+  worker 侧逐行 delta 机制**零改动**消费。
+- **洞块（hole block）**：块内含 marker token（新内容无源可拷）→ 跳过
+  注入、`continue` 评估更深块（源可用性截断的 `break` 语义保留）；
+  同块多标记天然合并；已缓存块复用检查对 C' 照常（幂等墓碑）。
+- **洞块补算**：手术后按洞块升序逐个 `_mini_prefill(C'[: (m+1)·bs])`
+  ——终点即洞块边界，引擎在请求结束自动注册该边界 mamba 快照，为更深的
+  注入块提供命中锚（与 W 窗口补算同构）。实测（example3 删 10 段）：
+  命中 23040/23967（96.1%），inspect 链 15/15 整块连续。
+- **mamba 深快照照旧**（AMORTIZE+T 档）：注入路径 `j_deep` 逻辑不变
+  （ghost 源 = 原链最深可用快照）；纯前缀兜底避开洞块（洞块由
+  mini-prefill 的请求结束注册自行落快照，预注册会同键冲突）。
+- **坐标系统**：标签/pending 平移推广为净平移
+  `new = old − Σ(删前累计) + Σ(插前累计)`（每段贡献 (B−A)−L）；
+  `serving._shift_span` 与 `session_state.shift_span` 双份实现同步
+  （随机对拍单测守护）。
+- **token 边界安全（探针 P2 实测）**：标记模板必须以 `\n` 结尾——无尾
+  `\n` 时标记 `]` 与后继 `[` 在客户端重渲染中 BPE 合并成单 token
+  `"]["`，与手术拼接的独立编码错位 → 替换链零命中；尾 `\n` 复现被删段
+  自身尾随换行的 junction 形状（合并安全），`_tombstone_markers` 对
+  自定义模板自动补齐。协议契约：回执 `deleted[].tombstone_text` 为
+  客户端替换重发的**精确**文本（单一事实源）。
+
 ## 6. 接口契约
 
 （完整 curl 示例见 [../README.md](../README.md)）

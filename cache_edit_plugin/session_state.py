@@ -30,17 +30,21 @@ _REF_TTL = float(os.environ.get("CACHE_EDIT_REF_TTL", "86400.0"))
 _STATE_DIR = os.environ.get("CACHE_EDIT_STATE_DIR", "/tmp/cache_edit_state")
 
 
-def shift_span(a, b, spans):
-    """删除 spans（升序 [(A,B),...]）后，span (a,b) 的新坐标。
+def shift_span(a, b, edits):
+    """删除/替换 edits 后 span (a,b) 的新坐标（替换感知）。
 
-    完全落入被删段或跨删除边界 → None（作废）；否则按 a 之前累计删除量
-    左移。serving 侧同名函数与此保持同构（懒删除平移用）。
+    edits = [(A, B, L), ...]（升序；L = 该缝插入的 marker token 数，可为 0，
+    兼容旧 2 元组 (A,B) 视为 L=0 纯删除）。完全落入被删段或跨删除边界 →
+    None（作废）；否则按 a 之前的净平移左移（净平移 = 累计删除 − 累计插入）。
+    纯删除 L=0 与旧实现逐位一致。serving 侧同名函数与此保持同构
+    （懒删除平移用）。
     """
-    for A, B in spans:
+    eds = [(ed[0], ed[1], ed[2] if len(ed) > 2 else 0) for ed in edits]
+    for A, B, L in eds:
         if a < B and b > A:
             return None
-    before = sum(B - A for A, B in spans if B <= a)
-    return (a - before, b - before)
+    shift = sum((B - A) - L for A, B, L in eds if B <= a)
+    return (a - shift, b - shift)
 
 
 class SessionRegistry:
@@ -276,9 +280,10 @@ class SessionRegistry:
                 return ch
         return None
 
-    def shift_pending(self, sid, chain_ts, spans):
-        """链 chain_ts 被立即手术删除 spans 后，平移该链上的 pending 坐标。
+    def shift_pending(self, sid, chain_ts, edits):
+        """链 chain_ts 被立即手术删除/替换 edits 后，平移该链上的 pending 坐标。
 
+        edits = [(A, B, L), ...]（L = 该缝 marker token 数；纯删除 L=0）。
         pending 项落入被删区间 → 移除（目标内容已随手术删除）；跨链的
         pending 不受影响。返回 (保留数, 移除数)。
         """
@@ -290,7 +295,7 @@ class SessionRegistry:
             if p.get("chain_ts") != chain_ts:
                 kept.append(p)
                 continue
-            ns = shift_span(p["A"], p["B"], spans)
+            ns = shift_span(p["A"], p["B"], edits)
             if ns is None:
                 removed += 1
             else:
