@@ -58,6 +58,19 @@ _TOMBSTONE_TEMPLATE = os.environ.get(
     "CACHE_EDIT_TOMBSTONE_TEMPLATE",
     "[tool_result {ref} 已删除，数据不可用]\n")
 
+# 摘要墓碑（三层设计，cache-edit-tombstone-summary）：edit 可选携带
+# "summary"（应用层/agent 在删除时提供的要点文本）——有摘要的 ref 用三层
+# 模板包装：①摘要=合法出处 ②边界=其余明细不可用 ③出口=需要时重调用。
+# 应用层只传裸摘要，边界/出口文本由服务端模板控制（prompt 形状治理）。
+# 双占位符 {ref}/{summary}；尾 \n 同样自动补；无 summary 回退默认模板
+# （完全向后兼容）。_SUMMARY_MAX 为摘要长度上限（防滥用，超限 400）。
+_TOMBSTONE_SUMMARY_TEMPLATE = os.environ.get(
+    "CACHE_EDIT_TOMBSTONE_SUMMARY_TEMPLATE",
+    "[tool_result {ref} 已删除 | 摘要: {summary}] 以上为该查询结果删除时"
+    "保留的要点；其余明细字段已不可用。如回答需要摘要之外的数据，请重新"
+    "调用上方对应的 tool_call 获取最新结果，不要凭印象推断。\n")
+_SUMMARY_MAX = int(os.environ.get("CACHE_EDIT_SUMMARY_MAX", "500"))
+
 # ---------------- API 进程侧状态 ----------------
 _TOKENIZER = None
 _REGISTRY = SessionRegistry()   # 会话键控链注册表（含 WAL 持久化，见 session_state）
@@ -126,17 +139,26 @@ def _register_chain(sid, ids, labels):
 
 
 # ---------------- 删除执行（chat 内联与独立端点共用） ----------------
-def _tombstone_markers(refs):
+def _tombstone_markers(refs, summaries=None):
     """服务端模板生成墓碑：{ref: (text, token_ids)}。
 
     文本经回执下发给客户端逐字替换（对齐契约单一事实源）；token 序列
     随 ZMQ op 下发 EngineCore 做替换手术。模板含 ref id 保证多标记唯一。
-    尾部 \n 为 token 边界安全硬约束（自定义模板缺失时自动补）。
+    尾部 \\n 为 token 边界安全硬约束（自定义模板缺失时自动补）。
+    summaries：{ref: 摘要文本}（三层摘要墓碑）——有摘要的 ref 用
+    _TOMBSTONE_SUMMARY_TEMPLATE 包装（合法出处+边界+重调用出口），
+    截断至 _SUMMARY_MAX；无摘要的 ref 回退默认模板（可混用）。
     """
     tok = _get_tokenizer()
+    summ = summaries or {}
     out = {}
     for r in refs:
-        text = _TOMBSTONE_TEMPLATE.replace("{ref}", str(r))
+        s = summ.get(r)
+        if s:
+            text = _TOMBSTONE_SUMMARY_TEMPLATE.replace(
+                "{ref}", str(r)).replace("{summary}", str(s).strip())
+        else:
+            text = _TOMBSTONE_TEMPLATE.replace("{ref}", str(r))
         if not text.endswith("\n"):
             text += "\n"
         out[r] = (text, tok.encode(text, add_special_tokens=False))
@@ -182,6 +204,16 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     refs = [e["cache_reference"] for e in edits]
     if len(set(refs)) != len(refs):
         raise ValueError("duplicate cache_reference in edits")
+    # 摘要墓碑：edit 可选携带 "summary"（应用层在删除时提供的要点）。
+    # 校验：非空 str、不超 _SUMMARY_MAX（超限 400，防滥用）。
+    summaries = {e["cache_reference"]: e["summary"]
+                 for e in edits if e.get("summary") is not None}
+    for r, s in summaries.items():
+        if not isinstance(s, str) or not s.strip():
+            raise ValueError(f"summary for {r!r} must be non-empty str")
+        if len(s) > _SUMMARY_MAX:
+            raise ValueError(f"summary for {r!r} exceeds {_SUMMARY_MAX} "
+                             f"chars (got {len(s)})")
     # 原子 resolve+占用：并发重复删除的后来者在此即失败（409），
     # 不会双双进入手术（引擎幂等会放行两次 → 双 200 契约违例）
     try:
@@ -197,7 +229,7 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
 
     if tombstone and window_blocks != 0:
         tombstone = False  # W 窗口优先，降级纯删除（组合留作后续 knob）
-    markers = _tombstone_markers(refs) if tombstone else {}
+    markers = _tombstone_markers(refs, summaries) if tombstone else {}
 
     chains = _REGISTRY.chains(sid)
     ci = next(iter(resolved.values()))[0]

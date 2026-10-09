@@ -9,6 +9,8 @@
   B2 内联   ：一个请求先删后答（手术计入 TTFT）
   BN 尾部提示：同 B，ask 末条消息追加防残影幻觉提示（零手术改动）
   BT 原位墓碑：删除段替换为服务端标记文本（替换语义手术，替换重发命中）
+  BS 摘要墓碑：BT + edit 携带 summary（三层：合法出处+边界+重调用出口；
+               验证期摘要点 seg_summary——手工表优先，生产由 agent 提供）
   C 重算    ：不走插件删除，客户端修剪后消息直接提问（与缓存分叉重算）
 
 每臂流程：准备（全量入缓存，模拟 agent 历史）→ [B: 删除] → 提问。
@@ -223,12 +225,16 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1, edits=None,
     return _summary(time.time() - t0)
 
 
-def delete_req(sid, ref, tombstone=False):
+def delete_req(sid, ref, tombstone=False, summary=None):
     body = {"session_id": sid,
             "edits": [{"type": "delete", "cache_reference": ref}],
             "defer": False}
     if tombstone:
-        body["tombstone"] = True  # BT 臂：原位墓碑替换（回执带标记文本）
+        body["tombstone"] = True  # BT/BS 臂：原位墓碑替换（回执带标记文本）
+    if summary is not None:
+        # BS 臂（三层摘要墓碑）：应用层提供的段要点（验证期由
+        # seg_summary 生成——手工表优先，启发式兜底）
+        body["edits"][0]["summary"] = summary
     t0 = time.time()
     st, r = call("/v1/cache_edits", body)
     return {"st": st, "wall": round(time.time() - t0, 4), "resp": r}
@@ -426,6 +432,55 @@ def seg_text(record, tid):
     return ""
 
 
+# ---------------- BS 臂（三层摘要墓碑）段摘要 ----------------
+# 正式形态：应用层（agent）在删除时提供要点。bench 验证期用手工表
+# （已知轨迹的确定性摘要，覆盖"问题所需数据在被删段"的最强场景）+
+# 启发式兜底（未知轨迹：抽取查询名/结构化计数字段）。
+SEG_SUMMARIES = {
+    # dataset/example4.jsonl（13 段删 8 的被删段，tid → 要点）
+    "func_1789350074699_5563": "工具查询返回空结果",
+    "func_1789350085739_2235": (
+        "基于角色查询用户列表(VIP)：共22个VIP用户，可见10个：perftest、"
+        "mac1、haca002、radius097、radius095、radius098、radius096、"
+        "DailyUser441、DailyUser442、user18977"),
+    "func_1789350116234_4872": "工具查询返回空结果",
+    "func_1789350135974_4502": "查询指定用户认证记录：无认证失败记录（空结论）",
+    "func_1789350136677_7570": "查询指定用户认证记录：无认证失败记录（空结论）",
+    "func_1789350138008_3697": (
+        "查询haca002认证失败记录：共109条（可见10条），失败原因均为密码"
+        "错误，最近失败时间2026-09-13 20:17"),
+    "func_1789350138790_1035": "查询指定用户认证记录：无认证失败记录（空结论）",
+    "func_1789350139574_7396": "查询指定用户认证记录：无认证失败记录（空结论）",
+    # dataset/example3.jsonl 删 10 段（多洞验证轨迹）——统一启发式兜底
+}
+
+
+def seg_summary(record, tid):
+    """BS 臂段摘要：手工表优先（确定性），启发式兜底（查询名+计数字段）。
+
+    生产语义对应：agent 删除时自己写的要点（它知道为何查这条数据、
+    对任务意味着什么——覆盖预测优于任何事后规则）。"""
+    if tid in SEG_SUMMARIES:
+        return SEG_SUMMARIES[tid]
+    txt = seg_text(record, tid)
+    name = ""
+    m = re.search(r'cotName["\\\']?\s*[:：]\s*["\\\']?([^"\\\n,}]{1,24})', txt)
+    if m:
+        name = m.group(1).strip()
+    nums = []
+    for k in ("totalSize", "currentPageSize"):
+        mm = (re.search(k + r"['\\\"]?\s*[:：]\s*['\\\"]?(\d+)", txt))
+        if mm:
+            nums.append(f"{k}={mm.group(1)}")
+    if name or nums:
+        parts = [name or "工具查询"]
+        if nums:
+            parts.append("计数：" + "，".join(nums))
+        parts.append("其余明细已删除")
+        return "（" + "；".join(parts) + "）"
+    return "工具查询结果（内容已删除，明细不可用）"
+
+
 def get_question(record):
     """轨迹自带的原始用户问题（首条 user 消息的 text，与 sw_test 一致）。"""
     msgs = record["request"]["messages"]
@@ -534,20 +589,25 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             barrier.abort()   # 其余各路不再对齐死等
         return
 
-    # 2) B/BN/BT 臂：插件删除旧段（立即，多段合并手术）。
-    #    BN/BT 与 B 删除方式相同——BN 仅 ask 追加尾部提示（新 token 区），
-    #    BT 删除带 tombstone 并按回执文本替换重发（替换链对齐）。
+    # 2) B/BN/BT/BS 臂：插件删除旧段（立即，多段合并手术）。
+    #    BN/BT/BS 与 B 删除方式相同——BN 仅 ask 追加尾部提示（新 token 区），
+    #    BT 删除带 tombstone 并按回执文本替换重发（替换链对齐），
+    #    BS = BT + edit 携带 summary（三层摘要墓碑：合法出处+边界+重调用
+    #    出口，服务端模板包装，回执 tombstone_text 含摘要）。
     del_wall, surgery_ms, deleted_tokens = 0.0, 0.0, 0
     tomb_texts = {}
-    if arm in ("B", "BN", "BT"):
+    if arm in ("B", "BN", "BT", "BS"):
         for t in del_tids:
-            d = delete_req(sid, t, tombstone=(arm == "BT"))
+            d = delete_req(sid, t,
+                           tombstone=(arm in ("BT", "BS")),
+                           summary=(seg_summary(record, t)
+                                    if arm == "BS" else None))
             del_wall += d["wall"]
             rec = d["resp"]
             for x in rec.get("deleted", []):
                 surgery_ms += x.get("surgery_ms", 0)
                 deleted_tokens += x.get("tokens", 0)
-                if arm == "BT" and x.get("tombstone_text"):
+                if arm in ("BT", "BS") and x.get("tombstone_text"):
                     tomb_texts[x["cache_reference"]] = x["tombstone_text"]
             log("delete", traj=tn, arm=arm, ref=t, st=d["st"],
                 wall=d["wall"],
@@ -565,7 +625,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
     # 3) 提问（真实 agent 语义：不重问，请求以末条 tool_result 结尾，
     #    模型直接生成对原始问题的最终回答；A 臂 ask 与 prep 同一 prompt）
     drop = set() if arm == "A" else set(del_tids)
-    tomb = tomb_texts if arm == "BT" else None
+    tomb = tomb_texts if arm in ("BT", "BS") else None
     ask_msgs, ask_labels = build_msgs(record, drop_ids=drop, tombstones=tomb)
     # BN 臂：尾部提示——追加在最后一条 user 消息末尾（生成点最近处，
     # 指令显著性最高；分歧点在 prompt 尾部，仅提示 token 重算）
@@ -664,7 +724,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
               f"(p90 {r['inc_ms_tok_p90']})"
               f" 增量字符={r['inc_ms_char']}ms/字符"
               + (f" 删除={del_wall:.2f}s/KVCache操作{surgery_ms:.0f}ms"
-                 if arm in ("B", "BN", "BT") else "")
+                  if arm in ("B", "BN", "BT", "BS") else "")
               + (f" 删除(内联·计入TTFT)=KVCache操作{sur}ms/{toks}tok"
                  f"/{len(dels)}段"
                  if arm == "B2" else ""), flush=True)
@@ -683,7 +743,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
                              "surgery_ms": round(surgery_ms, 1),
                              "tokens": deleted_tokens,
-                             "mode": ("endpoint" if arm in ("B", "BN", "BT") else "none")}
+                             "mode": ("endpoint" if arm in ("B", "BN", "BT", "BS") else "none")}
         return
 
     g, ttft, cached_m = ask_with_ttft(
@@ -736,7 +796,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
         out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
                          "surgery_ms": round(surgery_ms, 1),
                          "tokens": deleted_tokens,
-                         "mode": ("endpoint" if arm in ("B", "BN", "BT") else "none")}
+                         "mode": ("endpoint" if arm in ("B", "BN", "BT", "BS") else "none")}
     log("ask", traj=tn, arm=arm, st=g["st"], wall=g["wall"], ttft=ttft,
         prompt=prompt, cached=cached, cached_src=cached_src,
         answer=answer[:2000], verdict=verdict)
@@ -829,7 +889,9 @@ def main():
                     help="臂集合（默认 A,B,B2,C；B2=内联删除：一个请求"
                          "先删后答，手术计入 TTFT；BN=B+尾部提示：ask 末条"
                          "消息追加防幻觉提示（零手术改动）；BT=B+原位墓碑："
-                         "删除段替换为服务端标记文本（替换语义手术））")
+                         "删除段替换为服务端标记文本（替换语义手术）；"
+                         "BS=BT+摘要：edit 携带 summary（三层摘要墓碑，"
+                         "验证期摘要由 seg_summary 生成））")
     ap.add_argument("--keep-recent", type=int, default=5)
     ap.add_argument("--gen-tokens", type=int, default=2048)
     ap.add_argument("--concurrency", type=int, default=1,
@@ -883,6 +945,14 @@ def main():
                        "——被删段数据的题从 hallucinate 转 honest/lookup"
                        " 即成功（标记不恢复数据）")}
            if "BT" in arms else {}),
+        **({"bs_note": ("BS 臂（三层摘要墓碑）：删除带 tombstone:true + "
+                       "edit 携带 summary（验证期 seg_summary 生成，生产由"
+                       "agent 提供）；服务端模板包装三层——摘要=合法出处/"
+                       "边界=其余明细不可用/出口=需要时重调用；ask 按回执"
+                       "tombstone_text（含摘要）原位替换；判读口径——摘要"
+                       "内的数值应被正确引用（出处合法），摘要外的字段应"
+                       "触发重查建议而非编造")}
+           if "BS" in arms else {}),
         "conc_note": ("并发语义：N 条不同轨迹（跨会话）并行同臂流程，"
                       "屏障对齐后同时发起提问；A 臂命中在并发下不可"
                       "归因（逐请求与窗口合计口径均被交织污染），不计量"

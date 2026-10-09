@@ -11,12 +11,12 @@ import os
 import re
 import sys
 
-ARMS = ["A", "B", "B2", "BN", "BT", "C"]
+ARMS = ["A", "B", "B2", "BN", "BT", "BS", "C"]
 ARM_NAME = {"A": "A · 原生", "B": "B · cache-edit",
             "B2": "B2 · 内联删除", "BN": "BN · 尾部提示",
-            "BT": "BT · 原位墓碑", "C": "C · 修剪重算"}
+            "BT": "BT · 原位墓碑", "BS": "BS · 摘要墓碑", "C": "C · 修剪重算"}
 HD_CLS = {"A": "hd-a", "B": "hd-b", "B2": "hd-b2", "BN": "hd-bn",
-          "BT": "hd-bt", "C": "hd-c", "O": "hd-o"}
+          "BT": "hd-bt", "BS": "hd-bs", "C": "hd-c", "O": "hd-o"}
 
 
 def present_arms(rep):
@@ -353,9 +353,7 @@ gap:10px;margin-top:10px}}
 .ans .box{{border:1px solid #e3e5ea;border-radius:8px;overflow:hidden}}
 .ans .hd{{padding:6px 12px;font-size:12px;font-weight:600;color:#fff}}
 .hd-a{{background:#5b7c99}}.hd-b{{background:#2e9e5b}}.hd-c{{background:#b0653a}}
-.hd-b2{{background:#0e7490}}.hd-bn{{background:#8a6d1a}}.hd-bt{{background:#9d3b6b}}
-.hd-o{{background:#7c5cbf}}
-.ans pre{{margin:0;padding:12px;max-height:340px;overflow:auto;
+.hd-b2{{background:#0e7490}}.hd-bn{{background:#8a6d1a}}.hd-bt{{background:#9d3b6b}}\n.hd-bs{{background:#166a3a}}\n.hd-o{{background:#7c5cbf}}\n.ans pre{{margin:0;padding:12px;max-height:340px;overflow:auto;
 font-size:12.5px;white-space:pre-wrap;word-break:break-word}}
 .meta{{font-size:12.5px;color:#555;margin:4px 0;padding:6px 12px 0}}
 .qbox{{border:1px solid #d7dce8;border-left:4px solid #4a6cf7;

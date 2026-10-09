@@ -358,6 +358,48 @@ def u6_preflight():
           f"probe_dict={ok9a} probe_list={ok9b}")
 
 
+def u7_summary_markers():
+    """三层摘要墓碑：_tombstone_markers 的 summaries 分支。
+
+    验证：{summary}/{ref} 双占位符替换、尾 \n 硬约束、混用回退（有摘要
+    用摘要模板/无摘要用默认模板）、token 序列与文本一致（stub tokenizer）。
+    """
+    from cache_edit_plugin import serving as sv
+
+    class _FakeTok:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return [0] * len(text)          # 逐字符 stub，仅验证管线
+
+    real_get_tok = sv._get_tokenizer
+    sv._get_tokenizer = lambda model=None: _FakeTok()
+    try:
+        # 1) 摘要模板：双占位符 + 三层文本要素
+        m = sv._tombstone_markers(
+            ["refX"], {"refX": "查询haca002认证失败：共109条，主因密码错误"})
+        t = m["refX"][0]
+        ok1 = ("refX" in t and "109" in t
+               and "摘要" in t and "不可用" in t and "tool_call" in t)
+        ok2 = t.endswith("\n") and len(m["refX"][1]) == len(t)
+        # 2) 混用：一个带摘要一个不带 → 各用各的模板
+        m2 = sv._tombstone_markers(
+            ["a", "b"], {"a": "要点A"})
+        ok3 = ("摘要" in m2["a"][0] and "摘要" not in m2["b"][0]
+               and "已删除" in m2["b"][0])
+        # 3) 无 summaries → 与旧模板逐字一致（向后兼容）
+        m3 = sv._tombstone_markers(["a", "b"])
+        ok4 = all(m3[r][0] == sv._TOMBSTONE_TEMPLATE.replace("{ref}", r)
+                  for r in ("a", "b"))
+        # 4) 摘要首尾空白剥除（strip）后入模板
+        m4 = sv._tombstone_markers(["s"], {"s": "  padded  "})
+        ok5 = "padded" in m4["s"][0] and "  padded  " not in m4["s"][0]
+    finally:
+        sv._get_tokenizer = real_get_tok
+    check("U7 摘要墓碑（双占位符/三层文本/混用回退/兼容旧模板/strip）",
+          all([ok1, ok2, ok3, ok4, ok5]),
+          f"tpl={ok1} tok={ok2} mix={ok3} compat={ok4} strip={ok5}")
+
+
 def main():
     print("== U1 纯删除回归 ==")
     u1_regress_pure_delete()
@@ -371,6 +413,8 @@ def main():
     u5_registry_wal()
     print("== U6 worker 预检 ==")
     u6_preflight()
+    print("== U7 摘要墓碑 ==")
+    u7_summary_markers()
     print(f"\nUNIT: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:
         print("FAILED:", FAIL)
