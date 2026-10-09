@@ -369,14 +369,19 @@ def build_msgs(record, drop_ids=None, tombstones=None):
     drop_ids：被删 tool_result 集合；tombstones：{tid: 墓碑文本}（BT 臂）——
     被删段**原位替换**为回执下发的精确标记文本（含被删段尾随 \\n 的整段
     替换，与手术构造的替换链逐字对齐）。无 tombstones 的 tid 走纯移除
-    （B/BN/C 臂，对齐压缩链）。"""
+    （B/BN/C 臂，对齐压缩链）。
+
+    occurrence 语义（v2，按渲染文本实际出现序）：occurrence = 该段自身
+    位置之前，其完整标签文本在**全文**（含嵌在其他段内的出现）中的出现
+    次数 + 1。覆盖两类形态——① 内容完全相同的重复段（与旧"同内容标签
+    计数"等价）；② 前缀嵌套（短段全文嵌在更早段内：旧计数法不含嵌套
+    出现，全部同内容段 occurrence 整体错位一格、锚进嵌套宿主 → 删除
+    404 / 错靶 → 链与重发分叉）。"""
     drop = set(drop_ids or [])
     tomb = tombstones or {}
     out = [{"role": "system", "content": record["_system"]}]
-    labels = []
     seen_tid = set()   # 同 tool_use_id 多处出现只标第一处
-    seen_txt = {}      # 相同内容 → occurrence 消歧（否则插件都定位到
-                       # 第一处出现，删除时 span 塌缩 → 后续 404）
+    seg_marks = []     # (msg_idx, 段在消息 content 内偏移, txt, tid)
     for m in record["request"]["messages"]:
         if m["role"] == "assistant":
             out.append({"role": "assistant", "content": _serialize_assistant(m)})
@@ -417,14 +422,12 @@ def build_msgs(record, drop_ids=None, tombstones=None):
         if segs:
             segs[-1][0] = segs[-1][0].rstrip()
         if segs:
+            off = 0
             for txt, tid in segs:
                 if tid and tid not in seen_tid:
                     seen_tid.add(tid)
-                    seen_txt[txt] = seen_txt.get(txt, 0) + 1
-                    lb = {"cache_reference": tid, "content": txt}
-                    if seen_txt[txt] > 1:
-                        lb["occurrence"] = seen_txt[txt]
-                    labels.append(lb)
+                    seg_marks.append((len(out), off, txt, tid))
+                off += len(txt)
             out.append({"role": m["role"],
                         "content": "".join(txt for txt, _ in segs)})
         elif dropped_here:
@@ -434,6 +437,26 @@ def build_msgs(record, drop_ids=None, tombstones=None):
             # 保留空壳（content=""）使两序列逐 token 对齐（AMORTIZE
             # 语义：位置保留、内容删除）。
             out.append({"role": m["role"], "content": ""})
+    # ---- occurrence：按全文实际出现序（服务端 _find_occurrence 同为
+    # pos+1 步进，含重叠出现；消息边界用标签不可能匹配的分隔符，与
+    # 渲染文本中模板标记隔断消息等价）----
+    SEP = "\x00"
+    full = SEP.join(m.get("content") or "" for m in out)
+    base, acc = [], 0
+    for m in out:
+        base.append(acc)
+        acc += len(m.get("content") or "") + len(SEP)
+    labels = []
+    for mi, off, txt, tid in seg_marks:
+        own = base[mi] + off
+        cnt, p = 0, full.find(txt)
+        while 0 <= p < own:
+            cnt += 1
+            p = full.find(txt, p + 1)
+        lb = {"cache_reference": tid, "content": txt}
+        if cnt + 1 > 1:
+            lb["occurrence"] = cnt + 1
+        labels.append(lb)
     return out, labels
 
 

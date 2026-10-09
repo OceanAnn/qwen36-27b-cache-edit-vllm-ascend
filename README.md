@@ -318,7 +318,12 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 - **`session_id`**（chat body 与 `/v1/cache_edits` 可选，缺省 `"default"`）：
   按会话隔离链注册表，多会话互不挤占；ref 查找/删除限定会话作用域。
 - **`cache_labels[].occurrence`**（可选，默认 1）：`content` 多次出现时定位
-  第 n 次（消歧重复 tool_result）。
+  第 n 次。**语义（v2）：n = 该段自身位置之前，content 在最终渲染全文
+  （含嵌在其他段内的出现）中的出现次数 + 1**——既覆盖内容完全相同的
+  重复段，也覆盖前缀嵌套（短段全文嵌在更早段内；若不计嵌套出现，
+  同内容段 occurrence 会整体错位一格、锚进嵌套宿主 → 删除 404/错靶
+  → 链与重发分叉）。bench 已内置（build_msgs 按全文出现序计算）；
+  客户端自行打标时必须遵循同一语义（数据筛查可用 tools_prefix_check.py）。
 - **`cache_labels[].content` 消息边界对齐契约**：chat template 会 strip 整条
   消息 content 的首尾空白——**消息首段**的注册 content 须去头部空白、
   **消息末段**须去尾部空白（与渲染文本逐字一致）。否则首段带前导 `\n`
