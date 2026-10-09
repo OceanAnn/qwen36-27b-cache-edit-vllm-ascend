@@ -298,24 +298,27 @@ def traj_html(i, traj):
     h.append(f'<div class="qbox"><div class="qh">原始用户问题'
              f'（历史首条消息，不重发——模型在末条 tool_result 后直接作答）'
              f"</div><pre>{esc(q0)}</pre></div>")
+    # 段摘要模块（与"原始用户问题"同级，独立于任何臂的答案区）：BS 臂
+    # 携带的删除时要点（来自 abstract/<同名>.jsonl，ask 尾部段落的数据源）
+    summ = next((arms[a].get("summaries") for a in avail
+                 if arms[a].get("summaries")), None)
+    if summ:
+        items = "".join(
+            f"<div>· <b>{esc(str(k)[:34])}</b>: {esc(str(v))}</div>"
+            for k, v in summ.items())
+        h.append('<div class="qbox sbox"><div class="qh sh">'
+                 '段摘要（删除时保留的要点 · abstract/&lt;同名&gt;.jsonl，'
+                 'BS 臂 ask 尾部段落的数据源）'
+                 f"</div>{items}</div>")
 
     boxes = []
     for a in avail:
         d = arms[a]
         q = d.get("ask") or {}
-        summ = d.get("summaries")
-        summ_html = ""
-        if summ:
-            items = "".join(
-                f"<div>· <b>{esc(str(k)[:30])}</b>: {esc(str(v))}</div>"
-                for k, v in summ.items())
-            summ_html = ('<div class="meta"><b>段摘要（删除时保留的要点）'
-                         f"</b>{items}</div>")
         boxes.append(
             f'<div class="box"><div class="hd {HD_CLS[a]}">{ARM_NAME[a]}'
             f" · {verdict_badge(d.get('verdict'))}</div>"
             f'<div class="meta">{arm_perf_line(d)}</div>'
-            f"{summ_html}"
             f"<pre>{esc(strip_think(q.get('answer') or ''))}</pre></div>")
     # 原始回答（轨迹真实发生的 response，供对照）
     oa = traj.get("orig_answer")
@@ -368,6 +371,12 @@ font-size:12.5px;white-space:pre-wrap;word-break:break-word}}
 .qbox{{border:1px solid #d7dce8;border-left:4px solid #4a6cf7;
 background:#f4f6fd;border-radius:8px;margin-top:10px;overflow:hidden}}
 .qbox .qh{{padding:5px 12px;font-size:12px;font-weight:600;color:#4a6cf7}}
+.sbox{{border-left-color:#38a169;background:#f4fdf7}}
+.sbox .sh{{color:#276749}}
+.sbox .qh + div{{padding-top:6px}}
+.sbox div{{font-size:12.5px;padding:2px 12px;color:#22543d;
+word-break:break-all}}
+.sbox div:last-child{{padding-bottom:10px}}
 .qbox pre{{margin:0;padding:10px 12px;font-size:13px;white-space:pre-wrap;
 word-break:break-word;background:#fff}}
 .vb{{font-weight:600}} .vb.ok{{color:#16a34a}} .vb.bad{{color:#dc2626}}

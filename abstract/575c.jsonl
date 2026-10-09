@@ -1,0 +1,30 @@
+{"tool_use_id": "func_1789349767150_5010", "summary": "Skill launch: auth-mgr已加载9个工具：Query_Authentication_Records_by_Username、Query_Authentication_Records_by_Client、Query_Authorization_Rules、Query_Authentication_Trend、Query_Admission_Abnormal_Events、Query_Authentication_Rules、Query_Authorization_Results、Query_RADIUS_Authentication_Records_Last7Days、Query_Portal_Authentication_Records_Last7Days。"}
+{"tool_use_id": "func_1789349767906_7216", "summary": "Skill launch: user-mgr已加载10个工具：Query_Online_User_Statistics、Query_User_Information、Assign_User_Role、Remove_User_from_Blacklist、Query_Users_by_Role、Query_User_Blacklist、Query_Top_Users_by_Traffic_or_Duration_Usage、Query_Online_Users、Add_User_to_Blacklist、Query_User_Traffic_And_Online_Duration。"}
+{"tool_use_id": "func_1789349768201_5422", "summary": "工具time-convert-tool已加载，技能time-param-convert启动。"}
+{"tool_use_id": "func_1789349780136_1525", "summary": "工具time-convert-tool执行失败，HTTP 400。错误PARAM_CHECK_TIME_PARAM_MISSING，缺少endTime参数。"}
+{"tool_use_id": "func_1789349782639_5386", "summary": "工具time-convert-tool执行失败，HTTP 400。错误ID：PARAM_CHECK_TIME_PARAM_INVALID_VALUE。原因：endTime参数为空。"}
+{"tool_use_id": "func_1789349784862_6155", "summary": "时间范围：2026-09-11T09:36:27+08:00至2026-09-14T09:36:27+08:00。"}
+{"tool_use_id": "func_1789349788240_8517", "summary": "查询未返回具体认证记录数据。返回结构仅包含字段定义，如站点名称、认证结果、认证时间、用户名、终端IP及MAC地址等，无实际数值或结论。"}
+{"tool_use_id": "func_1789349789112_3340", "summary": "共1211条用户数据，当前页10条。示例用户包括user15098（Default VIP+角色）及user15720等，均位于ROOT\\group015x路径，账号状态0（已启用），永不过期。"}
+{"tool_use_id": "func_1789349822500_7916", "summary": "Skill launch: application-troubleshoot-guide。加载工具：checking_interference_problems, queryDeviceMetricTrend, queryAppList, troubleshoot_user_connection_issues, query_wired_issue_summary, querying_path_info, checking_coverage_problems, query_intent_user_list, querying_path_latency_and_packet_loss_ratio, checking_capacity_problems, query_user_metrics_trend。"}
+{"tool_use_id": "func_1789349831636_9669", "summary": "时间范围：2026-09-14T00:37:14+08:00至2026-09-14T09:37:14+08:00。"}
+{"tool_use_id": "func_1789349842209_5371", "summary": "resultCode:5，errorDes:Successful，errorReson:Sta do not exist，size:0，totalNum:null，userInfos为空，data为空，detailUrl:/eviewwebsite/index.html#path=/wlanexperienceapp/client。"}
+{"tool_use_id": "func_1789349859967_9201", "summary": "状态码200，错误码1，提示“Param invalid”，耗时0，无数据、区域及时间信息。"}
+{"tool_use_id": "func_1789349868697_3504", "summary": "状态码200，错误码1，提示“Param invalid”，耗时0，结果数据为空。"}
+{"tool_use_id": "func_1789349896892_8962", "summary": "Skill launch: endpoint-mgr。加载工具：Query_Non-Cloud_Admission_Devices、Query_Abnormal_Events_of_Clients、Query_Current_Access_Clients、Query_Clients_with_Abnormal_Events、Query_Unauthorized_Clients、Unblock_Client、Deliver_Client_Blocking、Query_Client_Statistics。"}
+{"tool_use_id": "func_1789349914139_8787", "summary": "终端总数1297167，在线68722，离线1218445，安全异常10007，未上线10000。"}
+{"tool_use_id": "func_1789349914616_3705", "summary": "共10007条异常终端。示例：MAC 12-00-00-00-00-02等接入S5755-H24N4Y-A_1（V6-LSW），IP 192.168.1.1等，均“未阻断”，无威胁标签。时间：2026-09-11 17:36:00至2026-09-12 23:33:26。"}
+{"tool_use_id": "func_1789349967427_4899", "summary": "Skill launch: app-assurance-guide已加载8个工具：Generate_App_Demarcation_Assurance_Policies、Apply_App-Level_QoS_Rate_Limiting、Query_Assurance_Policy_for_App、Query_Application_Access_Sites、Deliver_Assurance_Policies、Adjust_App-Level_DSCP、Query_Applications_by_Name、Query_Preferred_App_Assurance_Policy。"}
+{"tool_use_id": "func_1789349993698_3167", "summary": "根据应用名称查询应用，返回错误码0，记录总数0，数据为空。未找到任何应用信息。"}
+{"tool_use_id": "func_1789350008053_6804", "summary": "共454条，当前页10条。用户User17（ROOT\\wukong\\Group1）于2026-09-03 00:52:53至00:53:07登录，终端IP含17.122.152.88等，设备组apsite1_haca，策略Default/rule_portal，结果Permit Access。"}
+{"tool_use_id": "func_1789350033556_2612", "summary": "用户user17589加入黑名单失败，原因为手动锁定。需按用户、访客、MAC账号类型分组输出结果。查询User17存在多匹配项，需用户选择。"}
+{"tool_use_id": "func_1789350071877_4006", "summary": "终端总数1297167，在线68722，离线1218445，非法访问10007，未上线10000。"}
+{"tool_use_id": "func_1789350081107_8579", "summary": "共10007条异常终端。示例：MAC 12-00-00-00-00-02等接入S5755-H24N4Y-A_1（V6-LSW），IP 192.168.1.1等，均“未阻断”，无威胁标签。时间：2026-09-11 17:36:00至2026-09-12 23:33:26。"}
+{"tool_use_id": "func_1789350154475_3536", "summary": "工具“用户黑名单查询”返回数据为空，totalSize为0。未获取到任何黑名单用户记录。"}
+{"tool_use_id": "func_1789350164076_4111", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350217084_2122", "summary": "共22条记录。用户包括perftest(访客)、mac1(MAC账号)及haca002等(用户)，均属ROOT组，角色均为Default VIP+。详情见准入管理/准入资源/准入用户管理/角色管理。"}
+{"tool_use_id": "func_1789350237242_7868", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350237996_9565", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350241254_4910", "summary": "共109条记录，当前10条。用户haca002在apsite2_portal组Portal认证失败，失败码20406。时间涵盖2026-09-11 13:07至2026-09-13 20:17，涉及多终端IP及MAC。"}
+{"tool_use_id": "func_1789350241968_5351", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350249202_5915", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}

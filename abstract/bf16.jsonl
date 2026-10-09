@@ -1,0 +1,8 @@
+{"tool_use_id": "func_1789350074699_5563", "summary": "Skill launch: user-mgr已加载10个工具：Query_Online_User_Statistics、Query_User_Information、Assign_User_Role、Remove_User_from_Blacklist、Query_Users_by_Role、Query_User_Blacklist、Query_Top_Users_by_Traffic_or_Duration_Usage、Query_Online_Users、Add_User_to_Blacklist、Query_User_Traffic_And_Online_Duration。"}
+{"tool_use_id": "func_1789350085739_2235", "summary": "共22条数据。用户包括perftest(访客)、mac1(MAC账号)及haca002等(用户)，均属Default VIP+角色。详情见准入管理/准入资源/准入用户管理/角色管理。"}
+{"tool_use_id": "func_1789350116234_4872", "summary": "Skill launch: auth-mgr已加载9个工具：Query_Authentication_Records_by_Username、Query_Authentication_Records_by_Client、Query_Authorization_Rules、Query_Authentication_Trend、Query_Admission_Abnormal_Events、Query_Authentication_Rules、Query_Authorization_Results、Query_RADIUS_Authentication_Records_Last7Days、Query_Portal_Authentication_Records_Last7Days。"}
+{"tool_use_id": "func_1789350135974_4502", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350136677_7570", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350138008_3697", "summary": "共109条记录，当前10条。用户haca002在apsite2_portal组Portal认证失败，失败码20406。时间涵盖2026-09-11 13:07至2026-09-13 20:17，涉及多终端IP及MAC，接入SSID为user_pass_auth_ssid_portal。"}
+{"tool_use_id": "func_1789350138790_1035", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789350139574_7396", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含data列表，字段涵盖userName、authenTime、authenResultCode、terminalIpV4、terminalMac、accessSsid、failReasonCode等认证日志详情。"}

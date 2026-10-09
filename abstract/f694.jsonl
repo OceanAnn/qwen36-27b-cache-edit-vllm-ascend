@@ -1,0 +1,17 @@
+{"tool_use_id": "func_1789349767680_3677", "summary": "Skill launch: user-mgr已加载10个工具：Query_Online_User_Statistics、Query_User_Information、Assign_User_Role、Remove_User_from_Blacklist、Query_Users_by_Role、Query_User_Blacklist、Query_Top_Users_by_Traffic_or_Duration_Usage、Query_Online_Users、Add_User_to_Blacklist、Query_User_Traffic_And_Online_Duration。"}
+{"tool_use_id": "func_1789349780047_4752", "summary": "共1条记录。用户Alin，普通用户，组ROOT，2026-07-31 14:26:31登录，IP 192.168.1.3，终端MAC 10-44-40-00-00-02，设备IP 85.0.0.148，端口wireless-dbss1688，VLAN 123，结果Permit Access。"}
+{"tool_use_id": "func_1789349788191_7482", "summary": "用户Alin加入黑名单失败，原因为user is manually locked。"}
+{"tool_use_id": "func_1789349805856_9085", "summary": "工具skill launch: user-troubleshoot-guide已加载9个工具：checking_interference_problems、queryDeviceMetricTrend、troubleshoot_user_connection_issues、query_wired_issue_summary、querying_path_info、checking_coverage_problems、query_intent_user_list、checking_capacity_problems、query_user_metrics_trend。"}
+{"tool_use_id": "func_1789349814012_1771", "summary": "工具time-convert-tool已加载，技能time-param-convert启动。"}
+{"tool_use_id": "func_1789349822448_3621", "summary": "文件未找到。当前工作目录为/opt/workspace。"}
+{"tool_use_id": "func_1789349826496_7252", "summary": "规则定义startTime/endTime提取逻辑。格式含datetime、date、time、offset。offset为数组，单位含month/week/day/hour/minute。优先级：具体>相对>固定。无时间表述时返回null，禁止推断或提取额外参数。"}
+{"tool_use_id": "func_1789349833434_5119", "summary": "时间范围：2026-09-14T00:00:00+08:00至2026-09-14T09:37:14+08:00。"}
+{"tool_use_id": "func_1789349842478_6573", "summary": "resultCode:5，errorDes:Successful，errorReson:Sta do not exist，size:0，totalNum:null，userInfos为空，data为空，detailUrl:/eviewwebsite/index.html#path=/wlanexperienceapp/client。"}
+{"tool_use_id": "func_1789349861785_9317", "summary": "用户radius098，类型用户，路径ROOT\\radiusGroup，角色Default VIP+，账号状态0（已启用），永不过期。"}
+{"tool_use_id": "func_1789349890936_4923", "summary": "共22条记录。示例用户：perftest(访客)、mac1(MAC账号)、haca002等(用户)。所属组含ROOT、ROOT\\hacaGroup等。角色均为Default VIP+。"}
+{"tool_use_id": "func_1789349926042_4470", "summary": "Skill launch: auth-mgr已加载9个工具：Query_Authentication_Records_by_Username、Query_Authentication_Records_by_Client、Query_Authorization_Rules、Query_Authentication_Trend、Query_Admission_Abnormal_Events、Query_Authentication_Rules、Query_Authorization_Results、Query_RADIUS_Authentication_Records_Last7Days、Query_Portal_Authentication_Records_Last7Days。"}
+{"tool_use_id": "func_1789349942777_7537", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789349943459_8177", "summary": "工具“基于用户名查询认证记录”返回结论为空，未提供具体认证记录。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但无实际数据。"}
+{"tool_use_id": "func_1789349944607_8397", "summary": "共109条记录，当前10条。用户haca002在apsite2_portal组Portal认证失败，失败码20406。时间涵盖2026-09-11 13:07至2026-09-13 20:17，涉及多终端IP及MAC。"}
+{"tool_use_id": "func_1789349945290_5061", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
+{"tool_use_id": "func_1789349947367_2049", "summary": "工具“基于用户名查询认证记录”返回结论为空，无具体认证记录数据。返回结构包含站点名称、认证结果、时间、用户名、终端IP/MAC、SSID、策略及失败原因等字段定义，但未提供实际数值或时间信息。"}
