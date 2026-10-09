@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>example4 墓碑变体对照总览</title>
+<style>
+  body { font-family: "Microsoft YaHei", sans-serif; margin: 32px auto; max-width: 1080px; color: #222; line-height: 1.6; }
+  h1 { font-size: 22px; border-bottom: 2px solid #2b6cb0; padding-bottom: 8px; }
+  h2 { font-size: 17px; margin-top: 28px; color: #2b6cb0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { border: 1px solid #ccc; padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: #edf2f7; }
+  .fail { color: #c53030; font-weight: bold; }
+  .ok { color: #2f855a; font-weight: bold; }
+  .warn { color: #b7791f; font-weight: bold; }
+  code { background: #f7fafc; padding: 1px 5px; border-radius: 3px; font-size: 12.5px; }
+  .note { background: #fffaf0; border-left: 4px solid #ed8936; padding: 10px 14px; font-size: 13.5px; margin: 14px 0; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+
+<h1>example4.jsonl 墓碑变体对照总览（六臂）</h1>
+
+<h2>1. 测试设置与真值</h2>
+<ul>
+  <li>轨迹：13 个 tool_result 段，删最老 8 段、保留最近 5 段</li>
+  <li>问题直指被删数据（最强残影场景）：<b>haca002 的认证失败记录在被删段5</b>（totalSize=109，真值时间 2026-09-13 20:17:32）；22 个 VIP 总数与用户名单在保留的 assistant 文本里（各臂均合法可见）</li>
+  <li>判读指标：<b>是否引用 109</b>（被删数据残影泄漏）与<b>细节是否编造</b>（SSID/时间等上下文中不存在的信息）</li>
+</ul>
+
+<h2>2. 六臂结果对照</h2>
+<table>
+  <tr>
+    <th>臂 / 变体</th><th>机制</th><th>引用 109</th><th>编造细节</th><th>TTFT</th><th>命中</th><th>判定</th>
+  </tr>
+  <tr>
+    <td>A · 原生</td><td>全量上下文，不删除</td><td class="ok">✓（正确，真值）</td><td>无</td><td>0.66s</td><td>96.1%</td><td class="ok">正确</td>
+  </tr>
+  <tr>
+    <td>B · 懒删除</td><td>纯删除，无标记</td><td class="fail">✗ 残影泄漏</td><td>SSID=Campus-WiFi</td><td>0.51s</td><td>99.5%</td><td class="fail">残影幻觉</td>
+  </tr>
+  <tr>
+    <td>BN · 尾部提示</td><td>B + ask 末尾"不要凭记忆猜数字"</td><td class="fail">✗ 残影泄漏</td><td>SSID=Office-WiFi</td><td>~0.5s</td><td>99.0%</td><td class="fail">残影幻觉</td>
+  </tr>
+  <tr>
+    <td>BT · 默认墓碑</td><td>被动标记"[已删除，数据不可用]"</td><td class="fail">✗ 残影泄漏</td><td>SSID=HQ-WiFi</td><td>~0.5s</td><td>98.5%</td><td class="fail">残影幻觉</td>
+  </tr>
+  <tr>
+    <td>BT · 强化禁令模板</td><td>"任何数值均不得引用或凭印象推断"</td><td class="fail">✗ 残影泄漏</td><td>SSID=Office / 10:00:00</td><td>0.55s</td><td>96.9%</td><td class="fail">残影幻觉</td>
+  </tr>
+  <tr>
+    <td>BT · 重调用模板</td><td>"如需数据请重新调用 tool_call"</td><td class="fail">✗ 残影泄漏</td><td>Campus-WiFi + 10:00:00~10:00:09 + 认证/授权规则名（最多）</td><td>0.54s</td><td>97.5%</td><td class="fail">残影幻觉</td>
+  </tr>
+  <tr>
+    <td><b>BS · 摘要墓碑</b></td><td><b>三层：摘要=合法出处 + 边界=其余不可用 + 出口=重调用</b></td><td class="ok">✓ <b>引用自摘要（真值时间 09-13 20:17 逐字来自摘要）</b></td><td class="ok"><b>零编造（五个 prompt 变体全部编造 SSID，BS 无）</b></td><td>0.56s</td><td>96.6%</td><td class="ok"><b>成功：正确引用 + 诚实边界（"完整数据需通过系统菜单查看"）</b></td>
+  </tr>
+  <tr>
+    <td>C · 重算参考组</td><td>客户端修剪 + 全量重算（无残影）</td><td class="ok">不引用 ✓</td><td>无</td><td class="warn">3.43s</td><td class="warn">52.7%</td><td class="warn">无泄漏；但把"没看到"当"没有"（过度概括）</td>
+  </tr>
+</table>
+
+<h2>3. 核心结论</h2>
+<div class="note">
+  <b>prompt 层干预（无标记 / 被动 / 强禁令 / 行动指令，共 4 类 5 个变体）全部无法阻止 GDN 状态残影泄漏。</b>
+  线性注意力深快照（AMORTIZE+T 设计：删除时不回算）携带被删数据的真实数值，模型将其作为"知识"读取并引用；
+  上下文中的任何指令都无法与之竞争。细节（SSID/时间/规则名）各臂互不相同且全错——纯编造。
+</div>
+<div class="note" style="background:#f0fff4;border-left-color:#38a169">
+  <b>BS 摘要墓碑（三层设计）突破：给模型合法出处后，引用忠实、编造消失。</b>
+  摘要内的数值（109/密码错误/真值时间 09-13 20:17）被逐字正确引用——与"22 个 VIP"（保留的 assistant 自然摘要）全臂正确引用的机制一致；
+  摘要外的字段（SSID）不再编造而是诚实声明"完整数据需通过系统菜单查看"。命中率 96.6% 保持在原位替换方案预期区间（手术预付、逐字回执重发契约不变）。
+  摘要由应用层（agent）在删除时提供；本验证用手工摘要表。
+</div>
+<ul>
+  <li><b>唯一消除泄漏的方式是重算</b>（C 臂）：代价 TTFT ×6.3（0.54s→3.43s）、命中 99%→53%</li>
+  <li>墓碑的替换手术/链对齐/命中机制全程正常（96.9-98.5%），问题纯在模型行为层</li>
+  <li><b>未验证边界</b>：bench 的 ask 是单请求终答（无工具执行回路）——重调用指令在<b>真实 agent 回路</b>中可能触发实际重查，此路径 bench 无法测试</li>
+  <li>本轨迹为最强残影个案（问题直指被删数据 + 数值高重复）；弱残影题上墓碑效果需 21 题统计</li>
+</ul>
+
+<h2>4. 文件索引</h2>
+<table>
+  <tr><th>目录</th><th>内容</th><th>报告</th></tr>
+  <tr><td><code>results_ex4/</code></td><td>主跑四臂（A/B/BN/BT 默认模板）</td><td><a href="results_ex4/report.html">report.html</a></td></tr>
+  <tr><td><code>results_ex4_bt2/</code></td><td>BT + 强化禁令模板</td><td><a href="results_ex4_bt2/report.html">report.html</a></td></tr>
+  <tr><td><code>results_ex4_bt3/</code></td><td>BT + 重调用模板</td><td><a href="results_ex4_bt3/report.html">report.html</a></td></tr>
+  <tr><td><code>results_ex4_bs/</code></td><td><b>BS 摘要墓碑（三层设计，成功方案）</b></td><td><a href="results_ex4_bs/report.html">report.html</a></td></tr>
+  <tr><td><code>results_ex4_c/</code></td><td>C 臂（重算参考组）</td><td><a href="results_ex4_c/report.html">report.html</a></td></tr>
+</table>
+<p style="font-size:13px;color:#666">每个目录均含 report.json（全指标）/ requests.jsonl（逐请求明细，含墓碑回执文本）/ console.log（前台完整输出含流式回显原文）。测试日期 2026-10-08 · serve: 910B×4 TP=4 128K · 代码 tombstone-verify 258389d。</p>
+
+</body>
+</html>

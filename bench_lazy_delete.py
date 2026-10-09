@@ -385,7 +385,7 @@ def build_msgs(record, drop_ids=None, tombstones=None):
         if isinstance(c, str):
             out.append({"role": m["role"], "content": c + "\n"})
             continue
-        segs = []
+        segs = []          # [text, tid or None]
         dropped_here = False
         for b in c or []:
             t = b.get("type")
@@ -394,13 +394,30 @@ def build_msgs(record, drop_ids=None, tombstones=None):
                 if tid in drop:
                     dropped_here = True
                     if tid in tomb:
-                        # 墓臂替换：标记文本原位占位（不再追加 \n——被删
+                        # 墓臂替换：标记文本原位占位（不追加 \n——被删
                         # span 含原文本尾随 \n，替换链此处即 marker 直连
                         # 后续内容）
-                        segs.append(tomb[tid])
+                        segs.append([tomb[tid], None])
                     continue
-                txt = _serialize_tool_result(b) + "\n"
-                segs.append(txt)
+                segs.append([_serialize_tool_result(b) + "\n", tid])
+            elif t == "text":
+                segs.append([b.get("text", "") + "\n", None])
+        # 首尾空白对齐渲染：chat template 会 strip 整条消息 content 的
+        # 首尾空白——首段 lstrip / 末段 rstrip 后再注册 label，使
+        # content 与渲染文本逐字一致。否则消息首段带前导 \n 时（如
+        # 录制的 "\nOutput too large..."），注册 content 的 \n 会错借
+        # 模板 user\n 的换行——span 起点提前一格，手术吃掉模板换行，
+        # 压缩链与重发从此处分叉（混合模型下被 mamba 门控放大为 0 命中）
+        while segs and not segs[0][0].strip():
+            segs.pop(0)
+        if segs:
+            segs[0][0] = segs[0][0].lstrip()
+        while segs and not segs[-1][0].strip():
+            segs.pop()
+        if segs:
+            segs[-1][0] = segs[-1][0].rstrip()
+        if segs:
+            for txt, tid in segs:
                 if tid and tid not in seen_tid:
                     seen_tid.add(tid)
                     seen_txt[txt] = seen_txt.get(txt, 0) + 1
@@ -408,10 +425,8 @@ def build_msgs(record, drop_ids=None, tombstones=None):
                     if seen_txt[txt] > 1:
                         lb["occurrence"] = seen_txt[txt]
                     labels.append(lb)
-            elif t == "text":
-                segs.append(b.get("text", "") + "\n")
-        if segs:
-            out.append({"role": m["role"], "content": "".join(segs)})
+            out.append({"role": m["role"],
+                        "content": "".join(txt for txt, _ in segs)})
         elif dropped_here:
             # 消息壳保留：手术只删段文本，不删 <|im_start|>user…
             # <|im_end|> 壳。客户端修剪若跳过空消息，ask 序列会在

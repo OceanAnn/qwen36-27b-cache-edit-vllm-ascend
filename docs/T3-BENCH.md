@@ -170,9 +170,15 @@ KVCache 操作只占 ~40%，其余是尾块补算与 RPC）；风险看 **verdic
    会使 B 臂命中崩到 C 水平。
 2. **重复内容**：内容完全相同的 tool_result 已由 bench 的 occurrence 消歧
    处理；若客户端自行打标，必须传 `occurrence`（1-based 出现序号）。
-3. 命中数块粒度（1536）；A 臂并发时命中不计量（见 §5）；TPOT 为定义式
+3. **消息边界空白对齐**：chat template 会 strip 整条消息 content 的首尾
+   空白。消息首段的注册 content 须去头部空白（否则前导 `\n` 会错借模板
+   `user\n` 的换行，span 提前一格→手术吃掉模板换行→链与重发分叉；混合
+   模型下 mamba 状态门控会把中部分叉放大为 0 命中）；消息末段的墓碑由
+   服务端自动去尾 `\n` 对齐（模板会裁掉重发侧空白）。bench 已内置
+   （build_msgs 首段 lstrip / 末段 rstrip 后注册）。
+4. 命中数块粒度（1536）；A 臂并发时命中不计量（见 §5）；TPOT 为定义式
    （帧间含网络抖动）。
-4. 多轨迹单发模式共用 `lzc_<arm>` 会话名：臂间/轨迹间靠 reset + 重新
+5. 多轨迹单发模式共用 `lzc_<arm>` 会话名：臂间/轨迹间靠 reset + 重新
    注册隔离；并发模式每路独立 sid（`lzc_<arm>_<i>`）。注册表按 sid
    保留链（LRU 上限 4），并发同 sid 打标/注册已验证安全
    （concurrency_test C2）；异常时可用 `/v1/cache/inspect` 排查。

@@ -1,8 +1,9 @@
 import sys, os, json
 from collections import Counter
 
-sys.path.insert(0, '/workspace/qwen36-27b-cache-edit-vllm-ascend')
-os.chdir('/workspace/qwen36-27b-cache-edit-vllm-ascend')
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+os.chdir(_HERE)
 from replay_trajectory import load_records
 import bench_lazy_delete as B
 system_text = B.system_text

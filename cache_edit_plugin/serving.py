@@ -165,6 +165,30 @@ def _tombstone_markers(refs, summaries=None):
     return out
 
 
+_IM_END_ID = None
+
+
+def _marker_for_context(mark_pair, chain_ids, end):
+    """消息末段语境的墓碑对齐：span 尾紧贴 <|im_end|> 时去尾 \\n。
+
+    chat template 会 strip 消息 content 尾部空白——消息末段的墓碑若带
+    尾 \\n，链上（替换注入）有它而客户端重发渲染没有，差 1 token 分叉。
+    检测：span 终点后紧跟 <|im_end|>（或到达链尾）即消息末段。返回
+    (text, token_ids)，非末段语境原样返回。
+    """
+    global _IM_END_ID
+    text, ids = mark_pair
+    if _IM_END_ID is None:
+        _IM_END_ID = _get_tokenizer().encode(
+            "<|im_end|>", add_special_tokens=False)[-1]
+    at_end = (end >= len(chain_ids)
+              or chain_ids[end] == _IM_END_ID)
+    if at_end and text != text.rstrip():
+        text = text.rstrip()
+        ids = _get_tokenizer().encode(text, add_special_tokens=False)
+    return text, ids
+
+
 async def _fill_holes(compact, hole_blocks):
     """墓碑洞块精确重算：升序逐块，mini-prefill 终点 = 洞块边界。
 
@@ -265,7 +289,15 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     if _MERGE_SPANS and window_blocks == 0 and len(refs) > 1:
         pairs = sorted((resolved[r][1], resolved[r][2], r) for r in refs)
         spans = [(a, b) for a, b, _ in pairs]
-        marks = [markers[r][1] if tombstone else None for _, _, r in pairs]
+        marks = []
+        adj_texts = {}   # ref -> 消息末段语境对齐后的墓碑文本
+        for a, b, r in pairs:
+            if tombstone:
+                mt, mk = _marker_for_context(markers[r], chain_ids, b)
+                adj_texts[r] = mt
+                marks.append(mk)
+            else:
+                marks.append(None)
         rec = await _rpc_async({"op": "delete_spans", "ids": chain_ids,
                                 "spans": spans, "skip_blocks": 0,
                                 **({"markers": marks} if tombstone else {})})
@@ -296,8 +328,9 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                             "surgery_ms": rec.get("surgery_ms", 0.0),
                             "blocks_injected": rec.get("blocks_injected", 0),
                             "blocks_skipped": 0,
-                            **({"tombstone_text": markers[r][0],
-                                "marker_tokens": len(markers[r][1])}
+                            **({"tombstone_text": adj_texts.get(
+                                    r, markers[r][0]),
+                                "marker_tokens": len(m) if m else 0}
                                if tombstone else {})})
             # 标签/生命周期已在 claim_refs 原子消费，此处仅回执
         _REGISTRY.persist(sid)
@@ -306,10 +339,13 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
     deleted = []
     for r in sorted(refs, key=lambda x: -resolved[x][1]):  # 右到左
         _, A, B = resolved[r]
-        mk = markers[r][1] if tombstone else None
+        mk = None
+        mt = None
+        if tombstone:
+            mt, mk = _marker_for_context(markers[r], chain_ids, B)
         rec = await _rpc_async({"op": "delete_span", "ids": chain_ids,
                                 "A": A, "B": B, "skip_blocks": window_blocks,
-                                **({"marker": mk} if tombstone else {})})
+                                **({"marker": mk} if mk else {})})
         if rec.get("status") != "ok":
             raise RuntimeError(f"surgery failed: {rec.get('error')}")
         compact = rec.get("compact_ids") or []
@@ -342,7 +378,7 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                         "surgery_ms": rec.get("surgery_ms", 0.0),
                         "blocks_injected": rec.get("blocks_injected", 0),
                         "blocks_skipped": skipped,
-                        **({"tombstone_text": markers[r][0],
+                        **({"tombstone_text": mt,
                             "marker_tokens": L}
                            if tombstone else {})})
         # 标签/生命周期已在 claim_refs 原子消费
@@ -374,8 +410,16 @@ async def _flush_pending(sid):
         spans = [(p["A"], p["B"]) for p in pairs]
         has_marker = any(p.get("marker") for p in pairs)
         tok = _get_tokenizer() if has_marker else None
-        marks = [tok.encode(p["marker"], add_special_tokens=False)
-                 if p.get("marker") else None for p in pairs]
+        marks = []
+        for p, (a, b) in zip(pairs, spans):
+            if p.get("marker"):
+                _, mk = _marker_for_context(
+                    (p["marker"], tok.encode(p["marker"],
+                                             add_special_tokens=False)),
+                    ch["ids"], b)
+                marks.append(mk)
+            else:
+                marks.append(None)
         try:
             rec = await _rpc_async({"op": "delete_spans", "ids": ch["ids"],
                                     "spans": spans, "skip_blocks": 0,

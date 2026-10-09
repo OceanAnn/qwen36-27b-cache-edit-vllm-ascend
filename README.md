@@ -319,6 +319,13 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
   按会话隔离链注册表，多会话互不挤占；ref 查找/删除限定会话作用域。
 - **`cache_labels[].occurrence`**（可选，默认 1）：`content` 多次出现时定位
   第 n 次（消歧重复 tool_result）。
+- **`cache_labels[].content` 消息边界对齐契约**：chat template 会 strip 整条
+  消息 content 的首尾空白——**消息首段**的注册 content 须去头部空白、
+  **消息末段**须去尾部空白（与渲染文本逐字一致）。否则首段带前导 `\n`
+  时定位会错借模板 `user\n` 的换行（span 提前一格→链与重发分叉；混合
+  模型下被 mamba 状态门控放大为 0 命中）。末段定位失败时服务端自动
+  rstrip 降级重试；墓碑场景 span 尾贴 `<|im_end|>` 时服务端同步去掉
+  墓碑尾 `\n`（模板会裁掉重发侧的对应空白）。
 - **`GET /v1/cache/refs?session_id=`**：查询会话在册/已删 ref。
 - **`GET /v1/cache/inspect`**：返回按会话分组的账本 + 引擎侧命中对账
   （`engine_cached_blocks` 区分"账本在但缓存已逐出"；`pending` 为懒删除
