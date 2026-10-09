@@ -9,8 +9,9 @@
   B2 内联   ：一个请求先删后答（手术计入 TTFT）
   BN 尾部提示：同 B，ask 末条消息追加防残影幻觉提示（零手术改动）
   BT 原位墓碑：删除段替换为服务端标记文本（替换语义手术，替换重发命中）
-  BS 摘要墓碑：BT + edit 携带 summary（三层：合法出处+边界+重调用出口；
-               验证期摘要点 seg_summary——手工表优先，生产由 agent 提供）
+  BS 摘要墓碑：BT 最小墓碑标记 + 摘要独立成段追加在 ask 尾部（摘要来自
+               abstract/<同名>.jsonl 预生成——每行 {tool_use_id, summary}，
+               应用层契约；缺条目启发式兜底；三层语义在段落头部声明）
   C 重算    ：不走插件删除，客户端修剪后消息直接提问（与缓存分叉重算）
 
 每臂流程：准备（全量入缓存，模拟 agent 历史）→ [B: 删除] → 提问。
@@ -432,38 +433,55 @@ def seg_text(record, tid):
     return ""
 
 
-# ---------------- BS 臂（三层摘要墓碑）段摘要 ----------------
-# 正式形态：应用层（agent）在删除时提供要点。bench 验证期用手工表
-# （已知轨迹的确定性摘要，覆盖"问题所需数据在被删段"的最强场景）+
-# 启发式兜底（未知轨迹：抽取查询名/结构化计数字段）。
-SEG_SUMMARIES = {
-    # dataset/example4.jsonl（13 段删 8 的被删段，tid → 要点）
-    "func_1789350074699_5563": "工具查询返回空结果",
-    "func_1789350085739_2235": (
-        "基于角色查询用户列表(VIP)：共22个VIP用户，可见10个：perftest、"
-        "mac1、haca002、radius097、radius095、radius098、radius096、"
-        "DailyUser441、DailyUser442、user18977"),
-    "func_1789350116234_4872": "工具查询返回空结果",
-    "func_1789350135974_4502": "查询指定用户认证记录：无认证失败记录（空结论）",
-    "func_1789350136677_7570": "查询指定用户认证记录：无认证失败记录（空结论）",
-    "func_1789350138008_3697": (
-        "查询haca002认证失败记录：共109条（可见10条），失败原因均为密码"
-        "错误，认证站点apsite2_portal，接入SSID为user_pass_auth_ssid_portal，"
-        "用户组ROOT\\hacaGroup，终端来自多台设备（IP 17.119.248.141等，"
-        "MAC BB-33-11-77-F8-8D等），最近失败时间2026-09-13 20:17"),
-    "func_1789350138790_1035": "查询指定用户认证记录：无认证失败记录（空结论）",
-    "func_1789350139574_7396": "查询指定用户认证记录：无认证失败记录（空结论）",
-    # dataset/example3.jsonl 删 10 段（多洞验证轨迹）——统一启发式兜底
-}
+# ---------------- BS 臂（摘要墓碑·摘要独立于墓碑）----------------
+# 设计：墓碑保持最小标记（默认模板，链内原位替换）；摘要**不进墓碑**，
+# 作为尾部独立段落追加在 ask 最后一条 user 消息末尾（新 token 区——
+# 不触碰链内 marker，前缀命中不受影响；三层语义=摘要出处/边界声明/
+# 重调用出口集中在段落头部声明）。
+#
+# 摘要来源（应用层契约）：abstract/<同名>.jsonl 预生成——数据集
+# dataset/foo.jsonl 对应 abstract/foo.jsonl，每行一个 JSON 对象：
+#   {"tool_use_id": "<轨迹内的 tool_use_id>", "summary": "<该 tool_result 的要点>"}
+# 对每一个需要删除的 tool_result 一行；缺失的条目走启发式兜底。
+ABSTRACT_DIR_DEFAULT = os.environ.get("ABSTRACT_DIR", "abstract")
+
+SUMMARY_NOTE_HEAD = ("\n[已删除数据摘要] 以下要点来自本会话已清理的"
+                     "历史工具查询结果（原文已删除，明细不可用；如需"
+                     "摘要之外的数据，请重新调用对应 tool_call 获取）：\n")
 
 
-def seg_summary(record, tid):
-    """BS 臂段摘要：手工表优先（确定性），启发式兜底（查询名+计数字段）。
+def load_abstract_summaries(ds_file, abstract_dir=None):
+    """加载数据集文件的同名摘要文件（abstract/<basename>.jsonl）。
 
-    生产语义对应：agent 删除时自己写的要点（它知道为何查这条数据、
-    对任务意味着什么——覆盖预测优于任何事后规则）。"""
-    if tid in SEG_SUMMARIES:
-        return SEG_SUMMARIES[tid]
+    返回 {tool_use_id: summary}；文件不存在返回 None（调用方走启发式
+    兜底）。格式见上方注释；tool_use_id 与 cache_reference 同值。"""
+    d = abstract_dir or ABSTRACT_DIR_DEFAULT
+    base = os.path.splitext(os.path.basename(ds_file))[0]
+    path = os.path.join(d, base + ".jsonl")
+    if not os.path.exists(path):
+        return None
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            tid = obj.get("tool_use_id") or obj.get("cache_reference")
+            s = obj.get("summary")
+            if tid and s:
+                out[tid] = s
+    return out
+
+
+def seg_summary(record, tid, abstract=None):
+    """BS 臂段摘要：abstract 文件优先（应用层预生成），启发式兜底
+    （查询名+结构化计数字段——仅用于 abstract 缺条目的轨迹）。"""
+    if abstract and tid in abstract:
+        return abstract[tid]
     txt = seg_text(record, tid)
     name = ""
     m = re.search(r'cotName["\\\']?\s*[:：]\s*["\\\']?([^"\\\n,}]{1,24})', txt)
@@ -593,17 +611,18 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
 
     # 2) B/BN/BT/BS 臂：插件删除旧段（立即，多段合并手术）。
     #    BN/BT/BS 与 B 删除方式相同——BN 仅 ask 追加尾部提示（新 token 区），
-    #    BT 删除带 tombstone 并按回执文本替换重发（替换链对齐），
-    #    BS = BT + edit 携带 summary（三层摘要墓碑：合法出处+边界+重调用
-    #    出口，服务端模板包装，回执 tombstone_text 含摘要）。
+    #    BT 删除带 tombstone（原位替换为最小标记，替换重发命中），
+    #    BS = BT 的最小墓碑标记 + 摘要独立成段追加在 ask 尾部（摘要来自
+    #    abstract/<同名>.jsonl 预生成文件，不进墓碑/不进删除请求）。
     del_wall, surgery_ms, deleted_tokens = 0.0, 0.0, 0
     tomb_texts = {}
+    bs_summ = None
     if arm in ("B", "BN", "BT", "BS"):
+        if arm == "BS":
+            bs_summ = {t: seg_summary(record, t, record.get("_summaries"))
+                       for t in del_tids}
         for t in del_tids:
-            d = delete_req(sid, t,
-                           tombstone=(arm in ("BT", "BS")),
-                           summary=(seg_summary(record, t)
-                                    if arm == "BS" else None))
+            d = delete_req(sid, t, tombstone=(arm in ("BT", "BS")))
             del_wall += d["wall"]
             rec = d["resp"]
             for x in rec.get("deleted", []):
@@ -623,10 +642,10 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             if d["st"] != 200:
                 print(f"    {tag}!! delete st={d['st']} "
                       f"{json.dumps(rec)[:120]}", flush=True)
-        # 摘要入报告（BS 臂：删除时保留的要点——应用层将来提供的契约
-        # 内容，验证期由 seg_summary 生成；天花板实验：答案覆盖度应随之）
+        # 摘要入报告（BS 臂：abstract 文件提供的要点——应用层契约内容；
+        # 缺条目时为启发式兜底文本，报告可据此核查覆盖）
         if arm == "BS":
-            out["summaries"] = {t: seg_summary(record, t) for t in del_tids}
+            out["summaries"] = bs_summ
 
     # 3) 提问（真实 agent 语义：不重问，请求以末条 tool_result 结尾，
     #    模型直接生成对原始问题的最终回答；A 臂 ask 与 prep 同一 prompt）
@@ -641,6 +660,17 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
                 (ask_msgs[-1].get("content") or "") + NOTE_TEXT
         else:
             ask_msgs.append({"role": "user", "content": NOTE_TEXT})
+    # BS 臂：摘要独立于墓碑——墓碑为最小标记（原位替换），摘要作为
+    # 尾部独立段落追加在最后一条 user 消息末尾（新 token 区，不触碰
+    # 链内 marker；三层语义=出处/边界/出口集中在段落头部声明）
+    if arm == "BS" and ask_msgs and bs_summ:
+        note = SUMMARY_NOTE_HEAD + "\n".join(
+            f"- {s}" for s in bs_summ.values())
+        if ask_msgs[-1].get("role") == "user":
+            ask_msgs[-1]["content"] = \
+                (ask_msgs[-1].get("content") or "") + note
+        else:
+            ask_msgs.append({"role": "user", "content": note})
     ask_labels = None if arm == "A" else ask_labels
     ask_sid = None if arm == "A" else sid
     # B2 臂：内联删除——一个请求先删后答（合并手术计入 TTFT）
@@ -896,10 +926,18 @@ def main():
                          "先删后答，手术计入 TTFT；BN=B+尾部提示：ask 末条"
                          "消息追加防幻觉提示（零手术改动）；BT=B+原位墓碑："
                          "删除段替换为服务端标记文本（替换语义手术）；"
-                         "BS=BT+摘要：edit 携带 summary（三层摘要墓碑，"
-                         "验证期摘要由 seg_summary 生成））")
+                         "BS=BT+摘要：摘要独立于墓碑，来自 abstract/<同名>"
+                         ".jsonl 预生成文件，作为尾部段落追加在 ask（见 "
+                         "--abstract-dir））")
     ap.add_argument("--keep-recent", type=int, default=5)
     ap.add_argument("--gen-tokens", type=int, default=2048)
+    ap.add_argument("--abstract-dir",
+                    default=os.environ.get("ABSTRACT_DIR", "abstract"),
+                    help="BS 臂摘要目录（默认 abstract/，ABSTRACT_DIR env 同"
+                         "效）：与数据集文件同名的 jsonl——dataset/foo.jsonl 对应"
+                         " abstract/foo.jsonl，每行 {\"tool_use_id\": ..., "
+                         "\"summary\": ...}，对每个需要删除的 tool_result 一行；"
+                         "缺条目走启发式兜底")
     ap.add_argument("--concurrency", type=int, default=1,
                     help="并发提问的路数：N 条**不同轨迹**（各自独立会话）"
                          "并行执行同臂流程，prep/删除完成后屏障对齐、"
@@ -951,14 +989,18 @@ def main():
                        "——被删段数据的题从 hallucinate 转 honest/lookup"
                        " 即成功（标记不恢复数据）")}
            if "BT" in arms else {}),
-        **({"bs_note": ("BS 臂（三层摘要墓碑）：删除带 tombstone:true + "
-                       "edit 携带 summary（验证期 seg_summary 生成，生产由"
-                       "agent 提供）；服务端模板包装三层——摘要=合法出处/"
-                       "边界=其余明细不可用/出口=需要时重调用；ask 按回执"
-                       "tombstone_text（含摘要）原位替换；判读口径——摘要"
-                       "内的数值应被正确引用（出处合法），摘要外的字段应"
-                       "触发重查建议而非编造")}
+         **({"bs_note": ("BS 臂（摘要墓碑·摘要独立于墓碑）：删除带 "
+                        "tombstone:true（最小标记原位替换）；摘要不进墓碑/"
+                        "不进删除请求——来自 abstract/<同名>.jsonl 预生成文件"
+                        "（每行 {tool_use_id, summary}，应用层契约），作为尾部"
+                        "独立段落追加在 ask 最后一条 user 消息（新 token 区，"
+                        "不触碰链内 marker）；段落头部声明三层语义——摘要="
+                        "合法出处/边界=明细不可用/出口=需要时重调用；判读"
+                        "口径——摘要内的数值应被正确引用（出处合法），摘要"
+                        "外的字段应触发重查建议而非编造")}
            if "BS" in arms else {}),
+         **({"abstract_dir": args.abstract_dir}
+            if "BS" in arms else {}),
         "conc_note": ("并发语义：N 条不同轨迹（跨会话）并行同臂流程，"
                       "屏障对齐后同时发起提问；A 臂命中在并发下不可"
                       "归因（逐请求与窗口合计口径均被交织污染），不计量"
@@ -988,6 +1030,7 @@ def main():
         for f in sel:
             rec = load_records(f)[-1]
             rec["_system"] = system_text(rec)
+            rec["_summaries"] = load_abstract_summaries(f, args.abstract_dir)
             tids = [t for t, _ in tool_refs(rec)]
             trajs_data.append({
                 "file": os.path.basename(f), "record": rec,
@@ -1028,6 +1071,8 @@ def main():
             records = load_records(f)
             record = records[-1]
             record["_system"] = system_text(record)
+            record["_summaries"] = load_abstract_summaries(f,
+                                                           args.abstract_dir)
             all_tids = [t for t, _ in tool_refs(record)]
             print(f"\n########## 轨迹 {CUR['traj']} "
                   f"(段数={len(all_tids)} · 保留最近 {args.keep_recent} · "

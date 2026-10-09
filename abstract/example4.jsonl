@@ -1,0 +1,8 @@
+{"tool_use_id": "func_1789350074699_5563", "summary": "工具查询返回空结果"}
+{"tool_use_id": "func_1789350085739_2235", "summary": "基于角色查询用户列表(VIP)：共22个VIP用户，可见10个：perftest、mac1、haca002、radius097、radius095、radius098、radius096、DailyUser441、DailyUser442、user18977"}
+{"tool_use_id": "func_1789350116234_4872", "summary": "工具查询返回空结果"}
+{"tool_use_id": "func_1789350135974_4502", "summary": "查询指定用户认证记录：无认证失败记录（空结论）"}
+{"tool_use_id": "func_1789350136677_7570", "summary": "查询指定用户认证记录：无认证失败记录（空结论）"}
+{"tool_use_id": "func_1789350138008_3697", "summary": "查询haca002认证失败记录：共109条（可见10条），失败原因均为密码错误，认证站点apsite2_portal，接入SSID为user_pass_auth_ssid_portal，用户组ROOT\\hacaGroup，终端来自多台设备（IP 17.119.248.141等，MAC BB-33-11-77-F8-8D等），最近失败时间2026-09-13 20:17"}
+{"tool_use_id": "func_1789350138790_1035", "summary": "查询指定用户认证记录：无认证失败记录（空结论）"}
+{"tool_use_id": "func_1789350139574_7396", "summary": "查询指定用户认证记录：无认证失败记录（空结论）"}
