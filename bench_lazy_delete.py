@@ -448,7 +448,9 @@ SEG_SUMMARIES = {
     "func_1789350136677_7570": "查询指定用户认证记录：无认证失败记录（空结论）",
     "func_1789350138008_3697": (
         "查询haca002认证失败记录：共109条（可见10条），失败原因均为密码"
-        "错误，最近失败时间2026-09-13 20:17"),
+        "错误，认证站点apsite2_portal，接入SSID为user_pass_auth_ssid_portal，"
+        "用户组ROOT\\hacaGroup，终端来自多台设备（IP 17.119.248.141等，"
+        "MAC BB-33-11-77-F8-8D等），最近失败时间2026-09-13 20:17"),
     "func_1789350138790_1035": "查询指定用户认证记录：无认证失败记录（空结论）",
     "func_1789350139574_7396": "查询指定用户认证记录：无认证失败记录（空结论）",
     # dataset/example3.jsonl 删 10 段（多洞验证轨迹）——统一启发式兜底
@@ -621,6 +623,10 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             if d["st"] != 200:
                 print(f"    {tag}!! delete st={d['st']} "
                       f"{json.dumps(rec)[:120]}", flush=True)
+        # 摘要入报告（BS 臂：删除时保留的要点——应用层将来提供的契约
+        # 内容，验证期由 seg_summary 生成；天花板实验：答案覆盖度应随之）
+        if arm == "BS":
+            out["summaries"] = {t: seg_summary(record, t) for t in del_tids}
 
     # 3) 提问（真实 agent 语义：不重问，请求以末条 tool_result 结尾，
     #    模型直接生成对原始问题的最终回答；A 臂 ask 与 prep 同一 prompt）

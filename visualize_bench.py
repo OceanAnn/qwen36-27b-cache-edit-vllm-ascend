@@ -303,10 +303,19 @@ def traj_html(i, traj):
     for a in avail:
         d = arms[a]
         q = d.get("ask") or {}
+        summ = d.get("summaries")
+        summ_html = ""
+        if summ:
+            items = "".join(
+                f"<div>· <b>{esc(str(k)[:30])}</b>: {esc(str(v))}</div>"
+                for k, v in summ.items())
+            summ_html = ('<div class="meta"><b>段摘要（删除时保留的要点）'
+                         f"</b>{items}</div>")
         boxes.append(
             f'<div class="box"><div class="hd {HD_CLS[a]}">{ARM_NAME[a]}'
             f" · {verdict_badge(d.get('verdict'))}</div>"
             f'<div class="meta">{arm_perf_line(d)}</div>'
+            f"{summ_html}"
             f"<pre>{esc(strip_think(q.get('answer') or ''))}</pre></div>")
     # 原始回答（轨迹真实发生的 response，供对照）
     oa = traj.get("orig_answer")
