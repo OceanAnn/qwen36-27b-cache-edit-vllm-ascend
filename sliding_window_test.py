@@ -100,6 +100,19 @@ def delete_tomb(base, sid, ref):
             return e.code, {}
 
 
+def reset_cache(base):
+    """清引擎前缀缓存（臂间隔离——与 bench 同语义；账本/WAL 不清，
+    旧链只剩元数据，无缓存块可假命中）。"""
+    req = urllib.request.Request(
+        base + "/v1/cache/reset", data=b"{}",
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
 def apply_notes(msgs, notes):
     """把删除批次摘要日志插入消息流（每条在记录位置之后）。
 
@@ -206,7 +219,6 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
                                           [BENCH.seg_summary(
                                               record, t, summaries)
                                            for t in batch]))
-                    noted.update(batch)
             msgs = apply_notes(msgs, notes)
         edits = [{"type": "delete", "cache_reference": t}
                  for t in to_del] or None
@@ -294,17 +306,19 @@ def run_one(base, path, keep, gen, abstract_dir=None):
         if not ok:
             errs.append(what)
 
-    # ---- 臂 A：回放（无删除）+ 提问 ----
+    # ---- 臂 A：回放（无删除）+ 提问（臂间 reset 隔离，防旧链假命中）----
+    reset_cache(base)
     turns_a, _, _, _ = replay(base, record, n_turns, keep, False, ck, "A-")
     a = ask(base, record, n_msgs, set(), q, gen)
     if "err" in a or errs:
         result["status"] = "error"
         result["error"] = f"{errs} {a.get('body', '')}"
         return result
-    # ---- 臂 C：批删对照（A 链上客户端修剪重发，无手术）----
+    # ---- 臂 C：批删对照（A 链上客户端修剪重发，无手术——设计上紧随 A）----
     batch_drop = {tid for tid, _ in record["_refs"][:-keep]}
     c = ask(base, record, n_msgs, batch_drop, q, gen)
     # ---- 臂 B：滑窗回放（内联删除）+ 提问（含补删）----
+    reset_cache(base)
     turns_b, dropped_b, _, _ = replay(base, record, n_turns, keep, True,
                                       ck, "B-", mode="inline")
     all_refs = [tid for tid, _ in record["_refs"]]
@@ -316,6 +330,7 @@ def run_one(base, path, keep, gen, abstract_dir=None):
         result["error"] = f"{errs} {b.get('body', '')}"
         return result
     # ---- 臂 BS：滑窗墓碑删除 + 删除即注入摘要日志 + 提问 ----
+    reset_cache(base)
     turns_bs, dropped_bs, tomb_texts, notes = replay(
         base, record, n_turns, keep, True, ck, "BS-", mode="tomb",
         summaries=summaries)
