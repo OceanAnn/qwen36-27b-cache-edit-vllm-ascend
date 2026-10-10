@@ -130,6 +130,56 @@ def note_text(batch_no, summaries):
             % batch_no + "\n".join("- " + s for s in summaries))
 
 
+def extract_questions(record):
+    """{msg_idx: 提问文本} —— 用户提问位置。
+
+    规则：纯字符串 user 消息 = 提问；不含 tool_result 的 user 消息取最后
+    一个非空 text 块（首条消息 skill/参考说明之后的问题文本）；含
+    tool_result 的 user 消息的 text 块是回执头/技能说明/解读要求，不算
+    提问。"""
+    qs = {}
+    for i, m in enumerate(record["request"]["messages"]):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            if c.strip():
+                qs[i] = c.strip()
+            continue
+        has_tr = any(b.get("type") == "tool_result" for b in c or [])
+        if not has_tr:
+            texts = [b.get("text", "").strip() for b in c or []
+                     if b.get("type") == "text"]
+            if texts and texts[-1]:
+                qs[i] = texts[-1]
+    return qs
+
+
+def closure_rounds(record):
+    """话题闭环点：[(轮 i, 提问, 录制终答)]。
+
+    轮 i 的 user 消息（msgs[2i-2]）之后紧跟的 assistant 消息
+    （msgs[2i-1]）不含 tool_call = 该话题的终答。话题提问 = 该位置
+    之前最近的用户提问（extract_questions 语义）。"""
+    msgs = record["request"]["messages"]
+    qs = sorted(extract_questions(record).items())
+    out, qi, last_q = [], 0, None
+    n = len(msgs)
+    for i in range(1, n // 2 + 2):
+        a_idx = 2 * i - 1
+        if a_idx >= n:
+            break
+        while qi < len(qs) and qs[qi][0] <= 2 * i - 2:
+            last_q = qs[qi][1]
+            qi += 1
+        a = msgs[a_idx]
+        if a.get("role") == "assistant":
+            t = _serialize_assistant(a)
+            if "<tool_call>" not in t:
+                out.append((i, last_q, t))
+    return out
+
+
 def get_question(record):
     msgs = record["request"]["messages"]
     c0 = msgs[0].get("content") if msgs else None
@@ -168,18 +218,27 @@ def sliding_deletions(visible_prev, visible_now, dropped, keep):
 
 # ---------------- 回放 ----------------
 def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
-           summaries=None):
-    """逐轮回放。sliding=True：每轮按滑窗策略删除（仅删已注册段）。
+           summaries=None, gen=2048, closures=None, final_q=None):
+    """逐轮回放（话题闭环轮做完整生成；末轮补问合并为提问轮）。
 
-    mode="inline"（B 臂）：内联删除（edits 随请求下发，纯移除语义——
-    本请求 messages 已是删除后形态，无鸡生蛋问题）。
-    mode="tomb"（BS 臂）：独立墓碑删除（先删拿回执标记文本，本轮消息
-    即含标记原位占位，对齐手术后链），且每批删除即注入摘要日志消息
-    （独立 user 消息追加在该轮末尾，历史只增不改——agent 记忆日志语义）。
-    返回 (turns, dropped, tomb_texts, notes)。"""
+    mode 语义：
+      inline（B）  滑窗内联删除（纯移除；本请求 messages 已是删除后形态）
+      tomb（BS）   独立墓碑删除（先删拿回执标记，本轮消息原位含标记），
+                   每批删除即注入摘要日志消息（只增不改）
+      naive（C）   同滑窗策略但**从不调删除 API**——客户端纯修剪
+                   （诚实的无插件基线：每轮修剪点起前缀分叉、重算累积）
+      plain（A）   不删除
+    closures：{轮 i: (提问, 录制终答)}——闭环轮完整生成（max_tokens=gen）
+    并记录答案对比；**生成答案替换录制答案续写后续历史**（自洽 agent 流：
+    下一轮前缀 = 本轮 prompt + 生成 token，逐字连续、缓存完美衔接）。
+    final_q：末轮非闭环时，末轮请求 = 终态历史 + 该提问（完整生成）。
+    返回 (turns, dropped, tomb_texts, notes, closure_recs)。"""
+    import copy
+    rec = copy.deepcopy(record)      # 本臂自有的答案轨迹（生成替换用）
     refs = record["_refs"]
     dropped, turns = set(), []
     tomb_texts, notes = {}, []
+    closure_recs = []
     prev_upto = 0
     for i in range(1, n_turns + 1):
         upto = 2 * i - 1
@@ -188,7 +247,12 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
         to_del = sliding_deletions(visible_prev, visible_now, dropped,
                                    keep) if sliding else []
         del_ms, del_toks, del_segs = 0.0, 0, 0
-        if mode == "tomb" and to_del:
+        if mode == "naive":
+            # 客户端纯修剪：策略段直接从历史消失，不调任何删除 API
+            dropped |= set(to_del)
+            del_segs = len(to_del)
+            to_del = []
+        elif mode == "tomb" and to_del:
             # 独立墓碑删除：先删拿标记文本，本轮消息即原位含标记
             batch = []
             for t in to_del:
@@ -207,7 +271,7 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
             if batch:
                 notes.append((0, batch))     # 占位，下面用实际 idx 固化
             to_del = []                      # 已独立删除，不再内联
-        msgs, labels = build_msgs(record, upto,
+        msgs, labels = build_msgs(rec, upto,
                                   drop_ids=dropped | set(to_del),
                                   tombstones=tomb_texts or None)
         if notes:
@@ -220,11 +284,18 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
                                               record, t, summaries)
                                            for t in batch]))
             msgs = apply_notes(msgs, notes)
-        edits = [{"type": "delete", "cache_reference": t}
-                 for t in to_del] or None
+        edits = None
+        if mode == "inline":
+            edits = [{"type": "delete", "cache_reference": t}
+                     for t in to_del] or None
+        is_closure = i in (closures or {})
+        is_final_ask = final_q is not None and i == n_turns
+        if is_final_ask:
+            msgs = msgs + [{"role": "user", "content": final_q}]
+        mt = gen if (is_closure or is_final_ask) else 1
         t0 = time.time()
         st, r = chat(base, msgs, labels=labels or None, edits=edits,
-                     max_tokens=1)
+                     max_tokens=mt)
         dt = round(time.time() - t0, 1)
         if st != 200:
             ck and ck(f"{tag}t{i} HTTP {st}", False)
@@ -242,12 +313,31 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
                       "cached": u.get("cached_tokens") or 0,
                       "deleted": del_toks,
                       "deleted_segs": del_segs,
+                      "closure": is_closure or is_final_ask,
                       "surgery_ms": round(del_ms, 1),
                       "s": dt})
+        if is_final_ask:
+            closure_recs.append({
+                "turn": i, "question": final_q, "recorded": None,
+                "reply": reply_text(r),
+                "prompt": u.get("prompt_tokens"),
+                "cached": u.get("cached_tokens") or 0,
+                "wall_s": dt, "final": True})
+        elif is_closure:
+            reply = reply_text(r)
+            closure_recs.append({
+                "turn": i, "question": closures[i][0],
+                "recorded": closures[i][1], "reply": reply,
+                "prompt": u.get("prompt_tokens"),
+                "cached": u.get("cached_tokens") or 0,
+                "wall_s": dt})
+            # 自洽续写：生成答案替换录制终答（后续轮的历史）
+            rec["request"]["messages"][2 * i - 1] = {
+                "role": "assistant", "content": reply}
         if ck:
             ck(f"{tag}t{i} 200", True)
         prev_upto = upto
-    return turns, dropped, tomb_texts, notes
+    return turns, dropped, tomb_texts, notes, closure_recs
 
 
 def ask(base, record, upto, dropped, question, gen, extra_dels=None,
@@ -283,17 +373,24 @@ def run_one(base, path, keep, gen, abstract_dir=None):
     record = records[-1]
     record["_system"] = system_text(record)
     record["_refs"] = tool_refs(record)
-    q = get_question(record)
     n_msgs = len(record["request"]["messages"])
     n_turns = (n_msgs + 1) // 2
     summaries = BENCH.load_abstract_summaries(path, abstract_dir)
+    closures = {i: (q, a) for i, q, a in closure_rounds(record)}
+    questions = extract_questions(record)
+    last_q = (sorted(questions.values())[-1] if questions
+              else get_question(record))
+    # 末轮非闭环（录制止于工具结果）→ 补问最后话题
+    need_final_ask = bool(questions) and n_turns not in closures
     result = {"file": os.path.basename(path),
               "records": len(records), "turns": n_turns,
               "tool_results_total": len(record["_refs"]),
-              "keep_recent": keep, "question": q}
-    if not q:
+              "keep_recent": keep, "questions": list(questions.values()),
+              "closures": len(closures),
+              "final_ask": need_final_ask}
+    if not questions:
         result["status"] = "error"
-        result["error"] = "无法提取原始问题"
+        result["error"] = "无法提取用户提问"
         return result
     if len(record["_refs"]) <= keep:
         result["status"] = "skipped"
@@ -306,95 +403,57 @@ def run_one(base, path, keep, gen, abstract_dir=None):
         if not ok:
             errs.append(what)
 
-    # ---- 臂 A：回放（无删除）+ 提问（臂间 reset 隔离，防旧链假命中）----
-    reset_cache(base)
-    turns_a, _, _, _ = replay(base, record, n_turns, keep, False, ck, "A-")
-    a = ask(base, record, n_msgs, set(), q, gen)
-    if "err" in a or errs:
-        result["status"] = "error"
-        result["error"] = f"{errs} {a.get('body', '')}"
-        return result
-    # ---- 臂 C：批删对照（A 链上客户端修剪重发，无手术——设计上紧随 A）----
-    batch_drop = {tid for tid, _ in record["_refs"][:-keep]}
-    c = ask(base, record, n_msgs, batch_drop, q, gen)
-    # ---- 臂 B：滑窗回放（内联删除）+ 提问（含补删）----
-    reset_cache(base)
-    turns_b, dropped_b, _, _ = replay(base, record, n_turns, keep, True,
-                                      ck, "B-", mode="inline")
-    all_refs = [tid for tid, _ in record["_refs"]]
-    live_b = [t for t in all_refs if t not in dropped_b]
-    ask_dels = live_b[:-keep] if len(live_b) > keep else []
-    b = ask(base, record, n_msgs, dropped_b, q, gen, extra_dels=ask_dels)
-    if "err" in b or errs:
-        result["status"] = "error"
-        result["error"] = f"{errs} {b.get('body', '')}"
-        return result
-    # ---- 臂 BS：滑窗墓碑删除 + 删除即注入摘要日志 + 提问 ----
-    reset_cache(base)
-    turns_bs, dropped_bs, tomb_texts, notes = replay(
-        base, record, n_turns, keep, True, ck, "BS-", mode="tomb",
-        summaries=summaries)
-    live_bs = [t for t in all_refs if t not in dropped_bs]
-    ask_dels_bs = live_bs[:-keep] if len(live_bs) > keep else []
-    del_ms_bs = 0.0
-    for t in ask_dels_bs:
-        st, rr = delete_tomb(base, "default", t)
-        if st != 200:
-            ck(f"BS-askdel {t[-8:]} HTTP {st}", False)
-            continue
-        for d in rr.get("deleted", []):
-            del_ms_bs += d.get("surgery_ms", 0) or 0
-            if d.get("tombstone_text"):
-                tomb_texts[d["cache_reference"]] = d["tombstone_text"]
-        dropped_bs.add(t)
-    tail_note = (note_text(len(notes) + 1,
-                           [BENCH.seg_summary(record, t, summaries)
-                            for t in ask_dels_bs])
-                 if ask_dels_bs else None)
-    bs = ask(base, record, n_msgs, dropped_bs, q, gen,
-             tomb_texts=tomb_texts or None, notes=notes,
-             tail_note=tail_note)
-    if "err" in bs or errs:
-        result["status"] = "error"
-        result["error"] = f"{errs} {bs.get('body', '')}"
-        return result
+    arms_cfg = [
+        ("A", "plain", False), ("B", "inline", True),
+        ("BS", "tomb", True), ("C", "naive", True),
+    ]
+    arm_out = {}
+    for name, mode, sliding in arms_cfg:
+        reset_cache(base)
+        turns, dropped, tomb_texts, notes, crecs = replay(
+            base, record, n_turns, keep, sliding, ck, f"{name}-",
+            mode=mode, summaries=summaries, gen=gen, closures=closures,
+            final_q=(last_q if need_final_ask else None))
+        miss = sum((t.get("prompt") or 0) - (t.get("cached") or 0)
+                   for t in turns if "err" not in t)
+        fa_miss = sum((c["prompt"] or 0) - (c["cached"] or 0)
+                      for c in crecs if c.get("prompt"))
+        arm_out[name] = {
+            "turns": turns, "closures": crecs,
+            "dropped": len(dropped),
+            "note_batches": len(notes),
+            "replay_recompute": miss,
+            "closure_recompute": fa_miss,
+            "total_recompute": miss + fa_miss,
+            "surgery_ms": sum(t.get("surgery_ms", 0) for t in turns
+                              if "err" not in t),
+        }
+        if errs:
+            result["status"] = "error"
+            result["error"] = f"{errs}"
+            return result
 
-    def miss(t):
-        return (t.get("prompt") or 0) - (t.get("cached") or 0)
+    # 逐话题对比：录制答案 vs 各臂（有录制时）；vs A（始终）
+    for name in ("B", "BS", "C"):
+        arm_out[name]["cmp_recorded"] = [
+            compare_answers(c["recorded"], c["reply"])
+            for c in arm_out[name]["closures"] if c.get("recorded")]
+        arm_out[name]["cmp_vs_A"] = [
+            compare_answers(a["reply"], c["reply"])
+            for a, c in zip(arm_out["A"]["closures"],
+                            arm_out[name]["closures"])]
 
-    ra = sum(miss(t) for t in turns_a if "err" not in t)
-    rb = sum(miss(t) for t in turns_b if "err" not in t)
-    rbs = sum(miss(t) for t in turns_bs if "err" not in t)
-    sw_del = sum(t.get("deleted", 0) for t in turns_b if "err" not in t) \
-        + b.get("deleted", 0)
-    sw_segs = sum(t.get("deleted_segs", 0)
-                  for t in turns_b if "err" not in t) + len(ask_dels)
-    result.update({
-        "status": "ok",
-        "arm_A": {**a, "replay_recompute": ra,
-                  "total_recompute": ra + a["recomputed"]},
-        "arm_B": {**b, "replay_recompute": rb,
-                  "replay_deleted": sum(t.get("deleted", 0)
-                                        for t in turns_b if "err" not in t),
-                  "replay_surgery_ms": sum(t.get("surgery_ms", 0)
-                                           for t in turns_b
-                                           if "err" not in t),
-                  "ask_deleted": b.get("deleted", 0),
-                  "total_recompute": rb + b["recomputed"]},
-        "arm_BS": {**bs, "replay_recompute": rbs,
-                   "replay_surgery_ms": (
-                       sum(t.get("surgery_ms", 0) for t in turns_bs
-                           if "err" not in t) + round(del_ms_bs, 1)),
-                   "note_batches": len(notes) + (1 if tail_note else 0),
-                   "total_recompute": rbs + bs["recomputed"]},
-        "arm_C": {**c, "total_recompute": ra + c.get("recomputed", 0)},
-        "turns_A": turns_a, "turns_B": turns_b, "turns_BS": turns_bs,
-        "sw_del_tokens": sw_del,
-        "sw_del_segs": sw_segs,
-    })
-    result["compare_AB"] = compare_answers(a["reply"], b["reply"])
-    result["compare_ABS"] = compare_answers(a["reply"], bs["reply"])
-    result["compare_AC"] = compare_answers(a["reply"], c.get("reply", ""))
+    result.update({"status": "ok"})
+    for name in ("A", "B", "BS", "C"):
+        result[f"arm_{name}"] = arm_out[name]
+    result["turns_A"] = arm_out["A"]["turns"]
+    result["turns_B"] = arm_out["B"]["turns"]
+    result["turns_BS"] = arm_out["BS"]["turns"]
+    result["turns_C"] = arm_out["C"]["turns"]
+    sw = arm_out["B"]
+    result["sw_del_segs"] = sw["dropped"]
+    result["sw_del_tokens"] = sum(t.get("deleted", 0) for t in sw["turns"]
+                                  if "err" not in t)
     return result
 
 
@@ -411,15 +470,20 @@ def summarize(results):
         agg["avg_total_recompute"] = {
             arm: round(sum(r[arm]["total_recompute"] for r in ok) / len(ok))
             for arm in arms}
-        agg["avg_ask_hit"] = {
-            arm: round(sum(
-                (r[arm]["cached"] / r[arm]["prompt"])
-                for r in ok if r[arm].get("prompt")) / len(ok), 3)
-            for arm in arms}
+        # 逐话题提问命中（closure/final 轮）
+        for arm in arms:
+            hits, prs = [], []
+            for r in ok:
+                for c in r[arm]["closures"]:
+                    if c.get("prompt"):
+                        hits.append(c["cached"])
+                        prs.append(c["prompt"])
+            if prs:
+                agg.setdefault("avg_question_hit", {})[arm] = round(
+                    sum(hits) / sum(prs), 3)
         agg["sw_vs_batch_saved"] = round(
-            sum(r["arm_C"]["total_recompute"] - r["arm_B"]["total_recompute"]
-                for r in ok) / len(ok))
-        # 愈合证据：删除轮 vs 下一轮命中率（B 与 BS 分别统计）
+            sum(r["arm_C"]["total_recompute"]
+                - r["arm_BS"]["total_recompute"] for r in ok) / len(ok))
         for arm_key, turns_key in (("B", "turns_B"), ("BS", "turns_BS")):
             dip, heal = [], []
             for r in ok:
@@ -465,6 +529,17 @@ td,th{border:1px solid #e3e5ea;padding:4px 10px;text-align:left}th{background:#f
 .qbox pre{margin:0;padding:10px 12px;font-size:13px;white-space:pre-wrap;word-break:break-word;background:#fff}"""
 
 
+def _qh(arm):
+    """逐话题命中汇总（cached总和/prompt总和）。"""
+    cs = [c for c in arm["closures"] if c.get("prompt")]
+    if not cs:
+        return "-"
+    return "%d/%d=%.0f%%" % (sum(c["cached"] for c in cs),
+                             sum(c["prompt"] for c in cs),
+                             100 * sum(c["cached"] for c in cs)
+                             / max(1, sum(c["prompt"] for c in cs)))
+
+
 def esc(s):
     return html.escape(str(s if s is not None else ""))
 
@@ -484,32 +559,30 @@ def _turn_rows(turns):
         del_cell = ""
         if t.get("deleted_segs"):
             del_cell = f'{t["deleted"]} / {t["deleted_segs"]}段'
+        mark = "★" if t.get("closure") else ""
         rows.append(
-            f'<tr><td>t{t["turn"]}</td>'
+            f'<tr><td>{mark} t{t["turn"]}</td>'
             f'<td><span class="{cls}" style="width:{w * 3}px"></span></td>'
             f'<td>{t.get("prompt")}</td><td>{t.get("cached")} '
             f'({pct}%)</td>'
             f'<td>{del_cell}</td>'
-            f'<td>{t.get("surgery_ms") or ""}</td></tr>')
+            f'<td>{t.get("s")}</td></tr>')
     return "".join(rows)
 
 
 def render_html(data, out_path):
     agg, results = data.get("aggregate", {}), data.get("results", [])
+    qh = agg.get("avg_question_hit", {})
     cards = [(agg.get("files", 0), "轨迹文件"),
              (f"{agg.get('ok', 0)}/{agg.get('files', 0)}", "四臂成功"),
-             (agg.get("avg_ask_hit", {}).get("arm_A", 0), "A 提问命中"),
-             (agg.get("avg_ask_hit", {}).get("arm_B", 0), "B 滑窗提问命中"),
-             (agg.get("avg_ask_hit", {}).get("arm_BS", 0), "BS 滑窗墓碑提问命中"),
-             (agg.get("avg_ask_hit", {}).get("arm_C", 0), "C 批删提问命中"),
-             (agg.get("avg_total_recompute", {}).get("arm_B", 0), "B 全程重算 tok"),
-             (agg.get("avg_total_recompute", {}).get("arm_BS", 0), "BS 全程重算 tok"),
-             (agg.get("avg_total_recompute", {}).get("arm_C", 0), "C 全程重算 tok"),
-             (f"{agg.get('sw_vs_batch_saved', 0)}", "滑窗 vs 批删 每条节省 tok")]
-    if agg.get("hit_on_delete_turn_B") is not None:
-        cards.append((f"{agg['hit_on_delete_turn_B']}→"
-                      f"{agg.get('hit_on_next_turn_B')}",
-                      "B 删除轮→下一轮命中（愈合）"))
+             (qh.get("arm_A", 0), "A 逐话题提问命中"),
+             (qh.get("arm_B", 0), "B 滑窗提问命中"),
+             (qh.get("arm_BS", 0), "BS 滑窗墓碑+摘要提问命中"),
+             (qh.get("arm_C", 0), "C 朴素修剪提问命中"),
+             (agg.get("avg_total_recompute", {}).get("arm_A", 0), "A 全程重算"),
+             (agg.get("avg_total_recompute", {}).get("arm_B", 0), "B 全程重算"),
+             (agg.get("avg_total_recompute", {}).get("arm_BS", 0), "BS 全程重算"),
+             (agg.get("avg_total_recompute", {}).get("arm_C", 0), "C 全程重算")]
     if agg.get("hit_on_delete_turn_BS") is not None:
         cards.append((f"{agg['hit_on_delete_turn_BS']}→"
                       f"{agg.get('hit_on_next_turn_BS')}",
@@ -527,44 +600,55 @@ def render_html(data, out_path):
                 f'</span></h3></div>')
             continue
         a, b, bs, c = r["arm_A"], r["arm_B"], r["arm_BS"], r["arm_C"]
+        # 逐话题：提问 + 录制答案 + 四臂生成答案
+        topics = []
+        for ci in range(len(a["closures"])):
+            ca = a["closures"][ci]
+            arms_html = "".join(
+                f'<div class="box"><div class="hd hd-{k.lower()}">'
+                f'{n} · 命中 {cxi["cached"]}/{cxi["prompt"]}'
+                f'（{round(100 * cxi["cached"] / max(1, cxi["prompt"]))}%）'
+                f'</div><pre>{esc(cxi["reply"])}</pre></div>'
+                for n, k, cxi in (("A", "a", ca), ("B", "b", b["closures"][ci]),
+                                  ("BS", "bs", bs["closures"][ci]),
+                                  ("C", "c", c["closures"][ci])))
+            rec_html = ""
+            if ca.get("recorded"):
+                rec_html = (f'<div class="qbox"><div class="qh">'
+                            f'录制终答（t{ca["turn"]}，ground truth）'
+                            f'</div><pre>{esc(ca["recorded"])}</pre></div>')
+            topics.append(f"""
+<h2 style="margin:18px 0 6px">话题 {ci + 1}（t{ca["turn"]}
+{'· 末轮补问' if ca.get("final") else '· 闭环轮'}）</h2>
+<div class="qbox"><div class="qh">提问</div>
+<pre>{esc(ca.get("question") or "")}</pre></div>
+{rec_html}
+<div class="ans">{arms_html}</div>""")
         files_html.append(f"""
 <div class="file"><h3>#{idx + 1} {esc(r["file"])}（{r["turns"]} 轮，
-tool_result {r["tool_results_total"]} 个，滑窗删
-{r["sw_del_segs"]} 段/{r["sw_del_tokens"]} tok，BS 摘要
-{bs.get("note_batches", 0)} 批）</h3>
+tool_result {r["tool_results_total"]} 个，话题 {len(a["closures"])} 个，
+滑窗删 {b["dropped"]} 段，BS 摘要 {bs["note_batches"]} 批）</h3>
 <table><tr><th></th><th>A 基线</th><th>B 滑窗</th>
-<th>BS 滑窗墓碑+摘要</th><th>C 批删</th></tr>
-<tr><td>提问 命中/重算</td><td>{a["cached"]}/{a["recomputed"]}</td>
-<td>{b["cached"]}/{b["recomputed"]}</td>
-<td>{bs["cached"]}/{bs["recomputed"]}</td>
-<td>{c["cached"]}/{c["recomputed"]}</td></tr>
-<tr><td>全程总重算（回放+提问）</td><td>{a["total_recompute"]}</td>
-<td>{b["total_recompute"]}</td><td>{bs["total_recompute"]}</td>
-<td>{c["total_recompute"]}</td></tr>
-<tr><td>回答判定（vs A）</td>
-<td colspan="4">AB {esc(json.dumps(r["compare_AB"], ensure_ascii=False))}
-　ABS {esc(json.dumps(r["compare_ABS"], ensure_ascii=False))}
-　AC {esc(json.dumps(r["compare_AC"], ensure_ascii=False))}</td></tr>
-</table>
-<h2 style="margin:14px 0 6px">B 滑窗逐轮（红条=发生删除的轮）</h2>
+<th>BS 滑窗墓碑+摘要</th><th>C 朴素修剪</th></tr>
+<tr><td>全程总重算（含逐话题生成）</td>
+<td>{a["total_recompute"]}</td><td>{b["total_recompute"]}</td>
+<td>{bs["total_recompute"]}</td><td>{c["total_recompute"]}</td></tr>
+<tr><td>手术 ms</td><td></td><td>{b["surgery_ms"]}</td>
+<td>{bs["surgery_ms"]}</td><td>（无手术）</td></tr></table>
+{''.join(topics)}
+<h2 style="margin:18px 0 6px">B 滑窗逐轮（红条=删除轮，★=话题生成轮）</h2>
 <table><tr><th>轮</th><th></th><th>prompt</th><th>命中</th>
-<th>删除 tok</th><th>手术 ms</th></tr>{_turn_rows(r["turns_B"])}</table>
-<h2 style="margin:14px 0 6px">BS 滑窗墓碑逐轮（红条=发生删除的轮）</h2>
+<th>删除 tok</th><th>耗时 s</th></tr>{_turn_rows(r["turns_B"])}</table>
+<h2 style="margin:14px 0 6px">BS 滑窗墓碑逐轮</h2>
 <table><tr><th>轮</th><th></th><th>prompt</th><th>命中</th>
-<th>删除 tok</th><th>手术 ms</th></tr>{_turn_rows(r["turns_BS"])}</table>
-<div class="qbox"><div class="qh">提问（原始用户问题）</div>
-<pre>{esc(r.get("question", ""))}</pre></div>
-<div class="ans">
-<div class="box"><div class="hd hd-a">A · 不删除</div><pre>{esc(a["reply"])}</pre></div>
-<div class="box"><div class="hd hd-b">B · 滑窗删除</div><pre>{esc(b["reply"])}</pre></div>
-<div class="box"><div class="hd hd-bs">BS · 滑窗墓碑+摘要日志</div><pre>{esc(bs["reply"])}</pre></div>
-<div class="box"><div class="hd hd-c">C · 批删</div><pre>{esc(c["reply"])}</pre></div>
-</div></div>""")
+<th>删除 tok</th><th>耗时 s</th></tr>{_turn_rows(r["turns_BS"])}</table>
+</div>""")
     page = f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<title>滑动窗口 vs 批删 测试报告</title><style>{CSS}</style></head>
-<body><div class="wrap"><h1>滑动窗口删除 vs 终态批删（真实 agent 节奏）</h1>
+<title>agent 节奏多话题测试报告</title><style>{CSS}</style></head>
+<body><div class="wrap"><h1>真实 agent 节奏（逐轮滑窗删除 · 逐话题生成）</h1>
 <div class="meta">策略 保留最近 {esc(data.get('keep_recent', '?'))} 个
-tool_result · 生成上限 {('不限制' if not data.get('gen_tokens')
+tool_result · 话题闭环轮/末轮补问完整生成 · 生成答案自洽续写历史
+· 生成上限 {('不限制' if not data.get('gen_tokens')
 else str(data.get('gen_tokens')) + ' tok')}</div>
 <h2>总览</h2><div class="cards">{cards_html}</div>
 <h2>逐轨迹</h2>{''.join(files_html)}</div></body></html>"""
@@ -638,14 +722,12 @@ def main():
         if r.get("status") == "ok":
             a, b, bs, c = (r["arm_A"], r["arm_B"], r["arm_BS"],
                            r["arm_C"])
-            print(f"   全程重算 A={a['total_recompute']} "
-                  f"B(滑窗)={b['total_recompute']} "
-                  f"BS(滑窗墓碑+摘要)={bs['total_recompute']} "
-                  f"C(批删)={c['total_recompute']}   "
-                  f"提问命中 A={a['cached']}/{a['prompt']} "
-                  f"B={b['cached']}/{b['prompt']} "
-                  f"BS={bs['cached']}/{bs['prompt']} "
-                  f"C={c['cached']}/{c['prompt']}", flush=True)
+            nq = len(a["closures"])
+            print(f"   话题 {nq} 个 | 全程重算 A={a['total_recompute']} "
+                  f"B={b['total_recompute']} BS={bs['total_recompute']} "
+                  f"C={c['total_recompute']}   "
+                  f"逐话题命中 A={_qh(a)} B={_qh(b)} BS={_qh(bs)} "
+                  f"C={_qh(c)}", flush=True)
         else:
             print(f"   [{r.get('status')}] "
                   f"{(r.get('reason') or r.get('error') or '')[:120]}",
