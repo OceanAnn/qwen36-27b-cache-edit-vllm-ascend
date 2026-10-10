@@ -15,6 +15,16 @@
 [docs/position-calibration-math.md](docs/position-calibration-math.md)，
 agent 流测试计划见 [docs/AGENT-TEST.md](docs/AGENT-TEST.md)。
 
+**按需选读**：
+- [docs/DESIGN-SIMPLE.md](docs/DESIGN-SIMPLE.md) —— ★ 简洁设计（功能/实现
+  逻辑/agent 侧输入，5 分钟了解全貌）
+- [docs/DESIGN-DETAILED.md](docs/DESIGN-DETAILED.md) —— ★ 详细设计（模块
+  级实现 + 完整真实 agent 场景用例：注册→删除→手术→摘要→命中全流程）
+- [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md) —— ★ agent 集成
+  指南（契约清单 + 可复制参考客户端 + 排错）
+- [docs/API-REFERENCE.md](docs/API-REFERENCE.md) —— 接口速查（端点/字段/
+  错误码/环境变量）
+
 ---
 
 ## 目录结构
@@ -24,6 +34,10 @@ qwen36-27b-cache-edit-vllm-ascend/
 ├── README.md                    # 本文件（使用说明）
 ├── docs/
 │   ├── DESIGN.md                # 设计文档（语义/架构/算法/验证）
+│   ├── DESIGN-SIMPLE.md         # ★ 简洁设计（功能/实现逻辑/agent 侧输入）
+│   ├── DESIGN-DETAILED.md       # ★ 详细设计（实现细节 + 真实场景用例）
+│   ├── AGENT-INTEGRATION.md     # ★ agent 集成指南（契约 + 参考客户端）
+│   ├── API-REFERENCE.md         # 接口速查（端点/字段/错误码）
 │   ├── AGENT-TEST.md            # 真实 agent 流模拟测试计划（27 用例）与结果
 │   ├── T3-BENCH.md              # ★ T3-Bench 三臂终态基准规范（含 agent 指令模板）
 │   ├── LAZY-BENCH-GUIDE.md      # 懒删除基准测试部署指南（其他机器复现）

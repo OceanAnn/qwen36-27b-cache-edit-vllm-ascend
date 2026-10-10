@@ -1,0 +1,277 @@
+# Agent 侧集成指南（Cache Edit 插件）
+
+> 面向把删除能力接入真实 agent/网关的开发者。协议概念见
+> [DESIGN-SIMPLE.md](DESIGN-SIMPLE.md) §6；接口字段见 [API-REFERENCE.md](API-REFERENCE.md)。
+> 本文的参考客户端代码与测试基准（bench_lazy_delete.build_msgs）语义
+> **逐位一致**，可直接复制改造。
+
+## 0. 前置条件
+
+- serve 已运行且插件挂载：`curl -s http://<host>:8915/v1/cache/edit/health`
+  → `{"ok":true,...}`
+- agent 会话内 tool_result 携带唯一 `tool_use_id`
+- （可选）为将来要删除的 tool_result 预生成摘要（≤100 字要点：
+  结论数字 + 关键属性 + 时间范围）
+
+## 1. 集成三步
+
+```
+① 每轮 chat：messages + cache_labels（段全文 + occurrence）
+② 删除时：POST /v1/cache_edits（tombstone:true），保存回执 tombstone_text
+③ 删除后第一次重发：被删段位置回填 tombstone_text、空壳保留、
+   末条 user 消息尾部追加摘要段；之后摘要随历史，不再重复加
+```
+
+## 2. 参考客户端（可直接复制）
+
+```python
+"""cache_edit_client.py — Cache Edit 协议参考客户端。
+
+与 bench_lazy_delete.build_msgs（实测基准）语义逐位一致：
+  - 标签 content 与渲染文本逐字一致（消息首段 lstrip / 末段 rstrip）
+  - occurrence = 段自身位置之前全文出现次数 + 1（嵌套出现计入）
+  - 重发：墓碑逐字回填、空消息壳保留、摘要尾部追加
+"""
+import json
+import urllib.request
+
+BASE = "http://localhost:8915"
+SEP = "\x00"      # 消息边界分隔符（标签不可能跨消息匹配，等价模板标记隔断）
+
+
+def _ser_tool_result(b):
+    c = b.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "".join(x.get("text", "") for x in c
+                       if isinstance(x, dict) and x.get("type") == "text")
+    return json.dumps(c, ensure_ascii=False)
+
+
+def _ser_assistant(m):
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    parts = []
+    for b in c or []:
+        t = b.get("type")
+        if t == "text":
+            parts.append(b.get("text", ""))
+        elif t == "tool_use":
+            raw = b.get("input")
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                args = raw
+            parts.append("<tool_call>\n%s\n</tool_call>"
+                         % json.dumps({"name": b.get("name"), "arguments": args},
+                                      ensure_ascii=False))
+    return "\n".join(p for p in parts if p)
+
+
+def prepare_request(messages, deleted=None, tombstones=None,
+                    summaries=None):
+    """构造 (可发送 messages, cache_labels)。
+
+    messages: OpenAI 风格；user 的 content 为块数组，tool_result 块含
+              tool_use_id；assistant 可为字符串或块数组（自动序列化）
+    deleted:  已删除 tid 集合（重发剔除）
+    tombstones: {tid: 回执 tombstone_text}（原位回填）
+    summaries: {tid: 摘要}——仅在删除后第一次重发传入，之后勿再传
+    """
+    deleted, tomb = set(deleted or {}), tombstones or {}
+    out, marks, seen = [], [], set()
+    for m in messages:
+        if m["role"] == "assistant":
+            out.append({"role": "assistant", "content": _ser_assistant(m)})
+            continue
+        c = m.get("content")
+        if m["role"] == "system":
+            out.append({"role": "system", "content": c})
+            continue
+        if isinstance(c, str):
+            out.append({"role": m["role"], "content": c + "\n"})
+            continue
+        segs, dropped = [], False
+        for b in c or []:
+            if b.get("type") == "tool_result":
+                tid = b.get("tool_use_id")
+                if tid in deleted:
+                    dropped = True
+                    if tid in tomb:            # 墓碑原位回填（逐字）
+                        segs.append([tomb[tid], None])
+                    continue
+                segs.append([_ser_tool_result(b) + "\n", tid])
+            elif b.get("type") == "text":
+                segs.append([b.get("text", "") + "\n", None])
+        # 首尾空白对齐渲染（chat template 会 strip 消息 content 首尾）
+        while segs and not segs[0][0].strip():
+            segs.pop(0)
+        if segs:
+            segs[0][0] = segs[0][0].lstrip()
+        while segs and not segs[-1][0].strip():
+            segs.pop()
+        if segs:
+            segs[-1][0] = segs[-1][0].rstrip()
+        if segs:
+            off = 0
+            for txt, tid in segs:
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    marks.append((len(out), off, txt, tid))
+                off += len(txt)
+            out.append({"role": m["role"],
+                        "content": "".join(t for t, _ in segs)})
+        elif dropped:
+            out.append({"role": m["role"], "content": ""})  # 空壳，勿跳过
+    # occurrence v2：渲染全文出现序（与服务端 _find_occurrence 同为 pos+1 步进）
+    full = SEP.join(x["content"] for x in out)
+    base, acc = [], 0
+    for x in out:
+        base.append(acc)
+        acc += len(x["content"]) + len(SEP)
+    labels = []
+    for mi, off, txt, tid in marks:
+        own = base[mi] + off
+        cnt, p = 0, full.find(txt)
+        while 0 <= p < own:
+            cnt += 1
+            p = full.find(txt, p + 1)
+        lb = {"cache_reference": tid, "content": txt}
+        if cnt + 1 > 1:
+            lb["occurrence"] = cnt + 1
+        labels.append(lb)
+    # 摘要尾段（新增 token 区，不碰链内对齐）
+    if summaries:
+        note = ("\n[已删除数据摘要] 以下要点来自本会话已清理的历史工具查询"
+                "结果（原文已删除，明细不可用；如需摘要之外的数据，请重新"
+                "调用对应 tool_call 获取）：\n"
+                + "\n".join("- " + s for s in summaries.values()))
+        if out and out[-1]["role"] == "user":
+            out[-1]["content"] += note
+        else:
+            out.append({"role": "user", "content": note})
+    return out, labels
+
+
+def chat(messages, labels, sid, max_tokens=1024, stream=False):
+    body = {"messages": messages, "session_id": sid,
+            "cache_labels": labels, "max_tokens": max_tokens,
+            "temperature": 0}
+    if stream:
+        body["stream"] = True
+        # 流式按 SSE 解析，略——与普通 OpenAI 流式一致
+    req = urllib.request.Request(
+        BASE + "/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return json.loads(r.read())
+
+
+def delete_segments(sid, tids, tombstone=True):
+    """删除并返回 {tid: tombstone_text}（重发回填用）。"""
+    body = {"session_id": sid, "tombstone": tombstone,
+            "edits": [{"type": "delete", "cache_reference": t}
+                      for t in tids]}
+    req = urllib.request.Request(
+        BASE + "/v1/cache_edits",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        resp = json.loads(r.read())
+    if resp.get("errors"):
+        raise RuntimeError(resp["errors"])
+    return {d["cache_reference"]: d.get("tombstone_text")
+            for d in resp.get("deleted", [])}
+```
+
+### 典型 agent 循环接入
+
+```python
+history = [...]                       # agent 自己维护的原始会话结构
+tomb, deleted, pending_summaries = {}, set(), {}
+
+def on_turn(user_msg):
+    msgs, labels = prepare_request(history, deleted, tomb)
+    return chat(msgs, labels, sid="sess-1")
+
+def on_cleanup(tids_to_delete, summaries):
+    """合规清理钩子：删除 + 记录摘要（下次 on_turn 自动生效）"""
+    tomb.update(delete_segments("sess-1", tids_to_delete))
+    deleted |= set(tids_to_delete)
+    pending_summaries.update(summaries)      # 删除后第一次重发时进入上下文
+```
+
+## 3. 契约清单（违反即 404 / 命中崩 0，全部有实测教训）
+
+| # | 规则 | 违反后果（真实案例） |
+|---|---|---|
+| 1 | label content 与渲染文本**逐字一致**（首段 lstrip / 末段 rstrip） | 前导 `\n` 错借模板换行 → 链与重发差 1 token → B 臂命中 0% |
+| 2 | occurrence 按**渲染全文出现序**（嵌套出现计入） | 前缀嵌套数据（截断/回显）→ 锚点整体错位 → not tracked 404 + 手术错靶 |
+| 3 | 被删段重发 = 回执 `tombstone_text` **逐字**回填 | 自行改写墓碑文本 → 分叉 → 命中从该块清零 |
+| 4 | 段全删的消息保留**空壳**（content=""） | 跳过空消息 → ask 序列与链分叉 → 命中崩到全重算水平 |
+| 5 | 摘要只加一次（删除后第一次重发），之后随历史 | 重复追加 = 冗余 token（不致命，但浪费） |
+
+## 4. 错误处理
+
+| 现象 | 含义 | 处理 |
+|---|---|---|
+| 400 content not found | 标签文本与渲染不一致 / occurrence 越界 | 检查契约 1、2；`tools_nest_dump.py` 定位 |
+| 404 not tracked | ref 未注册 / 被先前手术丢弃（错锚征兆）| `GET /v1/cache/refs?session_id=` 查在册；跑数据预检（§5） |
+| 409 already deleted | 重复删除 | 幂等忽略 |
+| 409 ambiguous | 批次跨多条链 | 拆分调用 |
+| 删除 200 但下轮命中暴跌 | 重发与链分叉（契约 1/3/4 违反） | `tools_diag_align.py` 找首个分叉 token |
+
+## 5. 上线前数据预检（对轨迹文件跑，无 NPU）
+
+```bash
+python3 -X utf8 tools_prefix_check.py <轨迹目录>   # 前缀嵌套（客户端须实现契约2）
+python3 -X utf8 tools_dup_check.py <轨迹目录>      # 重复 tid / occurrence 错位 / 404 仿真
+python3 -X utf8 tools_nest_dump.py <文件>          # 嵌套段落原文 dump + 锚定验证
+```
+
+## 6. 验收测试
+
+```bash
+# 冒烟（10 项协议检查）
+python3 -X utf8 test_serve_mode.py
+# 三臂基准（你的数据；BS 臂需 abstract/<同名>.jsonl 摘要文件）
+python3 -X utf8 tools_make_abstract.py --dataset <数据目录> --abstract-dir abstract
+python3 -X utf8 bench_lazy_delete.py --dataset <数据目录> --arms A,B,BS \
+    --port 8915 --out-dir results_check --abstract-dir abstract
+python3 -X utf8 visualize_bench.py results_check
+```
+
+通过标准：0 错误、无 not tracked；B 臂命中 ≥96%（实测 98.9-99.9%）；
+BS 臂 ≥93%（实测 96.3-96.8%）；B/BS 的 TTFT 与 A 同量级（0.5-1.5s）。
+
+## 7. FAQ
+
+**Q：删除后模型还会"记得"被删数据吗？**
+纯删除（B 臂）下 GDN 递推状态有残影，高重复数值可能被"回忆"出来（实测：
+109 条失败记录被引用）。这是模型固有性质，prompt 压制无效。**必须用
+墓碑（BT/BS）+ 摘要**：墓碑给出"数据不可用"信号，摘要给出合法出处，
+回答内容完全跟随摘要（实测零编造）。
+
+**Q：摘要什么时候进上下文？**
+删除后的**第一次重发**，追加在当时末条 user 消息尾部（新 token 区）；
+之后随历史自动重发。多次删除各自的摘要各自进入。
+
+**Q：occurrence 什么时候 > 1？**
+同一 tool_result 文本在 prompt 里出现多次时：完全相同的重复段（第 k 个
+occurrence=k）；文本嵌在其他段内（嵌套出现也计数）。参考客户端已自动
+计算，无需手工传。
+
+**Q：能不能不传 cache_labels？**
+可以——无扩展字段的请求 100% 走原生路径。但没打标的段无法删除。
+
+**Q：serve 重启会怎样？**
+账本经 WAL 自动重建（会话/链/标签/懒删除队列）；引擎 KV 缓存清空，
+后续请求自然重新填充。删除操作不需要重放。
+
+---
+
+相关文档：[DESIGN-SIMPLE.md](DESIGN-SIMPLE.md) · [DESIGN-DETAILED.md](DESIGN-DETAILED.md)
+（含完整场景用例）· [API-REFERENCE.md](API-REFERENCE.md) · [LAZY-BENCH-GUIDE.md](LAZY-BENCH-GUIDE.md)（部署）
