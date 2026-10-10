@@ -30,7 +30,8 @@ from precision_test import assemble, compare_answers  # noqa: E402
 MODEL = os.environ.get("SERVE_MODEL", "qwen36-27b")
 
 
-def chat(base, messages, labels=None, edits=None, max_tokens=512, window=0):
+def chat(base, messages, labels=None, edits=None, max_tokens=512, window=0,
+         tombstone=False):
     body = {"model": MODEL, "messages": messages, "temperature": 0}
     if max_tokens:      # 0/None = 不限制（服务端默认：生成到 EOS 或上下文上限）
         body["max_tokens"] = max_tokens
@@ -39,6 +40,8 @@ def chat(base, messages, labels=None, edits=None, max_tokens=512, window=0):
     if edits:
         body["cache_edits"] = edits
         body["window_blocks"] = window
+        if tombstone:
+            body["tombstone"] = True  # 内联墓碑删除（回执含 tombstone_text）
     req = urllib.request.Request(
         base + "/v1/chat/completions", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"}, method="POST")

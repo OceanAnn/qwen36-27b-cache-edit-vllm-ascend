@@ -363,13 +363,14 @@ def tool_refs(record):
     return out
 
 
-def build_msgs(record, drop_ids=None, tombstones=None):
+def build_msgs(record, drop_ids=None, tombstones=None, upto=None):
     """构造 serve messages + 保留段 labels。
 
     drop_ids：被删 tool_result 集合；tombstones：{tid: 墓碑文本}（BT 臂）——
     被删段**原位替换**为回执下发的精确标记文本（含被删段尾随 \\n 的整段
     替换，与手术构造的替换链逐字对齐）。无 tombstones 的 tid 走纯移除
-    （B/BN/C 臂，对齐压缩链）。
+    （B/BN/C 臂，对齐压缩链）。upto：只取 record 消息序列的前 upto 条
+    （滑窗逐轮回放用——每轮 occurrence 在该轮消息集上重算）。
 
     occurrence 语义（v2，按渲染文本实际出现序）：occurrence = 该段自身
     位置之前，其完整标签文本在**全文**（含嵌在其他段内的出现）中的出现
@@ -382,7 +383,9 @@ def build_msgs(record, drop_ids=None, tombstones=None):
     out = [{"role": "system", "content": record["_system"]}]
     seen_tid = set()   # 同 tool_use_id 多处出现只标第一处
     seg_marks = []     # (msg_idx, 段在消息 content 内偏移, txt, tid)
-    for m in record["request"]["messages"]:
+    src_msgs = (record["request"]["messages"][:upto]
+                if upto is not None else record["request"]["messages"])
+    for m in src_msgs:
         if m["role"] == "assistant":
             out.append({"role": "assistant", "content": _serialize_assistant(m)})
             continue
