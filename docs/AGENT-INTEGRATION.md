@@ -2,6 +2,9 @@
 
 > 面向把删除能力接入真实 agent/网关的开发者。协议概念见
 > [DESIGN-SIMPLE.md](DESIGN-SIMPLE.md) §6；接口字段见 [API-REFERENCE.md](API-REFERENCE.md)。
+> **为什么契约长这样**：定位/修改/命中三大机制的推导见
+> [DESIGN-DETAILED.md](DESIGN-DETAILED.md) §2——尤其 §2.3 命中机制解释了
+> "为什么 1 token 不对齐就全崩"。
 > 本文的参考客户端代码与测试基准（bench_lazy_delete.build_msgs）语义
 > **逐位一致**，可直接复制改造。
 
