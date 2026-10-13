@@ -7,13 +7,17 @@
 都有"愈合轮"（下一轮重算尾部、注册完整新链），缺口不累积；批删的
 链式传导损失（~0.4 块/段）会一次爆发。
 
-每文件四臂（同一多轮消息形态，逐轮 max_tokens=1 回放 + 终态真生成）：
+每文件四臂（同一多轮消息形态，逐轮 max_tokens=1 回放 + 终态真生成；
+inline-only 协议——独立编辑端点已移除，删除全部经 chat body 的
+cache_edits 指令块）：
   A  基线：逐轮回放（无删除）→ 提问（原始问题）
   B  滑窗：逐轮回放 + 每轮滑窗删除（保留最近 K 个 tool_result）→ 提问
-  BS 滑窗墓碑+摘要：同 B 策略，但删除走独立墓碑端点（回执标记文本
-     原位替换），且**每批删除即注入摘要日志**（独立 user 消息追加在
-     该轮末尾，历史只增不改——真实 agent 的记忆日志语义；摘要来自
-     abstract/<同名>.jsonl，缺条目启发式兜底）→ 提问
+  BS 滑窗墓碑+摘要：同 B 策略，删除带 tombstone（marker 按 health 发布
+     模板本地预计算、原位置入本轮消息——删除随本轮请求内联执行，与替换
+     链对齐；回执标记文本为权威，后续轮以回执为准回填），且**每批删除
+     即注入摘要日志**（独立 user 消息追加在该轮末尾，历史只增不改——
+     真实 agent 的记忆日志语义；摘要来自 abstract/<同名>.jsonl，缺条目
+     启发式兜底）→ 提问
   C  批删：复用 A 的回放链 → 提问（同 keep-K 策略，客户端修剪不手术）
 
 核心指标：
@@ -79,25 +83,6 @@ def build_msgs(record, upto, drop_ids=None, tombstones=None):
     occurrence 在该轮消息集上重算（历史演化自然成立）。"""
     return BENCH.build_msgs(record, drop_ids=drop_ids,
                             tombstones=tombstones, upto=upto)
-
-
-def delete_tomb(base, sid, ref):
-    """独立墓碑删除（BS 臂）：先删拿回执标记文本，客户端下一轮才能
-    把标记原位放入重发消息（内联路径拿不到回执——鸡生蛋，故必走独立
-    端点）。返回 (status, body)。"""
-    body = {"session_id": sid, "tombstone": True, "defer": False,
-            "edits": [{"type": "delete", "cache_reference": ref}]}
-    req = urllib.request.Request(
-        base + "/v1/cache_edits", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=2400) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        try:
-            return e.code, json.loads(e.read())
-        except Exception:
-            return e.code, {}
 
 
 def reset_cache(base):
@@ -172,10 +157,12 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
     """逐轮回放。sliding=True：每轮按滑窗策略删除（仅删已注册段）。
 
     mode="inline"（B 臂）：内联删除（edits 随请求下发，纯移除语义——
-    本请求 messages 已是删除后形态，无鸡生蛋问题）。
-    mode="tomb"（BS 臂）：独立墓碑删除（先删拿回执标记文本，本轮消息
-    即含标记原位占位，对齐手术后链），且每批删除即注入摘要日志消息
-    （独立 user 消息追加在该轮末尾，历史只增不改——agent 记忆日志语义）。
+    本请求 messages 已是删除后形态）。
+    mode="tomb"（BS 臂）：内联墓碑删除（marker 按 health 生效模板本地
+    预计算、原位置入本轮消息 → 删除随本轮请求内联执行且与替换链对齐；
+    回执 tombstone_text 为权威文本，后续轮以回执为准回填），且每批删除
+    即注入摘要日志消息（独立 user 消息追加在该轮末尾，历史只增不改——
+    agent 记忆日志语义）。
     返回 (turns, dropped, tomb_texts, notes)。"""
     refs = record["_refs"]
     dropped, turns = set(), []
@@ -189,27 +176,15 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
                                    keep) if sliding else []
         del_ms, del_toks, del_segs = 0.0, 0, 0
         if mode == "tomb" and to_del:
-            # 独立墓碑删除：先删拿标记文本，本轮消息即原位含标记
-            batch = []
-            for t in to_del:
-                st, rr = delete_tomb(base, "default", t)
-                if st != 200:
-                    ck and ck(f"{tag}del {t[-8:]} HTTP {st}", False)
-                    continue
-                for d in rr.get("deleted", []):
-                    del_ms += d.get("surgery_ms", 0) or 0
-                    del_toks += d.get("tokens", 0) or 0
-                    if d.get("tombstone_text"):
-                        tomb_texts[d["cache_reference"]] = d["tombstone_text"]
-                dropped.add(t)
-                batch.append(t)
-                del_segs += 1
-            if batch:
-                notes.append((0, batch))     # 占位，下面用实际 idx 固化
-            to_del = []                      # 已独立删除，不再内联
+            # marker 预计算（D4）：删除随本轮请求内联执行，标记原位预置
+            tomb_texts.update(
+                {t: BENCH.tomb_template().replace("{ref}", t)
+                 for t in to_del})
         msgs, labels = build_msgs(record, upto,
                                   drop_ids=dropped | set(to_del),
                                   tombstones=tomb_texts or None)
+        if mode == "tomb" and to_del:
+            notes.append((0, list(to_del)))   # 占位，下面用实际 idx 固化
         if notes:
             # 末条占位 → 固化为 (本轮末消息 idx, 摘要日志文本)
             for k, (idx, batch) in enumerate(notes):
@@ -224,7 +199,7 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
                  for t in to_del] or None
         t0 = time.time()
         st, r = chat(base, msgs, labels=labels or None, edits=edits,
-                     max_tokens=1)
+                     max_tokens=1, tombstone=(mode == "tomb"))
         dt = round(time.time() - t0, 1)
         if st != 200:
             ck and ck(f"{tag}t{i} HTTP {st}", False)
@@ -236,6 +211,16 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="inline",
             for d in u.get("deleted", []):
                 del_ms += d.get("surgery_ms", 0) or 0
             del_toks = u.get("cache_deleted_input_tokens", 0)
+            del_segs = len(to_del)
+            dropped |= set(to_del)
+        elif mode == "tomb" and to_del:
+            # 回执权威：marker 文本以回执为准（消息末段语境服务端去尾
+            # 修正时与预计算差 1 token，后续轮按回执回填对齐）
+            for d in u.get("deleted", []):
+                del_ms += d.get("surgery_ms", 0) or 0
+                del_toks += d.get("tokens", 0) or 0
+                if d.get("tombstone_text"):
+                    tomb_texts[d["cache_reference"]] = d["tombstone_text"]
             del_segs = len(to_del)
             dropped |= set(to_del)
         turns.append({"turn": i, "prompt": u.get("prompt_tokens"),
@@ -336,17 +321,30 @@ def run_one(base, path, keep, gen, abstract_dir=None):
         summaries=summaries)
     live_bs = [t for t in all_refs if t not in dropped_bs]
     ask_dels_bs = live_bs[:-keep] if len(live_bs) > keep else []
+    # ask 时残余删除：内联 priming 请求（marker 预计算原位预置；删除在
+    # priming 内执行，ask 不含手术 → TTFT 口径与其他臂一致）
     del_ms_bs = 0.0
-    for t in ask_dels_bs:
-        st, rr = delete_tomb(base, "default", t)
+    if ask_dels_bs:
+        tomb_texts.update(
+            {t: BENCH.tomb_template().replace("{ref}", t)
+             for t in ask_dels_bs})
+        prime_msgs, prime_labels = build_msgs(
+            record, n_msgs, drop_ids=dropped_bs | set(ask_dels_bs),
+            tombstones=tomb_texts or None)
+        if notes:
+            prime_msgs = apply_notes(prime_msgs, notes)
+        st, rr = chat(base, prime_msgs, labels=prime_labels or None,
+                      edits=[{"type": "delete", "cache_reference": t}
+                             for t in ask_dels_bs],
+                      tombstone=True, max_tokens=1)
         if st != 200:
-            ck(f"BS-askdel {t[-8:]} HTTP {st}", False)
-            continue
-        for d in rr.get("deleted", []):
-            del_ms_bs += d.get("surgery_ms", 0) or 0
-            if d.get("tombstone_text"):
-                tomb_texts[d["cache_reference"]] = d["tombstone_text"]
-        dropped_bs.add(t)
+            ck(f"BS-askdel(priming) HTTP {st}", False)
+        else:
+            for d in usage_of(rr).get("deleted", []):
+                del_ms_bs += d.get("surgery_ms", 0) or 0
+                if d.get("tombstone_text"):
+                    tomb_texts[d["cache_reference"]] = d["tombstone_text"]
+        dropped_bs |= set(ask_dels_bs)
     tail_note = (note_text(len(notes) + 1,
                            [BENCH.seg_summary(record, t, summaries)
                             for t in ask_dels_bs])

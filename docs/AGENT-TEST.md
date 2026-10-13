@@ -32,8 +32,9 @@
 - `window_blocks: k` —— W 窗口（0=纯 AMORTIZE；≥后缀块数=EXACT 真遗忘）；
 - 无扩展字段的请求 100% 走原生路径。
 
-独立端点：`POST /v1/cache_edits`（批量原子删除）、`GET /v1/cache/inspect`、
-`POST /v1/cache/verify`、`GET /v1/cache/edit/health`。
+运维/调试端点：`GET /v1/cache/inspect`、`POST /v1/cache/verify`、
+`GET /v1/cache/edit/health`（独立编辑端点已移除——编辑全部经 chat body
+的 `cache_edits` 内联，含 `{"type":"flush"}` 结算指令）。
 
 错误码：`404` 引用未声明；`409` 已删过；`400` 参数/校验/歧义。
 

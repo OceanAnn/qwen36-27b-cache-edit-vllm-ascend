@@ -3,25 +3,34 @@
 
 架构（vllm serve 下 EngineCore 恒为子进程，无法进程内直连）：
 
-  API server 进程                          EngineCore 子进程
-  ┌────────────────────────────┐          ┌──────────────────────────────┐
-  │ build_app 包装（本插件注入） │   ZMQ    │ EngineCore.__init__ 包装      │
-  │  ├ /v1/chat/completions    │  REQ/REP │  └ 命令监听线程               │
-  │  │  中间件：cache_labels/   │ ───────→ │     等引擎空闲后在本进程执行   │
-  │  │  cache_edits 扩展字段    │          │     SurgeryPlanner.delete_span│
-  │  └ /v1/cache_edits         │          │       └ collective_rpc → 4 worker│
-  │     /v1/cache/inspect      │          │        (NPUWorker 补丁，已有) │
-  │     /v1/cache/verify       │          │                              │
-  └────────────────────────────┘          └──────────────────────────────┘
+   API server 进程                          EngineCore 子进程
+   ┌────────────────────────────┐          ┌──────────────────────────────┐
+   │ build_app 包装（本插件注入） │   ZMQ    │ EngineCore.__init__ 包装      │
+   │  ├ /v1/chat/completions    │  REQ/REP │  └ 命令监听线程               │
+   │  │  中间件：cache_labels/   │ ───────→ │     等引擎空闲后在本进程执行   │
+   │  │  cache_edits 扩展字段    │          │     SurgeryPlanner.delete_span│
+   │  │  （编辑唯一入口，内联）  │          │       └ collective_rpc → 4 worker│
+   │  ├ /v1/cache_edits 410 桩  │          │        (NPUWorker 补丁，已有) │
+   │  │  /v1/cache_edits/flush  │          │                              │
+   │  │  410 桩（端点已移除）    │          │                              │
+   │  └ /v1/cache/inspect       │          │                              │
+   │     /v1/cache/verify       │          │                              │
+   └────────────────────────────┘          └──────────────────────────────┘
 
-  接口保持 OpenAI 兼容：无扩展字段的请求 100% 原生透传；
-  带扩展字段的请求走 cache-edit 流程（无状态：客户端每次发全量 messages，
-  与生产网关一致；删除对上一链手术，压缩后下一请求按前缀缓存命中）。
+   接口保持 OpenAI 兼容：无扩展字段的请求 100% 原生透传；
+   带扩展字段的请求走 cache-edit 流程（无状态：客户端每次发全量 messages，
+   与生产网关一致；删除对上一链手术，压缩后下一请求按前缀缓存命中）。
+   编辑操作内联唯一（独立编辑端点已移除，路由留 410 Gone 过渡桩）。
 
-  扩展字段（chat 请求 body 顶层，标准 OpenAI 客户端忽略）：
-    cache_labels:  [{"cache_reference": "toolu_x", "content": "<tool_result 全文>"}]
-    cache_edits:   [{"type": "delete", "cache_reference": "toolu_x"}]
-    window_blocks: int（W 窗口，默认 0 = 纯 AMORTIZE；≥后缀块数 = EXACT）
+   扩展字段（chat 请求 body 顶层，标准 OpenAI 客户端忽略）：
+     cache_labels:  [{"cache_reference": "toolu_x", "content": "<tool_result 全文>"}]
+     cache_edits:   [{"type": "delete", "cache_reference": "toolu_x"}, ...]
+                     另支持 {"type": "flush"}——结算本会话懒删除 pending 队列
+                     （在全部 delete 处理完毕后执行，幂等）
+     defer:         bool（delete 指令懒删除：入 pending 队列，回执 deferred[]；
+                     缺省跟随 CACHE_EDIT_LAZY_DELETE，W 窗口下恒立即）
+     tombstone:     bool（墓碑删除：段原位替换为服务端标记文本）
+     window_blocks: int（W 窗口，默认 0 = 纯 AMORTIZE；≥后缀块数 = EXACT）
 
 配置：CACHE_EDIT_PLUGIN=1（总开关）；CACHE_EDIT_RPC_PORT（默认 25890）。
 """
@@ -41,9 +50,10 @@ _RPC_PORT = int(os.environ.get("CACHE_EDIT_RPC_PORT", "25890"))
 _RPC_ADDR = f"tcp://127.0.0.1:{_RPC_PORT}"
 _MERGE_SPANS = os.environ.get("CACHE_EDIT_MERGE_SPANS") == "1"
 _IDLE_WAIT = os.environ.get("CACHE_EDIT_IDLE_WAIT") == "1"
-# 懒删除：独立端点 /v1/cache_edits 的删除累计 token 阈值（0=立即删除，默认）。
-# >0 时先入 pending 队列（回执 deferred），达阈值 / 显式 flush / 链被立即
-# 手术时才合并执行（单次 delete_spans 手术）。内联 chat 删除不受影响。
+# 懒删除：chat 内联 delete 指令的累计 token 阈值（0=立即删除，默认）。
+# >0 时 delete 先入 pending 队列（回执 deferred），达阈值 / 显式 flush 指令 /
+# 链被立即手术时才合并执行（单次 delete_spans 手术）。请求级 "defer" 字段
+# 可覆盖缺省（原独立端点 defer 语义内联化）。
 _LAZY_THRESHOLD = int(os.environ.get("CACHE_EDIT_LAZY_DELETE", "0") or "0")
 # 墓碑（tombstone）：删除段原位替换为服务端模板标记，防止数据缺失时模型
 # 凭 GDN 残影幻觉。请求级 "tombstone" 字段可覆盖；默认关（行为与旧版
@@ -273,7 +283,11 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                 if tombstone else {})}
             for r in refs])
         _REGISTRY.persist(sid)
-        if _REGISTRY.pending_tokens(sid) >= _LAZY_THRESHOLD:
+        # 阈值自动结算仅在进程级配置了阈值（>0）时生效——显式 defer=true
+        # 在默认配置（阈值 0）下必须是纯入队（否则 1600>=0 恒真，defer
+        # 退化为立即结算，违背 defer 语义）
+        if _LAZY_THRESHOLD > 0 \
+                and _REGISTRY.pending_tokens(sid) >= _LAZY_THRESHOLD:
             deleted, errors = await _flush_pending(sid)
             return {"deleted": deleted, "deferred": [], "errors": errors}
         return {"deleted": [],
@@ -322,6 +336,10 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                 < rec.get("compact_full_blocks", 0)):
             await _mini_prefill(compact)  # 尾块补算，恢复完整注入深度
         deleted = []
+        # ref → marker token 数（pairs 与 marks 同序对齐；此前回执里误引用
+        # 未定义的 m ——合并+墓碑+多段组合首次被内联 priming 触发即 500）
+        marks_len = {r2: len(mk) if mk else 0
+                     for (_, _, r2), mk in zip(pairs, marks)}
         for r in refs:
             _, A, B = resolved[r]
             deleted.append({"cache_reference": r, "tokens": B - A,
@@ -330,7 +348,7 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                             "blocks_skipped": 0,
                             **({"tombstone_text": adj_texts.get(
                                     r, markers[r][0]),
-                                "marker_tokens": len(m) if m else 0}
+                                "marker_tokens": marks_len.get(r, 0)}
                                if tombstone else {})})
             # 标签/生命周期已在 claim_refs 原子消费，此处仅回执
         _REGISTRY.persist(sid)
@@ -524,17 +542,32 @@ async def _chat_with_cache_edit(request, body):
     sid = body.get("session_id") or "default"
     model = body.get("model") or "default"
     tombstone = bool(body.get("tombstone"))  # 内联墓碑删除（替换重发契约同端点）
+    # defer（懒删除）内联化：缺省跟随 CACHE_EDIT_LAZY_DELETE 阈值开关，
+    # 请求级布尔覆盖（与原独立端点 defer 字段语义一致）；W 窗口删除恒立即
+    d_flag = body.get("defer")
+    if d_flag is None:
+        defer = _LAZY_THRESHOLD > 0 and window == 0
+    else:
+        defer = bool(d_flag) and window == 0
+    # 指令分流：flush 指令从 delete 列表拆出（flush 幂等——首个结算 pending，
+    # 后续队列已空自然空转，无需报错）；未知 type 留给 _apply_edits 校验 400
+    del_edits = [e for e in edits if e.get("type") != "flush"]
+    flush_req = any(e.get("type") == "flush" for e in edits)
     # 未传 max_tokens = 不限制（SamplingParams 默认：生成到 EOS/上下文上限）
     mt = body.get("max_tokens")
     max_tokens = int(mt) if mt else None
     temperature = float(body.get("temperature", 0.0))
 
     # 1) 内联删除（对上一链手术；本请求 messages 应已是删除/替换后的形态）
-    deleted = []
-    if edits:
+    #    defer 时入 pending 队列（回执 deferred），达阈值自动合并结算
+    deleted, deferred, flushed, edit_errors = [], [], [], []
+    if del_edits:
         try:
-            deleted = (await _apply_edits(edits, sid, window,
-                                          tombstone=tombstone))["deleted"]
+            rec = await _apply_edits(del_edits, sid, window,
+                                     tombstone=tombstone, defer=defer)
+            deleted = rec["deleted"]
+            deferred = rec.get("deferred") or []
+            edit_errors += rec.get("errors") or []
         except LookupError as e:
             msg = str(e)
             return _err(409 if "already deleted" in msg else 404, msg)
@@ -543,6 +576,15 @@ async def _chat_with_cache_edit(request, body):
         except RuntimeError as e:
             # 手术目标不在缓存（链块被逐出/链不足一块）——冲突态而非内部错误
             return _err(409, str(e))
+    # 1b) flush 指令：结算本会话 pending 队列（在全部 delete 处理完毕后
+    #     执行，覆盖"删这批并立刻结算"意图）。尽力而为：失败组（链逐出/
+    #     淘汰）计入 edit_errors，HTTP 保持 200（与原 flush 端点口径一致）
+    if flush_req:
+        try:
+            flushed, ferrs = await _flush_pending(sid)
+            edit_errors += ferrs
+        except Exception as e:
+            edit_errors.append({"error": repr(e)})
 
     # 2) 渲染 prompt（标准 messages → chat template；
     #    chat_template_kwargs 透传——如 {"enable_thinking": false} 关思考）
@@ -610,7 +652,8 @@ async def _chat_with_cache_edit(request, body):
 
     if body.get("stream"):
         return _stream_chat_response(eng, rid, ids, spans, sid, model,
-                                     sampling, deleted)
+                                     sampling, deleted, deferred, flushed,
+                                     edit_errors)
 
     out_text, cached, n_gen = "", 0, 0
     async for out in eng.generate(
@@ -636,24 +679,34 @@ async def _chat_with_cache_edit(request, body):
                   "recomputed_tokens": len(ids) - cached,
                   "cache_deleted_input_tokens": sum(d["tokens"]
                                                     for d in deleted),
-                  "deleted": deleted},
+                  "deleted": deleted,
+                  "deferred": deferred,
+                  "deferred_total_tokens": sum(d["tokens"]
+                                               for d in deferred),
+                  "flushed": flushed,
+                  "flushed_total_tokens": sum(d["tokens"]
+                                              for d in flushed),
+                  "edit_errors": edit_errors},
         "cache_labels_registered": list(spans.keys()),
     }
 
 
 def _stream_chat_response(eng, rid, ids, spans, sid, model, sampling,
-                          deleted):
+                          deleted, deferred=None, flushed=None,
+                          edit_errors=None):
     """流式 chat.completion.chunk（SSE）。
 
     进入本函数时校验/内联删除/标签定位已全部完成——流开始后不再有
     4xx 时机（中途异常：日志 + 无 [DONE] 直接断流，客户端可感知异常
     终止）。usage 尾帧始终下发（choices=[] + 扩展字段 cached_tokens/
-    deleted 回执，与非流式响应口径一致；比 OpenAI 的 include_usage
-    约定更宽松，cache-edit 客户端依赖命中数做调度）。链注册放在
-    finally：客户端提前断开也保留账本（后续删除按"链块缺失"安全
-    降级 409）。
+    deleted/deferred/flushed/edit_errors 回执，与非流式响应口径一致；
+    比 OpenAI 的 include_usage 约定更宽松，cache-edit 客户端依赖命中数
+    做调度）。链注册放在 finally：客户端提前断开也保留账本（后续删除按
+    "链块缺失"安全降级 409）。
     """
     from starlette.responses import StreamingResponse
+    deferred, flushed = deferred or [], flushed or []
+    edit_errors = edit_errors or []
 
     async def gen():
         base = {"id": rid, "object": "chat.completion.chunk",
@@ -702,7 +755,14 @@ def _stream_chat_response(eng, rid, ids, spans, sid, model, sampling,
                 "recomputed_tokens": len(ids) - cached,
                 "cache_deleted_input_tokens": sum(d["tokens"]
                                                   for d in deleted),
-                "deleted": deleted},
+                "deleted": deleted,
+                "deferred": deferred,
+                "deferred_total_tokens": sum(d["tokens"]
+                                             for d in deferred),
+                "flushed": flushed,
+                "flushed_total_tokens": sum(d["tokens"]
+                                            for d in flushed),
+                "edit_errors": edit_errors},
                 "cache_labels_registered": list(spans.keys())})
             yield "data: [DONE]\n\n"
         except Exception as e:
@@ -744,73 +804,29 @@ def _build_router():
 
     router = APIRouter()
 
+    # ---- 410 Gone 过渡桩（inline-only-cache-edits）----
+    # 独立编辑端点已移除：编辑操作唯一入口是 /v1/chat/completions body 的
+    # cache_edits 指令块（delete / flush）。桩保留一个版本给迁移期自诊断，
+    # 之后删除。
     @router.post("/v1/cache_edits")
-    async def cache_edits(request: Request):
-        body = await request.json()
-        edits = body.get("edits") or []
-        window = int(body.get("window_blocks") or 0)
-        sid = body.get("session_id") or "default"
-        if not edits:
-            return JSONResponse(status_code=400, content={"error":
-                                                          "edits required"})
-        # 请求级 defer 覆盖进程级开关（实验/混跑用）：缺省按 CACHE_EDIT_LAZY_DELETE
-        d_flag = body.get("defer")
-        if d_flag is None:
-            defer = _LAZY_THRESHOLD > 0 and window == 0
-        else:
-            defer = bool(d_flag) and window == 0
-        # 请求级 tombstone 覆盖进程级默认（缺省按 CACHE_EDIT_TOMBSTONE）
-        t_flag = body.get("tombstone")
-        tombstone = _TOMBSTONE_DEFAULT if t_flag is None else bool(t_flag)
-        try:
-            rec = await _apply_edits(edits, sid, window, repair_tail=True,
-                                     defer=defer, tombstone=tombstone)
-        except LookupError as e:
-            msg = str(e)
-            return JSONResponse(status_code=409 if "already deleted" in msg
-                                else 404, content={"error": msg})
-        except ValueError as e:
-            return JSONResponse(status_code=400, content={"error": str(e)})
-        except RuntimeError as e:
-            # 手术目标不在缓存（链块被逐出/链不足一个块）——冲突态而非内部错误
-            return JSONResponse(status_code=409, content={"error": str(e)})
-        deleted = rec["deleted"]
-        resp = {"session_id": sid,
-                "cache_deleted_input_tokens": sum(d["tokens"]
-                                                  for d in deleted),
-                "deleted": deleted,
-                "total_ms": round(sum(d["surgery_ms"] for d in deleted), 1)}
-        if rec.get("deferred"):
-            resp["deferred"] = rec["deferred"]
-            resp["deferred_total_tokens"] = sum(
-                d["tokens"] for d in rec["deferred"])
-        if rec.get("errors"):
-            resp["errors"] = rec["errors"]
-        return resp
+    async def cache_edits_gone():
+        return JSONResponse(status_code=410, content={
+            "error": {"type": "cache_edit_removed",
+                      "message": "POST /v1/cache_edits has been removed; "
+                                 "edits are inline-only: send cache_edits "
+                                 '({"type":"delete",...} / {"type":"flush"}) '
+                                 "in the /v1/chat/completions request body"}})
 
     @router.post("/v1/cache_edits/flush")
-    async def cache_edits_flush(request: Request):
-        """强制执行懒删除 pending 队列（可指定 session_id，缺省全部会话）。"""
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        sid = (body or {}).get("session_id")
-        sids = [sid] if sid else list(_REGISTRY.all_sessions())
-        flushed, errors = [], []
-        for s in sids:
-            if not _REGISTRY.pending(s):
-                continue
-            try:
-                d, e = await _flush_pending(s)
-                flushed += d
-                errors += e
-            except Exception as ex:
-                errors.append({"session": s, "error": repr(ex)})
-        return {"flushed": flushed, "errors": errors,
-                "flushed_total_tokens": sum(d["tokens"] for d in flushed),
-                "total_ms": round(sum(d.get("surgery_ms", 0)
-                                      for d in flushed), 1)}
+    async def cache_edits_flush_gone():
+        return JSONResponse(status_code=410, content={
+            "error": {"type": "cache_edit_removed",
+                      "message": "POST /v1/cache_edits/flush has been "
+                                 "removed; use cache_edits "
+                                 '[{"type":"flush"}] in the '
+                                 "/v1/chat/completions request body "
+                                 "(rides on any turn; max_tokens=1 is "
+                                 "fine)"}})
 
     @router.post("/v1/cache/reset")
     async def cache_reset():
@@ -913,6 +929,12 @@ def _build_router():
                     "workers": core.get("workers"),
                     "rpc_port": _RPC_PORT,
                     "sessions": len(_REGISTRY.all_sessions()),
+                    # 生效配置发布（客户端预计算墓碑 marker 用，D4）：
+                    # 模板为环境变量覆盖后的实际文本；回执 tombstone_text
+                    # 仍是权威文本（含消息末段去尾语境修正）
+                    "tombstone_template": _TOMBSTONE_TEMPLATE,
+                    "tombstone_summary_template": _TOMBSTONE_SUMMARY_TEMPLATE,
+                    "lazy_delete_threshold": _LAZY_THRESHOLD,
                     "compat": compat.get_report()}
         except Exception as e:
             return {"ok": False, "error": str(e), "rpc_port": _RPC_PORT,

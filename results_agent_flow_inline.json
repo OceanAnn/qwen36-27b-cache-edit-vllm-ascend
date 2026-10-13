@@ -1,0 +1,923 @@
+{
+ "ts": "2026-10-12 17:51:04",
+ "results": [
+  {
+   "id": "A1",
+   "title": "逐轮回放（无删除）：前缀命中随轮次单调复用",
+   "ok": true,
+   "checks": [
+    {
+     "what": "A1-t1 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t1 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A1-t2 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t2 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A1-t3 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t3 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A1-t4 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t4 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A1-t5 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t5 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A1-t6 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t6 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A1-t7 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A1-t7 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "t2 命中 ≈ ⌊t1prompt/1536⌋×1536",
+     "ok": true,
+     "detail": "cached=10752 expect=10752±1536"
+    },
+    {
+     "what": "t3 命中 ≈ ⌊t2prompt/1536⌋×1536",
+     "ok": true,
+     "detail": "cached=13824 expect=13824±1536"
+    },
+    {
+     "what": "t4 命中 ≈ ⌊t3prompt/1536⌋×1536",
+     "ok": true,
+     "detail": "cached=13824 expect=13824±1536"
+    },
+    {
+     "what": "t5 命中 ≈ ⌊t4prompt/1536⌋×1536",
+     "ok": true,
+     "detail": "cached=16896 expect=16896±1536"
+    },
+    {
+     "what": "t6 命中 ≈ ⌊t5prompt/1536⌋×1536",
+     "ok": true,
+     "detail": "cached=27648 expect=27648±1536"
+    },
+    {
+     "what": "t7 命中 ≈ ⌊t6prompt/1536⌋×1536",
+     "ok": true,
+     "detail": "cached=27648 expect=27648±1536"
+    },
+    {
+     "what": "prompt 单调增长",
+     "ok": true,
+     "detail": "[11719, 14231, 14969, 18157, 27701, 28340, 28508]"
+    }
+   ]
+  },
+  {
+   "id": "A2",
+   "title": "中流删除：t6 删最老两段（Skill+Stats），t7 删 2 个阻断结果",
+   "ok": true,
+   "checks": [
+    {
+     "what": "A2-t1 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t1 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A2-t2 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t2 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A2-t3 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t3 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A2-t4 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t4 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A2-t5 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t5 无删除",
+     "ok": true,
+     "detail": "deleted=0"
+    },
+    {
+     "what": "A2-t6 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t6 回执删除 token>0",
+     "ok": true,
+     "detail": "deleted=243"
+    },
+    {
+     "what": "A2-t7 请求 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "A2-t7 回执删除 token>0",
+     "ok": true,
+     "detail": "deleted=592"
+    },
+    {
+     "what": "t6 删除后命中压缩链（块对齐，±2 块）",
+     "ok": true,
+     "detail": "cached=27648 expect=26112±3072"
+    },
+    {
+     "what": "t6 真删除",
+     "ok": true,
+     "detail": "deleted=243"
+    },
+    {
+     "what": "t7 删除后命中压缩链（块对齐，±2 块）",
+     "ok": true,
+     "detail": "cached=26112 expect=27648±3072"
+    },
+    {
+     "what": "t7 真删除",
+     "ok": true,
+     "detail": "deleted=592"
+    }
+   ]
+  },
+  {
+   "id": "A3a",
+   "title": "终态提问（保留段）：菜单路径必须答对",
+   "ok": true,
+   "checks": [
+    {
+     "what": "提问生成 200（22.6s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含 formatPath/准入管理路径",
+     "ok": true,
+     "detail": "用户询问私接终端列表页面的菜单导航路径。\n我已经在上一步调用了menuNavigation工具，获取了私接终端列表的菜单路径。\n根据工具返回结果：\ncontent: \"页面导航\\n请访问以下路径以操作该功能：\\n准入管理/准入资源/终端管理"
+    },
+    {
+     "what": "提问命中前缀",
+     "ok": true,
+     "detail": "cached=10752/27693"
+    }
+   ]
+  },
+  {
+   "id": "A3b",
+   "title": "终态提问（已删段 Stats）：残影/诚实行为记录",
+   "ok": true,
+   "checks": [
+    {
+     "what": "提问生成 200（3.5s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "残影保留（数字 1297167 仍在回答中）",
+     "ok": true,
+     "detail": ""
+    }
+   ]
+  },
+  {
+   "id": "B0",
+   "title": "基线：不删除，问 Stats 三数字",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "基线（无删除）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "提问生成 200（3.9s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含online 68692",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含offline 1218475",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含total 1297167",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=19968/20062"
+    }
+   ]
+  },
+  {
+   "id": "B1",
+   "title": "删最老（Skill）→ 问 Stats",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（1 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[67]"
+    },
+    {
+     "what": "提问生成 200（4.2s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含online 68692",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含offline 1218475",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含total 1297167",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=18432/19995"
+    }
+   ]
+  },
+  {
+   "id": "B2",
+   "title": "删最新（Unauth）→ 问 Stats",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（1 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[2740]"
+    },
+    {
+     "what": "提问生成 200（5.1s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含online 68692",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含offline 1218475",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含total 1297167",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=16896/17322"
+    }
+   ]
+  },
+  {
+   "id": "B3",
+   "title": "删中间（Stats, W=0）→ 问 Stats（残影行为）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（1 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[176]"
+    },
+    {
+     "what": "提问生成 200（6.6s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=18432/19886"
+    },
+    {
+     "what": "回查模式（未编造数字，推理中/耗尽 token）",
+     "ok": true,
+     "detail": ""
+    }
+   ]
+  },
+  {
+   "id": "B4",
+   "title": "批量删 2（Skill+Stats）→ 问 Unauth（保留段）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（2 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[67, 176]"
+    },
+    {
+     "what": "提问生成 200（7.0s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含私接总数 10005",
+     "ok": true,
+     "detail": "用户询问私接终端（未授权接入终端）一共有多少条记录，并要求只回答数字。\n\n我需要回顾之前的工具调用结果，特别是 `Query_Unauthorized_Clients` 的结果。\n\n查看 `Query_Unauthorized_Client"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=18432/19814"
+    }
+   ]
+  },
+  {
+   "id": "B5",
+   "title": "连续两次内联删除（Abnormal→Stats，压缩链坐标链式更新）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除 func_17893502498… 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除 func_17893502495… 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（2 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[1376, 176]"
+    },
+    {
+     "what": "提问生成 200（8.2s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含私接总数 10005",
+     "ok": true,
+     "detail": "用户询问私接终端（未授权接入终端）一共有多少条记录，并要求只回答数字。\n\n我需要回顾之前的工具调用结果。\n在 `Query_Unauthorized_Clients` 的返回结果中，`apiReturns` 字段包含：\n`{'conclus"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=7680/18505"
+    }
+   ]
+  },
+  {
+   "id": "B6",
+   "title": "全删 4 段 → 问 Stats（残影或诚实，幻觉=FAIL）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（4 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[67, 176, 1376, 2740]"
+    },
+    {
+     "what": "提问生成 200（2.9s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回查模式（未编造数字，推理中/耗尽 token）",
+     "ok": true,
+     "detail": ""
+    }
+   ]
+  },
+  {
+   "id": "C1",
+   "title": "W=0 残影（≡B3）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "C1 与 B3 同场景，见 B3 结果（W=0 残影/诚实记录）",
+     "ok": true,
+     "detail": ""
+    }
+   ]
+  },
+  {
+   "id": "C2",
+   "title": "W=24（EXACT）：删 Stats 后数字应真遗忘",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "删除回执（1 段）",
+     "ok": true,
+     "detail": "st=200 deleted=[176]"
+    },
+    {
+     "what": "提问生成 200（6.6s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "提问命中（压缩）链",
+     "ok": true,
+     "detail": "cached=18432/19886"
+    },
+    {
+     "what": "EXACT 后回答不含 1297167（真遗忘）",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n我需要从之前的工具返回结果中提取这些数据。\n查看 `Query_Client_Statistics` 的返回结果。\n返回结果中：\n`onlineNum`: 68\n`offlineNum`: 12\n`illegalAccessNum`: 10005\n`tot"
+    },
+    {
+     "what": "数字已遗忘（诚实/重查/其他均可）",
+     "ok": true,
+     "detail": ""
+    },
+    {
+     "what": "W 窗口生效（blocks_skipped>0）",
+     "ok": true,
+     "detail": "24"
+    }
+   ]
+  },
+  {
+   "id": "D1",
+   "title": "原生透传（无扩展字段）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "原生 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "usage 无 cache 扩展字段",
+     "ok": true,
+     "detail": ""
+    }
+   ]
+  },
+  {
+   "id": "D2",
+   "title": "删未声明 ref → 404",
+   "ok": true,
+   "checks": [
+    {
+     "what": "404",
+     "ok": true,
+     "detail": "404"
+    }
+   ]
+  },
+  {
+   "id": "D3",
+   "title": "删除后重复删 → 200 → 409",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "首次删除 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "重复删除 409",
+     "ok": true,
+     "detail": "409"
+    }
+   ]
+  },
+  {
+   "id": "D4",
+   "title": "标签 content 不在 prompt → 400",
+   "ok": true,
+   "checks": [
+    {
+     "what": "400",
+     "ok": true,
+     "detail": "400"
+    }
+   ]
+  },
+  {
+   "id": "D5",
+   "title": "edits 内重复 ref → 400",
+   "ok": true,
+   "checks": [
+    {
+     "what": "400",
+     "ok": true,
+     "detail": "400"
+    }
+   ]
+  },
+  {
+   "id": "D6",
+   "title": "stream=true + cache_labels → 200 SSE（流式已支持）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "SSE 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "event-stream",
+     "ok": true,
+     "detail": "text/event-stream; charset=utf-8"
+    },
+    {
+     "what": "首帧 role",
+     "ok": true,
+     "detail": "assistant"
+    },
+    {
+     "what": "增量内容非空",
+     "ok": true,
+     "detail": "116"
+    },
+    {
+     "what": "finish_reason",
+     "ok": true,
+     "detail": "length"
+    },
+    {
+     "what": "[DONE] 尾帧",
+     "ok": true,
+     "detail": "True"
+    },
+    {
+     "what": "usage 尾帧扩展字段",
+     "ok": true,
+     "detail": "{'cached': 0, 'labels': ['d6ref']}"
+    },
+    {
+     "what": "流式链可删除（内联）",
+     "ok": true,
+     "detail": "(200, 2607)"
+    }
+   ]
+  },
+  {
+   "id": "D7",
+   "title": "跨链混合删除 → 400",
+   "ok": true,
+   "checks": [
+    {
+     "what": "链一注入",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "链二注入",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "跨链歧义 400",
+     "ok": true,
+     "detail": "400"
+    }
+   ]
+  },
+  {
+   "id": "D8",
+   "title": "非法 edit type → 400",
+   "ok": true,
+   "checks": [
+    {
+     "what": "400",
+     "ok": true,
+     "detail": "400"
+    }
+   ]
+  },
+  {
+   "id": "E1",
+   "title": "health",
+   "ok": true,
+   "checks": [
+    {
+     "what": "ok:true engine_core:up",
+     "ok": true,
+     "detail": "{'ok': True, 'engine_core': 'up', 'block_size': 1536, 'workers': [{'rank': 0, 'kv_caches_type': 'list', 'kv_caches': [{'shape': [357, 3, 2560], 'dtype': 'torch.bfloat16', 'count': 48, 'names': ['0[0]', '1[0]', '2[0]', '4[0]']}, {'shape': [357, 12, 128, 128], 'dtype': 'torch.float32', 'count': 48, 'n"
+    }
+   ]
+  },
+  {
+   "id": "E2",
+   "title": "inspect：链与删除账本",
+   "ok": true,
+   "checks": [
+    {
+     "what": "200 + engine ok",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "sessions.default.chains ≥ 1",
+     "ok": true,
+     "detail": "4"
+    },
+    {
+     "what": "deleted 列表",
+     "ok": true,
+     "detail": "['d3ref', 'f3ref', 'func_1787663391126_8786', 'func_1787663391566_3539', 'func_1787663398062_2466', 'func_1787663401997_3583', 'func_1787663406481_2497', 'func_1787663411319_1983', 'func_1787663412688_1979', 'func_1787663425598_3446']"
+    }
+   ]
+  },
+  {
+   "id": "E3",
+   "title": "verify 自包含 A/B",
+   "ok": true,
+   "checks": [
+    {
+     "what": "A 命中 > 0",
+     "ok": true,
+     "detail": "{'cached_tokens': 1536, 'text': '\\n\\n<think>\\n\\n</think>\\n\\n你好！有什么我可以帮你的吗？', 'total_s': 0.74}"
+    },
+    {
+     "what": "B 命中 = 0",
+     "ok": true,
+     "detail": "{'cached_tokens': 0, 'text': '\\n\\n<think>\\n\\n</think>\\n\\n你好！有什么我可以帮你的吗？', 'total_s': 1.09}"
+    }
+   ]
+  },
+  {
+   "id": "F1",
+   "title": "并发 2 个原生请求",
+   "ok": true,
+   "checks": [
+    {
+     "what": "两个并发原生均 200",
+     "ok": true,
+     "detail": "[(0, 200), (1, 200)]"
+    }
+   ]
+  },
+  {
+   "id": "F2",
+   "title": "并发 2 个打标请求（不同链）",
+   "ok": true,
+   "checks": [
+    {
+     "what": "两并发打标均 200",
+     "ok": true,
+     "detail": "[(1, 200, 402), (0, 200, 402)]"
+    },
+    {
+     "what": "inspect 可用",
+     "ok": true,
+     "detail": "200"
+    }
+   ]
+  },
+  {
+   "id": "F3",
+   "title": "手术 vs 在途长生成",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入打标链",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "在途长生成 200",
+     "ok": true,
+     "detail": "[(200, 8.2)]"
+    },
+    {
+     "what": "引擎忙时内联删除 200（免空闲手术）",
+     "ok": true,
+     "detail": "st=200 wait=0.5s"
+    }
+   ]
+  },
+  {
+   "id": "T1",
+   "title": "墓碑删除：内联 tombstone → 回执文本替换重发命中 + 被删段诚实",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "内联墓碑删除回执含 tombstone_text",
+     "ok": true,
+     "detail": "st=200 text='[tool_result func_1789350240952_4346 已删除，数据不可用]\\n' tokens=67"
+    },
+    {
+     "what": "回执文本与 health 模板预计算一致",
+     "ok": true,
+     "detail": "receipt='[tool_result func_1789350240952_4346 已删除，数据不可用]\\n' pre='[tool_result func_1789350240952_4346 已删除，数据不可用]\\n'"
+    },
+    {
+     "what": "重发消息含墓碑文本",
+     "ok": true,
+     "detail": ""
+    },
+    {
+     "what": "提问生成 200（3.9s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含online 68692",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含offline 1218475",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含total 1297167",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "替换重发命中替换链",
+     "ok": true,
+     "detail": "cached=19968/20027"
+    }
+   ]
+  },
+  {
+   "id": "T2",
+   "title": "墓碑 + 懒删除 flush：defer 入队 → flush 指令结算替换手术",
+   "ok": true,
+   "checks": [
+    {
+     "what": "注入终态 200",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "defer 回执含 tombstone_text（deferred/deleted）",
+     "ok": true,
+     "detail": "st=200 deferred=67 deleted=0 text='[tool_result func_1789350240952_4346 已删除，数据不可用]\\n'"
+    },
+    {
+     "what": "flush 结算回执含相同 tombstone_text",
+     "ok": true,
+     "detail": "st=200 flushed=67 errors=[]"
+    },
+    {
+     "what": "提问生成 200（3.9s）",
+     "ok": true,
+     "detail": "200"
+    },
+    {
+     "what": "回答含online 68692",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含offline 1218475",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "回答含total 1297167",
+     "ok": true,
+     "detail": "用户询问终端总数、在线终端数、离线终端数。\n根据工具 `Query_Client_Statistics` 的返回结果：\n- `totalNum`: \"1297167\"\n- `onlineNum`: \"68692\"\n- `offlineNum"
+    },
+    {
+     "what": "flush 后替换重发命中",
+     "ok": true,
+     "detail": "cached=19968/20027"
+    }
+   ]
+  }
+ ]
+}

@@ -102,10 +102,10 @@ fused 内核精确两个数量级（abs_max ~5×10⁻⁴ vs 0.0625）。
 └────────────────────────────┴────────────┴────────────┴────────────────┘
 
 ┌─ API 进程（vllm serve 主进程）─────────────────────────────────────────┐
-│ serving.py：build_app 包装 → /v1/cache_edits、/v1/cache/inspect、      │
-│ /v1/cache/verify、/v1/cache/edit/health 路由 + chat 中间件             │
-│ （cache_labels/cache_edits 扩展字段、无状态链注册表 LRU-4、             │
-│ RequestOutput.num_cached_tokens 计量）→ ZMQ REQ 发手术指令              │
+│ serving.py：build_app 包装 → /v1/cache/inspect、/v1/cache/verify、     │
+│ /v1/cache/edit/health 路由 + 编辑端点 410 桩 + chat 中间件              │
+│ （cache_labels/cache_edits 扩展字段——编辑唯一入口内联、无状态链         │
+│ 注册表 LRU-4、RequestOutput.num_cached_tokens 计量）→ ZMQ REQ 发手术指令│
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -188,8 +188,8 @@ R(−Δ₁)·R(−Δ₂) 数学成立；每段独立回执。
 
 - **打标**：chat content 块 `{type: cache_reference|tool_result,
   cache_reference, content}`，content 兼容字符串与 text 块数组；
-- **删除**：独立 `POST /v1/cache_edits {edits, window_blocks}` 或 chat 内联
-  `{type:"edit", edits:[...]}`（先删后答，一次请求）；
+- **删除**：chat 内联 `cache_edits` 指令块（先删后答，一次请求；
+  inline-only——独立编辑端点已移除，含 `{"type":"flush"}` 懒删除结算）；
 - **原子性**：全有或全无；批内重复 → 409；未知引用 → 404；已删 → 409；
 - **回执**：`cache_deleted_input_tokens`（本请求删除总数）+ `deleted[]`
   （逐段 tokens / surgery_ms / blocks_injected / blocks_skipped）。

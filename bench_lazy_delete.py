@@ -3,12 +3,16 @@
 """T3-Bench：cache-edit 单轮三臂基准（多轨迹数据集）。
 
 场景：终态轨迹 + 保留最近 K 条 tool_result（其余删除）后提问，
-每条轨迹 × 臂（默认 A,B,B2,C；可选 BN/BT）：
+每条轨迹 × 臂（默认 A,B,B2,C；可选 BN/BT/BS；inline-only 协议——
+独立编辑端点已移除，删除全部经 chat body 的 cache_edits）：
   A 原生    ：不删除，全量上下文直接提问（基线）
-  B cacheedit：插件删除旧段（手术压缩链）→ 修剪后消息提问（命中压缩链）
+  B cacheedit：内联 priming 请求删除旧段（messages=修剪后形态 + 全部
+               delete 指令 + max_tokens=1，墙钟=删除耗时）→ 修剪后消息
+               提问（命中压缩链）
   B2 内联   ：一个请求先删后答（手术计入 TTFT）
   BN 尾部提示：同 B，ask 末条消息追加防残影幻觉提示（零手术改动）
-  BT 原位墓碑：删除段替换为服务端标记文本（替换语义手术，替换重发命中）
+  BT 原位墓碑：删除带 tombstone（marker 按 health 模板预计算原位置入
+               priming；ask 按回执 tombstone_text 原位替换被删段）
   BS 摘要墓碑：BT 最小墓碑标记 + 摘要独立成段追加在 ask 尾部（摘要来自
                abstract/<同名>.jsonl 预生成——每行 {tool_use_id, summary}，
                应用层契约；缺条目启发式兜底；三层语义在段落头部声明）
@@ -94,7 +98,8 @@ def call(path, payload=None, timeout=1800, method=None):
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
-def chat(messages, sid=None, labels=None, max_tokens=1, edits=None):
+def chat(messages, sid=None, labels=None, max_tokens=1, edits=None,
+         tombstone=None):
     body = {"model": "qwen36-27b", "messages": messages,
             "temperature": 0}
     body.update(NO_THINK)
@@ -106,6 +111,8 @@ def chat(messages, sid=None, labels=None, max_tokens=1, edits=None):
         body["cache_labels"] = labels
     if edits:
         body["cache_edits"] = edits
+    if tombstone is not None:
+        body["tombstone"] = tombstone
     t0 = time.time()
     st, r = call("/v1/chat/completions", body)
     return {"st": st, "wall": round(time.time() - t0, 3), "resp": r}
@@ -226,19 +233,36 @@ def chat_stream(messages, sid=None, labels=None, max_tokens=1, edits=None,
     return _summary(time.time() - t0)
 
 
-def delete_req(sid, ref, tombstone=False, summary=None):
-    body = {"session_id": sid,
-            "edits": [{"type": "delete", "cache_reference": ref}],
-            "defer": False}
-    if tombstone:
-        body["tombstone"] = True  # BT/BS 臂：原位墓碑替换（回执带标记文本）
-    if summary is not None:
-        # BS 臂（三层摘要墓碑）：应用层提供的段要点（验证期由
-        # seg_summary 生成——手工表优先，启发式兜底）
-        body["edits"][0]["summary"] = summary
-    t0 = time.time()
-    st, r = call("/v1/cache_edits", body)
-    return {"st": st, "wall": round(time.time() - t0, 4), "resp": r}
+_TOMB_TPL = None
+
+
+def tomb_template():
+    """health 发布的生效墓碑模板（缓存一次）。BT/BS 臂删除轮 marker
+    预计算用（D4）——删除 priming 请求即与替换链对齐；回执
+    tombstone_text 仍为权威文本（ask 侧回填以回执为准）。"""
+    global _TOMB_TPL
+    if _TOMB_TPL is None:
+        st, h = call("/v1/cache/edit/health")
+        _TOMB_TPL = (h.get("tombstone_template")
+                     or "[tool_result {ref} 已删除，数据不可用]\n")
+    return _TOMB_TPL
+
+
+def delete_priming(sid, del_tids, msgs, labels, tombstone=False):
+    """内联删除 priming 请求（D6 模式；inline-only 协议删除唯一入口）。
+
+    messages = 删除/替换后形态（marker 预计算）+ cache_labels + 全部
+    delete 指令一次发出 + max_tokens=1：手术在本请求内执行（墙钟 =
+    删除耗时口径，含压缩链 prefill——替代原独立端点的 repair_tail
+    补算），回执 usage.deleted[]。
+    """
+    edits = [{"type": "delete", "cache_reference": t} for t in del_tids]
+    r = chat(msgs, sid=sid, labels=labels, edits=edits,
+             tombstone=tombstone, max_tokens=1)
+    u = (r["resp"].get("usage", {}) if r["st"] == 200 else {})
+    return {"st": r["st"], "wall": r["wall"],
+            "deleted": u.get("deleted", []),
+            "errors": u.get("edit_errors") or []}
 
 
 def reset_cache():
@@ -650,9 +674,11 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             barrier.abort()   # 其余各路不再对齐死等
         return
 
-    # 2) B/BN/BT/BS 臂：插件删除旧段（立即，多段合并手术）。
+    # 2) B/BN/BT/BS 臂：插件删除旧段（内联 priming 请求，全部删除一次
+    #    发出；墙钟=删除耗时，含压缩链 prefill——替代原独立端点路径）。
     #    BN/BT/BS 与 B 删除方式相同——BN 仅 ask 追加尾部提示（新 token 区），
-    #    BT 删除带 tombstone（原位替换为最小标记，替换重发命中），
+    #    BT 删除带 tombstone（原位替换为最小标记，marker 按 health 模板
+    #    预计算，替换 priming 即命中替换链；ask 侧回填以回执文本为准），
     #    BS = BT 的最小墓碑标记 + 摘要独立成段追加在 ask 尾部（摘要来自
     #    abstract/<同名>.jsonl 预生成文件，不进墓碑/不进删除请求）。
     del_wall, surgery_ms, deleted_tokens = 0.0, 0.0, 0
@@ -662,27 +688,37 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
         if arm == "BS":
             bs_summ = {t: seg_summary(record, t, record.get("_summaries"))
                        for t in del_tids}
-        for t in del_tids:
-            d = delete_req(sid, t, tombstone=(arm in ("BT", "BS")))
-            del_wall += d["wall"]
-            rec = d["resp"]
-            for x in rec.get("deleted", []):
-                surgery_ms += x.get("surgery_ms", 0)
-                deleted_tokens += x.get("tokens", 0)
-                if arm in ("BT", "BS") and x.get("tombstone_text"):
-                    tomb_texts[x["cache_reference"]] = x["tombstone_text"]
-            log("delete", traj=tn, arm=arm, ref=t, st=d["st"],
-                wall=d["wall"],
-                deleted=[{"ref": x["cache_reference"],
-                          "tokens": x["tokens"],
-                          "surgery_ms": x.get("surgery_ms"),
-                          **({"tombstone_text": x["tombstone_text"]}
-                             if x.get("tombstone_text") else {})}
-                         for x in rec.get("deleted", [])],
-                error=rec.get("errors") or rec.get("error"))
-            if d["st"] != 200:
-                print(f"    {tag}!! delete st={d['st']} "
-                      f"{json.dumps(rec)[:120]}", flush=True)
+        pre_marks = ({t: tomb_template().replace("{ref}", t)
+                      for t in del_tids} if arm in ("BT", "BS") else None)
+        prime_msgs, prime_labels = build_msgs(record,
+                                              drop_ids=set(del_tids),
+                                              tombstones=pre_marks)
+        d = delete_priming(sid, del_tids, prime_msgs, prime_labels,
+                           tombstone=(arm in ("BT", "BS")))
+        del_wall = d["wall"]
+        rec_del = d["deleted"]
+        sms = [x.get("surgery_ms", 0) for x in rec_del]
+        # 合并手术（CACHE_EDIT_MERGE_SPANS=1）回执每段带**整次**手术时长
+        # （全部相同）→ 取单值；逐段手术各段独立 → 求和（与 B2 口径同理）
+        surgery_ms = (max(sms) if sms and len(set(sms)) == 1
+                      else sum(sms))
+        deleted_tokens = sum(x.get("tokens", 0) for x in rec_del)
+        for x in rec_del:
+            if arm in ("BT", "BS") and x.get("tombstone_text"):
+                tomb_texts[x["cache_reference"]] = x["tombstone_text"]
+        log("delete", traj=tn, arm=arm, refs=del_tids, st=d["st"],
+            wall=d["wall"],
+            deleted=[{"ref": x["cache_reference"],
+                      "tokens": x["tokens"],
+                      "surgery_ms": x.get("surgery_ms"),
+                      **({"tombstone_text": x["tombstone_text"]}
+                         if x.get("tombstone_text") else {})}
+                     for x in rec_del],
+            errors=d["errors"])
+        if d["st"] != 200:
+            print(f"    {tag}!! delete(priming) st={d['st']} "
+                  f"{json.dumps(d['errors'], ensure_ascii=False)[:120]}",
+                  flush=True)
         # 摘要入报告（BS 臂：abstract 文件提供的要点——应用层契约内容；
         # 缺条目时为启发式兜底文本，报告可据此核查覆盖）
         if arm == "BS":
@@ -820,7 +856,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
             out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
                              "surgery_ms": round(surgery_ms, 1),
                              "tokens": deleted_tokens,
-                             "mode": ("endpoint" if arm in ("B", "BN", "BT", "BS") else "none")}
+                             "mode": ("inline-priming" if arm in ("B", "BN", "BT", "BS") else "none")}
         return
 
     g, ttft, cached_m = ask_with_ttft(
@@ -873,7 +909,7 @@ def run_arm(arm, record, keep, gen, out, stream=True, conc=1,
         out["delete"] = {"n": len(del_tids), "wall": round(del_wall, 3),
                          "surgery_ms": round(surgery_ms, 1),
                          "tokens": deleted_tokens,
-                         "mode": ("endpoint" if arm in ("B", "BN", "BT", "BS") else "none")}
+                         "mode": ("inline-priming" if arm in ("B", "BN", "BT", "BS") else "none")}
     log("ask", traj=tn, arm=arm, st=g["st"], wall=g["wall"], ttft=ttft,
         prompt=prompt, cached=cached, cached_src=cached_src,
         answer=answer[:2000], verdict=verdict)

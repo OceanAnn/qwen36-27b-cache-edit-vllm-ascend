@@ -36,7 +36,7 @@ agent 长会话中，历史 tool_result（查询结果、日志、用户数据�
 ```
 ① 打标        agent 正常 chat，附 cache_labels（段全文 + occurrence）
    ↓ 插件：渲染 prompt → 搜索定位 → 记账 {ref: token区间(A,B)}
-② 删除        agent 调 /v1/cache_edits（可带 tombstone）
+② 删除        agent 下一轮 chat 附 cache_edits 指令块（可带 tombstone/defer）
    ↓ 插件：原子占用 ref → 引擎侧手术
 ③ 手术        压缩链 C' = ids[:A] + [墓碑marker] + ids[B:]
    full-attn 层：行级拷贝 + K 的 δ-rotation 位置校准（后缀零重算）
@@ -60,7 +60,7 @@ agent 长会话中，历史 tool_result（查询结果、日志、用户数据�
 
 ```
 协议层  cache_edit_plugin/serving.py —— OpenAI 兼容 + 扩展字段
-        （chat 中间件解析 cache_labels；/v1/cache_edits 删除端点）
+        （chat 中间件解析 cache_labels/cache_edits——编辑唯一入口内联）
 账本层  session_state.py —— {session_id → 链[{ids, labels:{ref:(A,B)}}]}
         每会话链 LRU-4；WAL 持久化，API 重启可恢复
 引擎层  surgery_planner.py + worker_ops.py —— EngineCore 内原地手术
@@ -94,18 +94,24 @@ chat 请求附 `cache_labels`：
    prompt 里的出现次数 + 1——**嵌在其他段内的出现也要计数**（生产数据
    存在前缀嵌套：截断/回显类场景）
 
-### 6.2 删除
+### 6.2 删除（内联，chat body 的 cache_edits 指令块——编辑唯一入口）
 
-```json
-POST /v1/cache_edits
+```jsonc
+POST /v1/chat/completions
 {
   "session_id": "sess-1",
-  "tombstone": true,
-  "edits": [{"type": "delete", "cache_reference": "<tool_use_id>"}]
+  "messages": [ ...删除/替换后形态（墓碑时 marker 已预置）... ],
+  "cache_edits": [
+    {"type": "delete", "cache_reference": "<tid>", "summary": "≤500字要点"},
+    {"type": "flush"}                       // 可选：结算懒删除 pending
+  ],
+  "tombstone": true                         // 可选：墓碑替换（推荐 true）
+  "defer": false                            // 可选：懒删除（入队，回执 deferred[]）
 }
 ```
 
-回执含 `tombstone_text`（服务端模板生成的替换文本，**单一事实源**）。
+回执在 `usage.deleted[]`（每段 tokens/surgery_ms/tombstone_text 等）；
+defer 入队时 `usage.deferred[]`。独立编辑端点已移除（410 过渡桩）。
 
 ### 6.3 删除后的重发契约
 

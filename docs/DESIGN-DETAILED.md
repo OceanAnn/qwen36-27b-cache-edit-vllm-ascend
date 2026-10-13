@@ -10,7 +10,7 @@
 
 | 文件 | 进程 | 职责 |
 |---|---|---|
-| `cache_edit_plugin/serving.py` | API 进程 | chat 中间件（cache_labels 解析/打标/注册）、`/v1/cache_edits` 删除端点、墓碑模板、inspect/refs/reset/flush/health 路由、ZMQ 命令下发 |
+| `cache_edit_plugin/serving.py` | API 进程 | chat 中间件（cache_labels/cache_edits 解析/打标/注册——编辑唯一入口内联，含 defer/flush 指令）、墓碑模板、inspect/refs/reset/health 路由、编辑端点 410 桩、ZMQ 命令下发 |
 | `cache_edit_plugin/session_state.py` | API 进程 | 会话注册表（链 LRU-4、标签生命周期）、WAL 持久化、懒删除 pending 队列 |
 | `cache_edit_plugin/surgery_planner.py` | EngineCore 子进程 | 手术规划：压缩流构造、块哈希复算、行级拷贝计划、洞块识别、mamba 快照注入、哈希注册 |
 | `cache_edit_plugin/worker_ops.py` | 4×NPUWorker | 张量手术执行：paged K δ-rotation、K/V 行拷贝、GDN conv/ssm 槽拷贝 |
@@ -290,11 +290,13 @@ POST /v1/chat/completions
 ### 6.2 删除（8 段，含 3697）
 
 ```json
-POST /v1/cache_edits
+POST /v1/chat/completions          // inline-only：编辑随对话轮内联
 {
   "session_id": "sess-ops-1",
+  "messages": [ …删除/替换后形态（墓碑 marker 已按 health 模板预置）… ],
+  "cache_labels": [ …幸存段… ],
   "tombstone": true,
-  "edits": [
+  "cache_edits": [
     {"type": "delete", "cache_reference": "func_1789350074699_5563"},
     {"type": "delete", "cache_reference": "func_1789350138008_3697"},
     "…共 8 条…"

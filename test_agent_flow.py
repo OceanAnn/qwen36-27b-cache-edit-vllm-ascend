@@ -59,7 +59,7 @@ def call(path, payload=None, timeout=2400, method=None):
 
 
 def chat(messages, labels=None, edits=None, max_tokens=1, window=0,
-         stream=None):
+         stream=None, tombstone=None, defer=None, session_id=None):
     body = {"model": MODEL, "messages": messages,
             "max_tokens": max_tokens, "temperature": 0}
     if labels:
@@ -67,6 +67,12 @@ def chat(messages, labels=None, edits=None, max_tokens=1, window=0,
     if edits:
         body["cache_edits"] = edits
         body["window_blocks"] = window
+    if tombstone is not None:
+        body["tombstone"] = tombstone
+    if defer is not None:
+        body["defer"] = defer
+    if session_id:
+        body["session_id"] = session_id
     if stream is not None:
         body["stream"] = stream
     st, r = call("/v1/chat/completions", body)
@@ -387,22 +393,31 @@ def b_run(ck, delete_tids, question, expect_nums=None, window=0,
     msgs, labels = build_msgs(EX2, 5)
     st, _ = chat(msgs, labels=labels, max_tokens=1)
     ck.expect(st == 200, "注入终态 200", st)
+    u, all_dl = {}, []
     if inline:
         pruned, plabels = build_msgs(EX2, 5, drop_ids=set(delete_tids))
         st, r = chat(pruned, labels=plabels,
                      edits=[{"type": "delete", "cache_reference": t}
                             for t in delete_tids],
                      max_tokens=1, window=window)
+        u = usage(r)
+        all_dl = u.get("deleted", [])
     else:
+        # 连续多次独立删除（B5）：多次内联请求各删一段（每段删除后重发
+        # 剩余形态），验证压缩链坐标链式更新（幸存标签随净平移左移）
+        done = set()
         for t in delete_tids:
-            st, r = call("/v1/cache_edits",
-                         {"edits": [{"type": "delete", "cache_reference": t}],
-                          "window_blocks": window})
-    u = usage(r) if inline else (r or {})
-    dl = u.get("deleted", [])
+            pruned, plabels = build_msgs(EX2, 5, drop_ids=done)
+            st, r = chat(pruned, labels=plabels,
+                         edits=[{"type": "delete", "cache_reference": t}],
+                         max_tokens=1, window=window)
+            ck.expect(st == 200, f"删除 {t[:16]}… 200", st)
+            done.add(t)
+            u = usage(r)
+            all_dl += u.get("deleted", [])
     if delete_tids:
-        ck.expect(st == 200 and dl, f"删除回执（{len(delete_tids)} 段）",
-                  f"st={st} deleted={dl and [d.get('tokens') for d in dl]}")
+        ck.expect(st == 200 and all_dl, f"删除回执（{len(all_dl)} 段）",
+                  f"st={st} deleted={[d.get('tokens') for d in all_dl]}")
     else:
         ck.expect(st == 200, "基线（无删除）", st)
     pruned, plabels = build_msgs(EX2, 5, drop_ids=set(delete_tids))
@@ -458,7 +473,7 @@ def b4():
     return ck
 
 
-@case("B5", "连续两次独立删除（Abnormal→Stats，压缩链坐标链式更新）")
+@case("B5", "连续两次内联删除（Abnormal→Stats，压缩链坐标链式更新）")
 def b5():
     ck = Check("B5")
     ans, _, _ = b_run(ck, [EX2["_refs"]["abnormal"], EX2["_refs"]["stats"]],
@@ -517,8 +532,10 @@ def d1():
 @case("D2", "删未声明 ref → 404")
 def d2():
     ck = Check("D2")
-    st, r = call("/v1/cache_edits", {"edits": [
-        {"type": "delete", "cache_reference": "no_such_ref_xyz"}]})
+    st, _ = chat([{"role": "user", "content": "D2 普通消息。"}],
+                 edits=[{"type": "delete",
+                         "cache_reference": "no_such_ref_xyz"}],
+                 max_tokens=1)
     ck.expect(st == 404, "404", st)
     return ck
 
@@ -533,11 +550,13 @@ def d3():
             {"role": "user", "content": txt + "收到请确认。\n"}]
     st, _ = chat(msgs, labels=[label], max_tokens=1)
     ck.expect(st == 200, "注入", st)
-    st, _ = call("/v1/cache_edits", {"edits": [
-        {"type": "delete", "cache_reference": "d3ref"}]})
+    st, _ = chat([{"role": "user", "content": "D3 删除请求。"}],
+                 edits=[{"type": "delete", "cache_reference": "d3ref"}],
+                 max_tokens=1)
     ck.expect(st == 200, "首次删除 200", st)
-    st, _ = call("/v1/cache_edits", {"edits": [
-        {"type": "delete", "cache_reference": "d3ref"}]})
+    st, _ = chat([{"role": "user", "content": "D3 重复删除请求。"}],
+                 edits=[{"type": "delete", "cache_reference": "d3ref"}],
+                 max_tokens=1)
     ck.expect(st == 409, "重复删除 409", st)
     return ck
 
@@ -556,9 +575,10 @@ def d4():
 @case("D5", "edits 内重复 ref → 400")
 def d5():
     ck = Check("D5")
-    st, _ = call("/v1/cache_edits", {"edits": [
-        {"type": "delete", "cache_reference": "dup_ref"},
-        {"type": "delete", "cache_reference": "dup_ref"}]})
+    st, _ = chat([{"role": "user", "content": "D5 消息。"}],
+                 edits=[{"type": "delete", "cache_reference": "dup_ref"},
+                        {"type": "delete", "cache_reference": "dup_ref"}],
+                 max_tokens=1)
     ck.expect(st == 400, "400", st)
     return ck
 
@@ -615,11 +635,15 @@ def d6():
               "usage 尾帧扩展字段",
               {"cached": (usage or {}).get("cached_tokens"),
                "labels": (usage_ev or {}).get("cache_labels_registered")})
-    # 流式注册的链可用于删除（闭环验证）
-    st, d = call("/v1/cache_edits", {"session_id": "d6stream", "edits": [
-        {"type": "delete", "cache_reference": "d6ref"}]})
-    ck.expect(st == 200 and d.get("cache_deleted_input_tokens", 0) > 0,
-              "流式链可删除", (st, d.get("cache_deleted_input_tokens")))
+    # 流式注册的链可用于删除（内联闭环验证）。⚠ 本函数局部变量 usage
+    # （SSE 尾帧 dict）遮蔽模块级 usage() 函数——此处直接取键
+    st, d = chat([{"role": "user", "content": "D6 删除请求。"}],
+                 edits=[{"type": "delete", "cache_reference": "d6ref"}],
+                 max_tokens=1, session_id="d6stream")
+    du = (d.get("usage") or {})
+    ck.expect(st == 200 and du.get("cache_deleted_input_tokens", 0) > 0,
+              "流式链可删除（内联）",
+              (st, du.get("cache_deleted_input_tokens")))
     return ck
 
 
@@ -636,9 +660,10 @@ def d7():
                  labels=[{"cache_reference": "c2a", "content": t2}],
                  max_tokens=1)
     ck.expect(st == 200, "链二注入", st)
-    st, _ = call("/v1/cache_edits", {"edits": [
-        {"type": "delete", "cache_reference": "c1a"},
-        {"type": "delete", "cache_reference": "c2a"}]})
+    st, _ = chat([{"role": "user", "content": "D7 消息。"}],
+                 edits=[{"type": "delete", "cache_reference": "c1a"},
+                        {"type": "delete", "cache_reference": "c2a"}],
+                 max_tokens=1)
     ck.expect(st == 400, "跨链歧义 400", st)
     return ck
 
@@ -646,8 +671,9 @@ def d7():
 @case("D8", "非法 edit type → 400")
 def d8():
     ck = Check("D8")
-    st, _ = call("/v1/cache_edits", {"edits": [
-        {"type": "truncate", "cache_reference": "x"}]})
+    st, _ = chat([{"role": "user", "content": "D8 消息。"}],
+                 edits=[{"type": "truncate", "cache_reference": "x"}],
+                 max_tokens=1)
     ck.expect(st == 400, "400", st)
     return ck
 
@@ -751,18 +777,27 @@ def f3():
     th.start()
     time.sleep(2)
     t0 = time.time()
-    st, r = call("/v1/cache_edits", {"edits": [
-        {"type": "delete", "cache_reference": "f3ref"}]}, timeout=300)
+    st, r = chat([{"role": "user", "content": "F3 删除请求。"}],
+                 edits=[{"type": "delete", "cache_reference": "f3ref"}],
+                 max_tokens=1)
     dt = round(time.time() - t0, 1)
     th.join()
     ck.expect(gen_res and gen_res[0][0] == 200, "在途长生成 200", gen_res)
-    ck.expect(st == 200, "删除等待空闲后 200", f"st={st} wait={dt}s")
+    ck.expect(st == 200, "引擎忙时内联删除 200（免空闲手术）",
+              f"st={st} wait={dt}s")
     print(f"    >>> F3 删除等待 {dt}s（引擎忙时排队）", flush=True)
     return ck
 
 
 # ================= T 组：墓碑删除（tombstone）=================
-@case("T1", "墓碑删除：端点 tombstone → 回执文本替换重发命中 + 被删段诚实")
+def tomb_template():
+    """health 发布的生效墓碑模板（D4 客户端预计算 marker 用）。"""
+    st, h = call("/v1/cache/edit/health")
+    return (h.get("tombstone_template")
+            or "[tool_result {ref} 已删除，数据不可用]\n")
+
+
+@case("T1", "墓碑删除：内联 tombstone → 回执文本替换重发命中 + 被删段诚实")
 def t1():
     ck = Check("T1")
     r2 = EX2["_refs"]
@@ -770,17 +805,24 @@ def t1():
     msgs, labels = build_msgs(EX2, 5)
     st, _ = chat(msgs, labels=labels, max_tokens=1)
     ck.expect(st == 200, "注入终态 200", st)
-    # 墓碑删除 skill 段（独立端点 + tombstone）
+    # 内联墓碑删除（D4）：marker 按 health 生效模板本地预计算并原位置入
+    # 重发消息——删除轮即与替换链对齐；回执 tombstone_text 为权威文本
     tid = r2["skill"]
-    st, d = call("/v1/cache_edits",
-                 {"tombstone": True,
-                  "edits": [{"type": "delete", "cache_reference": tid}]},
-                 timeout=300)
-    dl = (d.get("deleted") or [])
+    marker = tomb_template().replace("{ref}", tid)
+    pruned, plabels = build_msgs(EX2, 5, drop_ids={tid},
+                                 tombstones={tid: marker})
+    st, d = chat(pruned, labels=plabels,
+                 edits=[{"type": "delete", "cache_reference": tid}],
+                 tombstone=True, max_tokens=1)
+    dl = usage(d).get("deleted") or []
     tomb = (dl[0].get("tombstone_text") if dl else "") or ""
-    ck.expect(st == 200 and dl and tomb, "墓碑删除回执含 tombstone_text",
+    ck.expect(st == 200 and dl and tomb, "内联墓碑删除回执含 tombstone_text",
               f"st={st} text={tomb!r} tokens={dl and dl[0].get('tokens')}")
-    # 替换重发：skill 内容 → 墓碑文本（对齐替换链）；问保留段事实
+    # 预计算对账（消息末段语境服务端会去尾 \n，比较按 rstrip 宽松口径）
+    ck.expect(tomb.rstrip("\n") == marker.rstrip("\n"),
+              "回执文本与 health 模板预计算一致",
+              f"receipt={tomb!r} pre={marker!r}")
+    # 替换重发：skill 内容 → 回执墓碑文本（对齐替换链）；问保留段事实
     tmap = {tid: tomb} if tomb else {}
     pruned, plabels = build_msgs(EX2, 5, drop_ids={tid}, tombstones=tmap)
     ck.expect(any(tomb in (m.get("content") or "")
@@ -794,7 +836,7 @@ def t1():
     return ck
 
 
-@case("T2", "墓碑 + 懒删除 flush：defer 入队 → flush 路径执行替换手术")
+@case("T2", "墓碑 + 懒删除 flush：defer 入队 → flush 指令结算替换手术")
 def t2():
     ck = Check("T2")
     r2 = EX2["_refs"]
@@ -802,24 +844,39 @@ def t2():
     st, _ = chat(msgs, labels=labels, max_tokens=1)
     ck.expect(st == 200, "注入终态 200", st)
     tid = r2["skill"]
-    # defer=true（进程级阈值 0 时入队即触发 flush → 走 _flush_pending 的
-    # 墓碑路径，回执在 deleted 键）；未执行时显式 flush 端点兜底（flushed 键）
-    st, d = call("/v1/cache_edits",
-                 {"tombstone": True, "defer": True,
-                  "edits": [{"type": "delete", "cache_reference": tid}]},
-                 timeout=300)
-    tomb = ""
-    for x in d.get("deleted") or []:
-        if x.get("tombstone_text"):
-            tomb = x["tombstone_text"]
-    if not tomb:
-        st, d = call("/v1/cache_edits/flush", {}, timeout=300)
-        for x in d.get("flushed") or []:
-            if x.get("tombstone_text"):
-                tomb = x["tombstone_text"]
-    ck.expect(st == 200 and tomb,
-              "defer/flush 墓碑回执含 tombstone_text",
-              f"st={st} text={tomb!r}")
+    # 请求级 defer=true 内联入队：回执 deferred[] 携带 tombstone_text
+    # （客户端在结算前即可拿到权威标记文本；阈值>0 且已超时会自动结算
+    # 进 deleted[]，两处都取）
+    st, d = chat([{"role": "user", "content": "T2 defer 入队。"}],
+                 edits=[{"type": "delete", "cache_reference": tid}],
+                 tombstone=True, defer=True, max_tokens=1)
+    ud = usage(d)
+    tomb = next((x.get("tombstone_text") for x in ud.get("deferred") or []
+                 if x.get("tombstone_text")), "") or \
+        next((x.get("tombstone_text") for x in ud.get("deleted") or []
+              if x.get("tombstone_text")), "")
+    ck.expect(st == 200 and tomb, "defer 回执含 tombstone_text（deferred/deleted）",
+              f"st={st} deferred={ud.get('deferred_total_tokens')} "
+              f"deleted={ud.get('cache_deleted_input_tokens')} "
+              f"text={tomb!r}")
+    auto = bool(ud.get("deleted"))
+    # flush 指令结算（替换手术走 _flush_pending 路径；若上面已自动结算
+    # 则本指令幂等空转）
+    st, d2 = chat([{"role": "user", "content": "T2 flush 结算。"}],
+                  edits=[{"type": "flush"}], max_tokens=1)
+    u2 = usage(d2)
+    flushed = u2.get("flushed") or []
+    ftomb = next((x.get("tombstone_text") for x in flushed
+                  if x.get("tombstone_text")), "")
+    if auto:
+        ck.expect(st == 200 and not flushed and not u2.get("edit_errors"),
+                  "已自动结算：flush 指令幂等空转",
+                  f"flushed={u2.get('flushed_total_tokens')}")
+    else:
+        ck.expect(st == 200 and flushed and ftomb == tomb,
+                  "flush 结算回执含相同 tombstone_text",
+                  f"st={st} flushed={u2.get('flushed_total_tokens')} "
+                  f"errors={u2.get('edit_errors')}")
     # 替换重发命中（flush 路径构造的替换链）
     tmap = {tid: tomb} if tomb else {}
     pruned, plabels = build_msgs(EX2, 5, drop_ids={tid}, tombstones=tmap)
@@ -839,7 +896,7 @@ def main():
         raise SystemExit("serve not reachable / plugin not attached "
                          f"({st}) — 先运行 run_vllm_serve.sh")
     print(f"serve ok: block_size={h.get('block_size')} "
-          f"chains={h.get('chains')}", flush=True)
+          f"sessions={h.get('sessions')}", flush=True)
     only = sys.argv[1:] or None
     results, t0 = [], time.time()
     for cid, title, fn in CASES:

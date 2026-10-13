@@ -38,7 +38,7 @@
 | 臂 | 语义 | 提问上下文 | 缓存状态 | 协议路径 |
 |---|---|---|---|---|
 | **A 原生** | 不删、全量保留（上界参照） | 全量历史 | prep 注入的全量链 | 原生透传（无 sid/labels） |
-| **B cache-edit** | 插件删除（独立端点，问前删完） | 修剪后历史 | prep 链经手术成压缩链 | 插件路径（sid+labels） |
+| **B cache-edit** | 插件删除（内联 priming 请求，问前删完） | 修剪后历史 | prep 链经手术成压缩链 | 插件路径（sid+labels+cache_edits） |
 | **B2 内联删除** | 一个请求先删后答（手术计入 TTFT） | 修剪后历史 | 同 B，但压缩链在本请求内生成 | 插件路径（sid+labels+cache_edits） |
 | **BN 尾部提示** | 同 B + ask 末条 user 消息**末尾追加**固定防幻觉提示（零手术改动；提示在新 token 区不影响命中） | 修剪后历史 + 尾部提示 | 同 B | 插件路径（sid+labels） |
 | **BT 原位墓碑** | 删除带 `"tombstone": true`，ask 按回执 `tombstone_text` **原位替换**被删 tool_result（替换语义手术） | 替换后历史（含标记） | prep 链经替换手术成替换链 | 插件路径（sid+labels+tombstone） |
@@ -46,9 +46,11 @@
 
 - **A vs B**：插件删除是否伤害/改善体验（TTFT、内存、decode 成本）。
 - **B vs C**：插件核心价值——同样的短上下文，B 命中压缩链 vs C 大面积重算。
-- **B vs B2**：删除成本与调度位置——B 独立端点逐段删（del_wall 单独计时，
-  多段=多次手术+多次补算）；B2 一次合并手术计入 TTFT（回执取整次
-  surgery_ms）。example3 实测：B 删除 10.96s（手术 4.3s）摊在问外，
+- **B vs B2**：删除成本与调度位置——B 用内联 priming 请求问前删完
+  （messages=修剪后形态 + 全部 delete 指令一次发出，del_wall 单独计时；
+  独立编辑端点已移除，priming 墙钟含压缩链 prefill，替代原逐段端点
+  删除+补算）；B2 一次合并手术计入 TTFT（回执取整次 surgery_ms）。
+  example3 实测（端点时代基线）：B 删除 10.96s（手术 4.3s）摊在问外，
   B2 手术仅 653ms 计入问内——**合并手术一遍成型 + 内联免补算**
   （压缩链尾块由本请求 prefill 顺带补上，故 B2 命中略低、重算略多）。
 - **B vs BN vs BT（反幻觉对照，cache-edit-tombstone）**：量化"删除留痕"
@@ -73,8 +75,9 @@
   → reset（/v1/cache/reset）
   → 注入轮 prep：全量历史入缓存（max_tokens=1，全部段带 labels）
     【提前注入，保证提问可命中；性能不计入统计】
-  → [仅 B] 逐段删除：del_tids 逐个 POST /v1/cache_edits
-    【单独计时：del_wall / surgery_ms】
+  → [仅 B] 内联 priming 删除：修剪后形态 messages + 全部 delete 指令
+    一次发出（chat body cache_edits，max_tokens=1）
+    【单独计时：del_wall（priming 墙钟，含压缩链 prefill）/ surgery_ms】
   → 提问轮 ask：修剪历史（A 全量），流式、**不设 max_tokens**
     （回答自然结束到 EOS）【TTFT/E2E/增量速度 只统计这一轮】
 ```
@@ -104,7 +107,7 @@
 | 生成 token | usage `completion_tokens` | 计数（token 权威值） |
 | SSE 增量帧数 | content 增量帧计数 | 计数（≈token 数，验证每帧≈1 token） |
 | 生成字符 | 增量帧内容累计长度 | 计数（UTF-8 字符，非 token） |
-| 删除总耗时 del_wall | B 臂全部独立删除请求的客户端墙钟累加 | 含 KVCache 操作+尾块补算+RPC；B2 内联无此项（wall=None，成本在 TTFT 内） |
+| 删除总耗时 del_wall | B 臂内联 priming 删除请求的客户端墙钟 | 含 KVCache 操作+压缩链 prefill+RPC；B2 内联无此项（wall=None，成本在 TTFT 内） |
 | KVCache 操作时间 surgery_ms | 引擎侧纯 KVCache 操作（读源块→行级重排→写压缩链块+mamba 状态注入；回执字段） | B 逐段累加；**B2 合并手术回执每段都带整次值 → 取 max**；删除总耗时中真正编辑缓存的部分，不含补算/网络 |
 | 删除 token | 回执 `tokens` 累加 | 实际从缓存移除的量 |
 

@@ -52,20 +52,25 @@ def main():
     del_tids = [t for t in all_tids if t not in keep]
     print("[plan] segs=%d del=%d" % (len(all_tids), len(del_tids)))
 
+    done = set()
     for i, t in enumerate(del_tids):
-        body = {"session_id": SID,
-                "edits": [{"type": "delete", "cache_reference": t}],
-                "defer": False}
+        # 内联删除（inline-only 协议）：单段一次 priming 请求（messages 为
+        # 已删段移除后的形态），回执在 usage.deleted[]
+        prime_msgs, prime_labels = B.build_msgs(rec, drop_ids=done)
         t0 = time.time()
-        st, r = B.call("/v1/cache_edits", body, timeout=300)
-        dl = (r or {}).get("deleted") or []
-        errs = (r or {}).get("errors") or []
+        rr = B.chat(prime_msgs, sid=SID, labels=prime_labels,
+                    edits=[{"type": "delete", "cache_reference": t}],
+                    max_tokens=1)
+        u = ((rr["resp"].get("usage") or {}) if rr["st"] == 200 else {})
+        dl = u.get("deleted") or []
+        errs = u.get("edit_errors") or []
         d = dl[0] if dl else {}
         print("[%2d] %s st=%s wall=%.1fs tok=%s inj=%s skip=%s ms=%s %s"
-              % (i, t[-12:], st, time.time() - t0, d.get("tokens"),
+              % (i, t[-12:], rr["st"], time.time() - t0, d.get("tokens"),
                  d.get("blocks_injected"), d.get("blocks_skipped"),
                  d.get("surgery_ms"),
                  ("ERR:" + json.dumps(errs)[:80]) if errs else ""))
+        done.add(t)
     print("[after deletes] %s" % core_state())
 
     ask_msgs, ask_labels = B.build_msgs(rec, drop_ids=set(del_tids))

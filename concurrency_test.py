@@ -4,14 +4,15 @@
 
 前置：bash run_vllm_serve.sh 已启动且 /v1/cache/edit/health ok。
 
-场景（全部并发执行，判定：无 5xx、无死锁、收尾健康）：
+场景（全部并发执行，判定：无 5xx、无死锁、收尾健康；inline-only 协议——
+删除全部经 chat body 的 cache_edits 指令块）：
   C1 异会话并发打标 chat（8 线程，各自两轮）：全 200，二轮各自命中
   C2 同会话并发打标 chat（8 线程同 sid）：全 200，注册表/引擎一致
-  C3 并发独立删除（4 会话并行删各自 ref）：全 200
-  C4 同会话并发删同一 ref（8 线程）：恰好 1×200 + 7×409（契约：重复删 409）
+  C3 并发内联删除（4 会话并行删各自 ref）：全 200
+  C4 同会话并发内联删同一 ref（8 线程）：恰好 1×200 + 7×409（契约：重复删 409）
   C5 删除与长生成交织（同会话）：生成不被打断、删除成功
   C6 读 op 压力（inspect/refs/health × 16 线程）与手术并发：全 200
-  C7 并发流式（4 路 SSE 打标 + 2 路非流式 + 1 删除）：SSE 帧序合法
+  C7 并发流式（4 路 SSE 打标 + 2 路非流式 + 1 内联删除）：SSE 帧序合法
 
 用法：python3 concurrency_test.py [--base-url http://localhost:8000]
 期望输出：CONCURRENCY_TEST_RESULT: PASS
@@ -156,6 +157,14 @@ def messages_with(parts, tail):
              "content": "".join(parts) + tail}]
 
 
+def inline_delete(sid, ref, max_tokens=8):
+    """内联删除（chat body cache_edits 指令块——inline-only 唯一编辑入口）。
+    返回 chat() 形态：{"st", "resp", "wall"}，回执在 resp.usage.deleted[]。"""
+    return chat([{"role": "user", "content": "数据归档。简短确认。"}],
+                sid=sid, max_tokens=max_tokens,
+                edits=[{"type": "delete", "cache_reference": ref}])
+
+
 # ---------------- 用例 ----------------
 def c1_distinct_sessions():
     log("== C1 异会话并发打标（8 线程 × 两轮）==")
@@ -208,7 +217,7 @@ def c2_same_session():
 
 
 def c3_parallel_deletes():
-    log("== C3 并发独立删除（4 会话并行）==")
+    log("== C3 并发内联删除（4 会话并行）==")
     # 预热：每会话两段标签
     setup = []
     for i in range(4):
@@ -221,25 +230,26 @@ def c3_parallel_deletes():
     check("C3 预热 200", all(s == 200 for s in setup), f"sts={setup}")
 
     def one(i):
-        return call("/v1/cache_edits",
-                    {"session_id": f"c3s{i}",
-                     "edits": [{"type": "delete",
-                                "cache_reference": f"c3r1_{i}"}]})
+        return inline_delete(f"c3s{i}", f"c3r1_{i}")
 
     res, errs, alive, dt = run_parallel([lambda i=i: one(i) for i in range(4)])
     check("C3 删除无死锁", not alive, f"wall={dt}s")
-    codes = [r[0] if isinstance(r, tuple) else -1 for r, _ in zip(res, errs)]
+    codes = [r["st"] if isinstance(r, dict) else -1
+             for r, _ in zip(res, errs)]
     check("C3 删除全 200", codes == [200] * 4, f"codes={codes}")
+    dls = [r.get("resp", {}).get("usage", {})
+           .get("cache_deleted_input_tokens", 0)
+           for r in res if isinstance(r, dict)]
+    check("C3 删除回执非空（usage.deleted）", all(d > 0 for d in dls),
+          f"deleted={dls}")
 
     # 幸存 ref 可续删（链在第一次删除后仍可用）
-    st, r = call("/v1/cache_edits",
-                 {"session_id": "c3s0",
-                  "edits": [{"type": "delete", "cache_reference": "c3r2_0"}]})
-    check("C3 幸存 ref 续删", st == 200, f"st={st}")
+    r = inline_delete("c3s0", "c3r2_0")
+    check("C3 幸存 ref 续删", r["st"] == 200, f"st={r['st']}")
 
 
 def c4_same_ref_race():
-    log("== C4 同会话并发删同一 ref（8 线程）==")
+    log("== C4 同会话并发内联删同一 ref（8 线程）==")
     s = seg("c4x")
     r = chat(messages_with([s], "\n数据入库。简短确认。"),
              sid="c4s",
@@ -247,17 +257,15 @@ def c4_same_ref_race():
     check("C4 预热 200", r["st"] == 200, f"st={r['st']}")
 
     def one(_=0):
-        return call("/v1/cache_edits",
-                    {"session_id": "c4s",
-                     "edits": [{"type": "delete",
-                                "cache_reference": "race_ref"}]})
+        return inline_delete("c4s", "race_ref")
 
     res, errs, alive, dt = run_parallel([one] * 8)
     check("C4 无死锁", not alive, f"wall={dt}s")
-    codes = sorted(r[0] if isinstance(r, tuple) else -1
+    codes = sorted(r["st"] if isinstance(r, dict) else -1
                    for r, _ in zip(res, errs))
     n200, n409 = codes.count(200), codes.count(409)
-    # 契约：恰好 1×200（首个），其余 409（already deleted）
+    # 契约：恰好 1×200（首个），其余 409（already deleted）——claim_refs
+    # 原子性在协议层，与调用形态（并发 chat+cache_edits）无关
     check("C4 恰好一次成功", n200 == 1 and n409 == 7,
           f"codes={codes}（期望 1×200 + 7×409；若多 200 = 重复删除竞态）")
     st, h = call("/v1/cache/edit/health")
@@ -321,7 +329,7 @@ def c6_read_pressure():
             time.sleep(0.05)
         return n_ok, n_err
 
-    # 手术负载：顺序删几个会话的段（与读压力并发）
+    # 手术负载：顺序删几个会话的段（与读压力并发，内联形态）
     def surgeon():
         outs = []
         for i in range(3):
@@ -329,11 +337,8 @@ def c6_read_pressure():
             chat(messages_with([s], "\n数据入库。简短确认。"),
                  sid=f"c6s{i}",
                  labels=[{"cache_reference": f"c6r{i}", "content": s}])
-            st, r = call("/v1/cache_edits",
-                         {"session_id": f"c6s{i}",
-                          "edits": [{"type": "delete",
-                                     "cache_reference": f"c6r{i}"}]})
-            outs.append(st)
+            r = inline_delete(f"c6s{i}", f"c6r{i}")
+            outs.append(r["st"])
         return outs
 
     readers = [lambda i=i: reader(i) for i in range(16)]
@@ -369,10 +374,7 @@ def c7_stream_concurrency():
 
     def do_del():
         time.sleep(1.0)
-        return call("/v1/cache_edits",
-                    {"session_id": "c7del",
-                     "edits": [{"type": "delete",
-                                "cache_reference": "c7delref"}]})
+        return inline_delete("c7del", "c7delref")
 
     fns = ([lambda i=i: sstream(i) for i in range(4)]
            + [lambda i=i: plain(i) for i in range(2)] + [do_del])
@@ -406,8 +408,8 @@ def c7_stream_concurrency():
     check("C7 并发非流式 200", all(r and r["st"] == 200 for r in plains),
           f"sts={[r['st'] if r else None for r in plains]}")
     d = res[6]
-    check("C7 并发删除 200", isinstance(d, tuple) and d[0] == 200,
-          f"st={d[0] if isinstance(d, tuple) else d}")
+    check("C7 并发内联删除 200", isinstance(d, dict) and d["st"] == 200,
+          f"st={d['st'] if isinstance(d, dict) else d}")
     st, h = call("/v1/cache/edit/health")
     check("C7 引擎仍健康", st == 200 and h.get("ok"), f"st={st}")
 

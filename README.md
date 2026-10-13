@@ -46,7 +46,8 @@ qwen36-27b-cache-edit-vllm-ascend/
 │   ├── __init__.py              #   register()：NPUWorker 补丁 + serve 模式注册
 │   ├── serving.py               #   serve 模式集成层（路由/中间件/链注册表/
 │   │                            #   ZMQ 命令通道/无状态 cache_labels 协议/
-│   │                            #   懒删除 pending 队列 + flush/reset 端点）
+│   │                            #   内联 cache_edits 指令（delete/defer/
+│   │                            #   flush）/编辑端点 410 桩/reset 端点）
 │   ├── surgery_planner.py       #   engine-core 侧：哈希链复算/块分配/行级手术计划/
 │   │                            #   哈希注册/W 窗口/幂等删除/部分缓存复用/uncache
 │   ├── session_state.py         #   会话键控注册表 + WAL 持久化 + 懒删除队列
@@ -133,12 +134,16 @@ EngineCore 子进程内起 ZMQ 命令通道（手术在**引擎空闲时**执行
   "cache_labels": [                          // 打标（可多个）
     {"cache_reference": "toolu_001", "content": "<tool_result 全文>"}
   ],
-  "cache_edits": [                           // 内联删除（先删后答）
-    {"type": "delete", "cache_reference": "toolu_000"}
+  "cache_edits": [                           // 内联删除（先删后答，编辑唯一入口）
+    {"type": "delete", "cache_reference": "toolu_000"},
+    {"type": "flush"}                        // 可选：结算本会话懒删除 pending
   ],
+  "defer": false,                            // delete 指令懒删除（入队，
+                                              // 回执 deferred[]；缺省跟随
+                                              // CACHE_EDIT_LAZY_DELETE）
   "window_blocks": 0,                        // W 窗口旋钮
   "tombstone": true                          // 墓碑删除：段原位替换为
-                                             // 服务端标记文本（防残影幻觉）
+                                              // 服务端标记文本（防残影幻觉）
 }
 ```
 
@@ -166,24 +171,27 @@ cache_deleted_input_tokens`、`deleted[]`（手术回执：tokens/surgery_ms/
 blocks_injected；墓碑删除时另有 `tombstone_text`/`marker_tokens`）、
 `cache_labels_registered`。
 
-专属端点：
+专属端点（编辑操作已全部内联进 chat body——独立编辑端点移除，
+路由留 410 Gone 过渡桩；运维/调试端点保留）：
 
 | 端点 | 用途 |
 |---|---|
-| `POST /v1/cache_edits` `{"edits":[...], "window_blocks":0, "tombstone":true}` | 独立批量删除（原子；tombstone 可选） |
-| `POST /v1/cache_edits/flush` `{"session_id":...}` | 强制执行懒删除 pending 队列 |
+| `POST /v1/chat/completions` + `cache_edits` | **编辑唯一入口**（delete/flush 指令块） |
+| `POST /v1/cache/reset` | 清空引擎 prefix cache（基准测试臂间隔离用） |
 | `GET /v1/cache/inspect` | 链账本 + 引擎块级审计 |
 | `POST /v1/cache/verify` `{"text":"hi","max_tokens":64}` | 自包含 A/B 命中验证（debug） |
-| `GET /v1/cache/edit/health` | 健康检查 |
+| `GET /v1/cache/edit/health` | 健康检查 + 生效配置发布（墓碑模板/懒删阈值） |
+| ~~`POST /v1/cache_edits`~~ / ~~`/v1/cache_edits/flush`~~ | **已移除（410）**——迁移映射见 docs/API-REFERENCE.md §8 |
 
 错误码：`400` 校验/歧义；`404` 引用未声明；`409` 已删过/手术目标不在缓存
-（链不足一块或被逐出）。
+（链不足一块或被逐出）；`410` 已移除的独立编辑端点。
 
 ### 最小流程（agent 视角）
 
 ```
 1. tool_result 到达 → messages 里全文 + cache_labels 声明（正常对话，缓存积累）
-2. 某段没用了 → cache_edits 删除（W=0，毫秒级）或下一轮 chat 内联删除
+2. 某段没用了 → 下一轮 chat 附 cache_edits 内联删除（先删后答；
+   W=0 毫秒级；懒删除传 defer:true，结算用 {"type":"flush"} 指令）
 3. 下一轮全量重发（去掉已删段）→ 自动命中压缩链（cached_tokens 为证）
 4. 需要真遗忘（删错误内容）→ window_blocks 给大值
 ```
@@ -192,10 +200,12 @@ blocks_injected；墓碑删除时另有 `tombstone_text`/`marker_tokens`）、
 
 ## 测试体系
 
-### 冒烟（10 项，~8 分钟）
+### 冒烟（17 项检查，~8 分钟）
 
 ```bash
-python3 test_serve_mode.py     # 期望：SUMMARY: 10 PASS / 0 FAIL
+python3 test_serve_mode.py     # 期望：SUMMARY: 17 PASS / 0 FAIL
+#   覆盖：原生透传/打标命中/内联删除/重复删除 409/inspect 审计/
+#   410 Gone 桩/内联 defer+flush/verify/内联墓碑（marker 预计算）
 ```
 
 实测（2026-09-22，图模式 32K）：原生透传 ✓；打标二轮命中 4608/5625；
@@ -318,7 +328,7 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 |---|---|---|
 | `CACHE_EDIT_IDLE_WAIT` | `0` | `1` = 回退到旧"等引擎空闲再手术"路径 |
 | `CACHE_EDIT_MERGE_SPANS` | `0` | `1` = 一次删除多段时单次手术（接缝收窄为 1）|
-| `CACHE_EDIT_LAZY_DELETE` | `0` | `>0` = 独立端点删除懒累计阈值（token 数）：先入 pending 队列，达阈值/显式 flush/链被立即手术时才合并执行。`0` = 立即删除（默认，语义不变）|
+| `CACHE_EDIT_LAZY_DELETE` | `0` | `>0` = 内联 delete 指令 `defer` 缺省开启（懒累计 token 阈值）：先入 pending 队列，达阈值/显式 flush 指令/链被立即手术时才合并执行。`0` = 立即删除（默认）|
 | `CACHE_EDIT_TOMBSTONE` | `0` | `1` = 墓碑删除全局默认（请求级 `"tombstone"` 字段可覆盖）：删除段原位替换为服务端标记文本（替换语义手术），防数据缺失时 GDN 残影幻觉 |
 | `CACHE_EDIT_TOMBSTONE_TEMPLATE` | `[tool_result {ref} 已删除，数据不可用]\n` | 墓碑模板（`{ref}` → cache_reference；**必须以 `\n` 结尾**保证 token 边界安全，缺失自动补）|
 | `CACHE_EDIT_MAX_SESSIONS` | `32` | 会话数上限（LRU 淘汰最老）|
@@ -329,7 +339,7 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 
 ### 新增协议字段 / 端点
 
-- **`session_id`**（chat body 与 `/v1/cache_edits` 可选，缺省 `"default"`）：
+- **`session_id`**（chat body 可选，缺省 `"default"`）：
   按会话隔离链注册表，多会话互不挤占；ref 查找/删除限定会话作用域。
 - **`cache_labels[].occurrence`**（可选，默认 1）：`content` 多次出现时定位
   第 n 次。**语义（v2）：n = 该段自身位置之前，content 在最终渲染全文
@@ -349,13 +359,16 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 - **`GET /v1/cache/inspect`**：返回按会话分组的账本 + 引擎侧命中对账
   （`engine_cached_blocks` 区分"账本在但缓存已逐出"；`pending` 为懒删除
   待执行队列）。
-- **`POST /v1/cache_edits/flush`**（可选 body `{"session_id": ...}`，缺省
-  全部会话）：强制执行懒删除 pending 队列（按链分组、每组一次合并手术）。
-- **`/v1/cache_edits` 懒删除回执**（`CACHE_EDIT_LAZY_DELETE>0` 时）：未达
-  阈值返回 `deferred` 明细（HTTP 200 + `deferred`/`deferred_total_tokens`
-  字段）；ref 生命周期与立即删除一致（入队即移除标签并记账，重复删除
-  409）。坐标安全：立即手术压缩同链后自动平移队列坐标。
-  请求级 **`defer`** 字段可覆盖进程级开关（实验混跑用）。
+- **内联 flush 指令**（`cache_edits` 数组内 `{"type": "flush"}`）：强制执行
+  本会话懒删除 pending 队列（按链分组、每组一次合并手术），在全部 delete
+  指令处理完毕后执行；回执 `usage.flushed[]`（结构同 `deleted[]`）+
+  `usage.flushed_total_tokens`，失败组进 `usage.edit_errors[]`（HTTP 200）。
+- **懒删除回执**（defer 入队未达阈值时）：`usage.deferred[]` 明细 +
+  `usage.deferred_total_tokens`（墓碑 defer 项携带 `tombstone_text`——
+  结算前即可预置标记文本）；ref 生命周期与立即删除一致（入队即移除标签
+  并记账，重复删除 409）。坐标安全：立即手术压缩同链后自动平移队列坐标。
+  请求级 **`defer`** 字段可覆盖进程级开关（缺省按 CACHE_EDIT_LAZY_DELETE；
+  W 窗口删除恒立即）。
 - **`POST /v1/cache/reset`**：清空引擎 prefix cache（基准测试臂间隔离用，
   不影响账本/WAL）。
 - **health** 响应增加 `compat` 字段（五点内部 API 探测报告）。
@@ -369,7 +382,8 @@ TARGET=test_surgery_e2e_graph bash run_bg.sh  # 图模式变体
 单轮提问」场景做多臂对比（A 原生全保留 / B 插件删旧段 / B2 内联删除 /
 **BN 尾部提示 / BT 原位墓碑** / C 客户端修剪重算），量化性能（TTFT/E2E）、
 命中/重算（KV 收益）、精度风险（verdict）。每臂流程：reset → 注入（性能
-不计）→ [B 系: 逐段删除，单独计时] → 提问（性能只统计这轮）；问题取轨迹
+不计）→ [B 系: 内联 priming 请求删除（messages=修剪后形态 + 全部 delete
+指令一次发出，墙钟=删除耗时）] → 提问（性能只统计这轮）；问题取轨迹
 自带的原始用户问题。
 
 **反幻觉对照臂**（cache-edit-tombstone）：

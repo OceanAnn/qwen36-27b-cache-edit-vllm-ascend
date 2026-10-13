@@ -1,7 +1,9 @@
-# Agent 侧集成指南（Cache Edit 插件）
+# Agent 侧集成指南（Cache Edit 插件 · inline-only）
 
 > 面向把删除能力接入真实 agent/网关的开发者。协议概念见
 > [DESIGN-SIMPLE.md](DESIGN-SIMPLE.md) §6；接口字段见 [API-REFERENCE.md](API-REFERENCE.md)。
+> **编辑操作唯一入口 = chat body 的 `cache_edits` 指令块**（独立编辑端点
+> 已移除，见 API-REFERENCE §8 迁移映射）。
 > **为什么契约长这样**：定位/修改/命中三大机制的推导见
 > [DESIGN-DETAILED.md](DESIGN-DETAILED.md) §2——尤其 §2.3 命中机制解释了
 > "为什么 1 token 不对齐就全崩"。
@@ -11,7 +13,8 @@
 ## 0. 前置条件
 
 - serve 已运行且插件挂载：`curl -s http://<host>:8915/v1/cache/edit/health`
-  → `{"ok":true,...}`
+  → `{"ok":true,...}`（响应含 `tombstone_template` 等生效配置，删除轮
+  预计算 marker 用）
 - agent 会话内 tool_result 携带唯一 `tool_use_id`
 - （可选）为将来要删除的 tool_result 预生成摘要（≤100 字要点：
   结论数字 + 关键属性 + 时间范围）
@@ -20,19 +23,22 @@
 
 ```
 ① 每轮 chat：messages + cache_labels（段全文 + occurrence）
-② 删除时：POST /v1/cache_edits（tombstone:true），保存回执 tombstone_text
-③ 删除后第一次重发：被删段位置回填 tombstone_text、空壳保留、
+② 删除时：下一轮 chat 的 body 附 cache_edits（delete 指令，可带
+   tombstone/defer/flush），messages 为删除/替换后形态
+③ 删除后重发：被删段位置回填回执 tombstone_text、空壳保留、
    末条 user 消息尾部追加摘要段；之后摘要随历史，不再重复加
 ```
 
 ## 2. 参考客户端（可直接复制）
 
 ```python
-"""cache_edit_client.py — Cache Edit 协议参考客户端。
+"""cache_edit_client.py — Cache Edit 协议参考客户端（inline-only）。
 
 与 bench_lazy_delete.build_msgs（实测基准）语义逐位一致：
   - 标签 content 与渲染文本逐字一致（消息首段 lstrip / 末段 rstrip）
   - occurrence = 段自身位置之前全文出现次数 + 1（嵌套出现计入）
+  - 删除轮：marker 按 health 生效模板本地预计算原位预置（D4，删除轮
+    即全命中）；回执 tombstone_text 为权威文本，后续轮以回执回填
   - 重发：墓碑逐字回填、空消息壳保留、摘要尾部追加
 """
 import json
@@ -40,6 +46,30 @@ import urllib.request
 
 BASE = "http://localhost:8915"
 SEP = "\x00"      # 消息边界分隔符（标签不可能跨消息匹配，等价模板标记隔断）
+TOMB_TPL = None   # health 发布的生效墓碑模板（fetch_config 缓存）
+
+
+def fetch_config():
+    """启动时读 health：生效墓碑模板（marker 预计算）等。"""
+    global TOMB_TPL
+    with urllib.request.urlopen(BASE + "/v1/cache/edit/health",
+                                timeout=10) as r:
+        h = json.loads(r.read())
+    TOMB_TPL = h.get("tombstone_template") or \
+        "[tool_result {ref} 已删除，数据不可用]\n"
+    return h
+
+
+def marker_for(tid, summary=None):
+    """本地预计算墓碑 marker（与回执对账；消息末段语境服务端会去尾 \n，
+    建议 marker 后接说明文字规避该边缘）。"""
+    if summary:
+        tpl = ("[tool_result {ref} 已删除 | 摘要: {summary}] 以上为该查询"
+               "结果删除时保留的要点；其余明细字段已不可用。如回答需要"
+               "摘要之外的数据，请重新调用上方对应的 tool_call 获取最新"
+               "结果，不要凭印象推断。\n")
+        return tpl.replace("{ref}", tid).replace("{summary}", summary.strip())
+    return TOMB_TPL.replace("{ref}", tid)
 
 
 def _ser_tool_result(b):
@@ -79,8 +109,8 @@ def prepare_request(messages, deleted=None, tombstones=None,
 
     messages: OpenAI 风格；user 的 content 为块数组，tool_result 块含
               tool_use_id；assistant 可为字符串或块数组（自动序列化）
-    deleted:  已删除 tid 集合（重发剔除）
-    tombstones: {tid: 回执 tombstone_text}（原位回填）
+    deleted:  已删除 tid 集合（重发剔除/墓碑回填）
+    tombstones: {tid: 墓碑文本}——预计算（删除轮）或回执（后续轮）文本
     summaries: {tid: 摘要}——仅在删除后第一次重发传入，之后勿再传
     """
     deleted, tomb = set(deleted or {}), tombstones or {}
@@ -158,10 +188,17 @@ def prepare_request(messages, deleted=None, tombstones=None,
     return out, labels
 
 
-def chat(messages, labels, sid, max_tokens=1024, stream=False):
+def chat(messages, labels, sid, max_tokens=1024, stream=False,
+         edits=None, tombstone=None, defer=None):
     body = {"messages": messages, "session_id": sid,
             "cache_labels": labels, "max_tokens": max_tokens,
             "temperature": 0}
+    if edits:
+        body["cache_edits"] = edits
+    if tombstone is not None:
+        body["tombstone"] = tombstone
+    if defer is not None:
+        body["defer"] = defer
     if stream:
         body["stream"] = True
         # 流式按 SSE 解析，略——与普通 OpenAI 流式一致
@@ -173,21 +210,23 @@ def chat(messages, labels, sid, max_tokens=1024, stream=False):
         return json.loads(r.read())
 
 
-def delete_segments(sid, tids, tombstone=True):
-    """删除并返回 {tid: tombstone_text}（重发回填用）。"""
-    body = {"session_id": sid, "tombstone": tombstone,
-            "edits": [{"type": "delete", "cache_reference": t}
-                      for t in tids]}
-    req = urllib.request.Request(
-        BASE + "/v1/cache_edits",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        resp = json.loads(r.read())
-    if resp.get("errors"):
-        raise RuntimeError(resp["errors"])
-    return {d["cache_reference"]: d.get("tombstone_text")
-            for d in resp.get("deleted", [])}
+def delete_inline(messages, labels, sid, tids, tombstone=True,
+                  defer=False, summary=None, max_tokens=16):
+    """内联删除（编辑唯一入口）：messages 为删除/替换后形态（墓碑时
+    marker 已按模板预置——prepare_request 传 tombstones 预计算值），
+    删除随本请求执行。返回 (resp, {tid: tombstone_text})。"""
+    edits = [{"type": "delete", "cache_reference": t} for t in tids]
+    if summary:
+        for e, t in zip(edits, tids):
+            e["summary"] = summary[t]
+    resp = chat(messages, labels, sid, max_tokens=max_tokens,
+                edits=edits, tombstone=tombstone, defer=defer)
+    u = resp.get("usage", {})
+    if u.get("edit_errors"):
+        raise RuntimeError(u["edit_errors"])
+    texts = {d["cache_reference"]: d.get("tombstone_text")
+             for d in u.get("deleted", []) + u.get("deferred", [])}
+    return resp, texts
 ```
 
 ### 典型 agent 循环接入
@@ -196,15 +235,22 @@ def delete_segments(sid, tids, tombstone=True):
 history = [...]                       # agent 自己维护的原始会话结构
 tomb, deleted, pending_summaries = {}, set(), {}
 
-def on_turn(user_msg):
-    msgs, labels = prepare_request(history, deleted, tomb)
-    return chat(msgs, labels, sid="sess-1")
+fetch_config()                        # 启动时取生效模板（marker 预计算）
 
-def on_cleanup(tids_to_delete, summaries):
-    """合规清理钩子：删除 + 记录摘要（下次 on_turn 自动生效）"""
-    tomb.update(delete_segments("sess-1", tids_to_delete))
-    deleted |= set(tids_to_delete)
-    pending_summaries.update(summaries)      # 删除后第一次重发时进入上下文
+def on_turn(user_msg, to_delete=None):
+    """正常对话轮；to_delete 非空 = 本轮同时删除这些 tid（内联）。"""
+    if to_delete:
+        deleted |= set(to_delete)
+        tomb.update({t: marker_for(t) for t in to_delete})  # 预计算预置
+    msgs, labels = prepare_request(history, deleted, tomb)
+    if to_delete:
+        resp, texts = delete_inline(  # 删除随本轮请求执行
+            msgs, labels, sid="sess-1", to_delete,
+            tombstone=True, defer=False)
+        tomb.update(texts)            # 回执权威文本覆盖预计算
+        pending_summaries.update(...)  # 删除后第一次重发进入上下文
+        return resp
+    return chat(msgs, labels, sid="sess-1")
 ```
 
 ## 3. 契约清单（违反即 404 / 命中崩 0，全部有实测教训）
@@ -216,6 +262,7 @@ def on_cleanup(tids_to_delete, summaries):
 | 3 | 被删段重发 = 回执 `tombstone_text` **逐字**回填 | 自行改写墓碑文本 → 分叉 → 命中从该块清零 |
 | 4 | 段全删的消息保留**空壳**（content=""） | 跳过空消息 → ask 序列与链分叉 → 命中崩到全重算水平 |
 | 5 | 摘要只加一次（删除后第一次重发），之后随历史 | 重复追加 = 冗余 token（不致命，但浪费） |
+| 6 | 删除轮 messages 已是删除/替换后形态（墓碑 marker 按 health 模板预置） | 删除轮与压缩链分叉 → 该轮后缀全重算 |
 
 ## 4. 错误处理
 
@@ -225,7 +272,8 @@ def on_cleanup(tids_to_delete, summaries):
 | 404 not tracked | ref 未注册 / 被先前手术丢弃（错锚征兆）| `GET /v1/cache/refs?session_id=` 查在册；跑数据预检（§5） |
 | 409 already deleted | 重复删除 | 幂等忽略 |
 | 409 ambiguous | 批次跨多条链 | 拆分调用 |
-| 删除 200 但下轮命中暴跌 | 重发与链分叉（契约 1/3/4 违反） | `tools_diag_align.py` 找首个分叉 token |
+| 410 cache_edit_removed | 调用了已移除的独立编辑端点 | 迁移到内联（API-REFERENCE §8） |
+| 删除 200 但下轮命中暴跌 | 重发与链分叉（契约 1/3/4/6 违反） | `tools_diag_align.py` 找首个分叉 token |
 
 ## 5. 上线前数据预检（对轨迹文件跑，无 NPU）
 
