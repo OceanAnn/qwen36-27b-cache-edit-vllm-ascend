@@ -186,7 +186,7 @@ blocks_injected；墓碑删除时另有 `tombstone_text`/`marker_tokens`）、
 错误码：`400` 校验/歧义；`404` 引用未声明；`409` 已删过/手术目标不在缓存
 （链不足一块或被逐出）；`410` 已移除的独立编辑端点。
 
-### 最小流程（agent 视角）
+### 最小流程（agent 视角 · 手动契约）
 
 ```
 1. tool_result 到达 → messages 里全文 + cache_labels 声明（正常对话，缓存积累）
@@ -196,16 +196,55 @@ blocks_injected；墓碑删除时另有 `tombstone_text`/`marker_tokens`）、
 4. 需要真遗忘（删错误内容）→ window_blocks 给大值
 ```
 
+### 托管形态（server-managed-context，推荐新集成 · 零契约）
+
+客户端只发**原始结构化消息**（user content 为块数组：`tool_result`
+块带 `tool_use_id`、assistant 含 `tool_use` 块）+ 删除指令——序列化、
+打标（occurrence v2）、已删段替换全部在服务端完成，`cache_labels`
+不再需要，历史**原样全量重发**（被删块由服务端按 `tool_use_id` 块级
+替换：墓碑删除 → 回执文本原位替换；纯删除 → 空壳保留）。`tools`
+经 body 传入由服务端烘焙进 system。
+
+```jsonc
+{
+  "model": "qwen36-27b", "session_id": "sess-1",
+  "messages": [
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_01", "content": "<全文>"},
+      {"type": "text", "text": "数据入库。"}]},
+    {"role": "assistant", "content": "已确认。"}
+  ],
+  "tools": [],
+  "cache_edits": [{"type": "delete", "cache_reference": "toolu_01"}],
+  "tombstone": true
+}
+```
+
+- 触发：body 含 `session_id`/`cache_labels`/`cache_edits` 任一 + 块数组
+  content；纯字符串消息走手动契约路径（行为不变）；无扩展字段 100%
+  原生透传；
+- 托管渲染与手动契约**逐字节一致**（`test_materialize_align.py`
+  对拍守护，95 项）；
+- 未知块类型（vision 等）→ 400；
+- **语义边界：替换记录随会话存活**——会话被 LRU 淘汰
+  （`CACHE_EDIT_MAX_SESSIONS`）后该会话已删块按原文渲染（替换停止，
+  不报错）；`CACHE_EDIT_REF_TTL` 不影响替换（只管 409 判定）。
+
+参考客户端与字段细节：[docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md) §1 ·
+[docs/API-REFERENCE.md](docs/API-REFERENCE.md) §2b。
+
 ---
 
 ## 测试体系
 
-### 冒烟（17 项检查，~8 分钟）
+### 冒烟（22 项检查：17 手动契约 + 5 托管 T7 组，~10 分钟）
 
 ```bash
-python3 test_serve_mode.py     # 期望：SUMMARY: 17 PASS / 0 FAIL
+python3 test_serve_mode.py     # 期望：SUMMARY: 22 PASS / 0 FAIL
 #   覆盖：原生透传/打标命中/内联删除/重复删除 409/inspect 审计/
-#   410 Gone 桩/内联 defer+flush/verify/内联墓碑（marker 预计算）
+#   410 Gone 桩/内联 defer+flush/verify/内联墓碑（marker 预计算）/
+#   T7 托管组（零契约自动打标/墓碑删除全量重发不复活且命中/
+#   被删数据不可见/defer+flush/refs mode 可观测）
 ```
 
 实测（2026-09-22，图模式 32K）：原生透传 ✓；打标二轮命中 4608/5625；
@@ -217,7 +256,11 @@ verify A 1536 vs B 0 ✓；**墓碑删除（T6）：回执
 ### 本地单元（无 NPU，秒级）
 
 ```bash
-python3 test_tombstone_unit.py   # 期望：UNIT: 9 PASS / 0 FAIL
+python3 test_tombstone_unit.py       # 期望：UNIT: 12 PASS / 0 FAIL
+python3 test_materialize_align.py <轨迹目录> [<轨迹目录2>]
+#   期望：ALIGN: 95 PASS / 0 FAIL——托管物化（raw 结构化消息 + tools
+#   烘焙 + 块级替换）与手动契约 build_msgs 逐字节/逐项对拍（含冻结
+#   参照 _build_msgs_legacy 与原始 system+tools 形态）
 ```
 
 替换映射（L=0 回归/净平移不变量 delta=src−p/游走一致性）、双份

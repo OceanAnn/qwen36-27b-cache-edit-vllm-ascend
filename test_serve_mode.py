@@ -13,6 +13,9 @@
   T4c 内联 defer 入队 + flush 指令结算（懒删除内联化）
   T5 /v1/cache/edit/health / verify（debug 端点可用）
   T6 内联墓碑删除（marker 按 health 模板预计算）+ 替换重发命中
+  T7 托管路径（server-managed-context）：结构化消息零契约——
+     自动打标（无 cache_labels）/ 墓碑删除后全量重发不复活且命中 /
+     被删数据不可见 / defer+flush 托管口径 / refs 可观测 mode
 """
 import json
 import os
@@ -243,6 +246,115 @@ def main():
           u2.get("cached_tokens", 0) > 0,
           f"st={st} cached={u2.get('cached_tokens')}/"
           f"{u2.get('prompt_tokens')}")
+
+    print("== T7 托管路径（server-managed-context 零契约）==")
+    # 客户端只发结构化消息（tool_result 块带 tool_use_id）+ 删除指令：
+    # 无 cache_labels、不修剪、全量重发——物化/打标/替换全在服务端。
+    # seg_m1 含特征数字 9302571（被删后不可见断言用）。
+    # 会话 id 加运行后缀：托管自动打标跳过已删 ref（不重复注册），
+    # 固定会话名在重跑（serve 不重启）时会被上轮 deleted 记录污染
+    run7 = str(int(time.time()) % 1000000)
+    sid_mgd, sid_mgd2 = f"mgd-{run7}", f"mgd2-{run7}"
+    seg_m1 = ("[managed M1] 认证失败明细行，特征数字 9302571。 "
+              * 120 + "aggregate: m1 汇总完成\n")
+    seg_m2 = "[managed M2] 在线终端明细行 " * 220 + "aggregate: m2 汇总\n"
+    tools_demo = [{"type": "function",
+                   "function": {"name": "query",
+                                "parameters": {"type": "object"}}}]
+
+    def mgd_msgs(upto_users):
+        """托管形态消息：system + 结构化 user/assistant 全量历史。"""
+        hist = [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_m1",
+                 "content": seg_m1},
+                {"type": "tool_result", "tool_use_id": "toolu_m2",
+                 "content": seg_m2},
+                {"type": "text", "text": "数据入库。简短确认。"}]},
+            {"role": "assistant", "content": "已确认。"},
+        ][:upto_users]
+        return ([{"role": "system", "content": "托管测试 system。"}] + hist)
+
+    # T7a 自动打标：结构化消息（无 cache_labels）→ 自动注册
+    st, r7a = chat(mgd_msgs(1), session_id=sid_mgd, tools=tools_demo,
+                   max_tokens=8)
+    st7, refs7 = call("/v1/cache/refs?session_id=" + sid_mgd)
+    reg7 = (refs7.get("registered") or {})
+    check("managed auto-label（无 cache_labels 自动注册）",
+          st == 200 and st7 == 200
+          and set(reg7) >= {"toolu_m1", "toolu_m2"},
+          f"st={st} registered={sorted(reg7)}")
+
+    # T7b 托管墓碑删除：全量重发（含原始 toolu_m1 块）+ 删除指令 →
+    # 服务端替换为墓碑 → 本轮即命中压缩链；回执含 tombstone_text
+    st, r7b = chat(
+        mgd_msgs(2) + [{"role": "user",
+                        "content": "M2 的 aggregate 是多少？"}],
+        session_id=sid_mgd, tools=tools_demo,
+        cache_edits=[{"type": "delete", "cache_reference": "toolu_m1"}],
+        tombstone=True, max_tokens=32)
+    u7b = r7b.get("usage", {})
+    d7b = (u7b.get("deleted") or [{}])[0]
+    check("managed tombstone delete（全量重发即对齐）", st == 200 and
+          u7b.get("cache_deleted_input_tokens", 0) > 0
+          and "toolu_m1" in (d7b.get("tombstone_text") or "")
+          and u7b.get("cached_tokens", 0) > 0,
+          f"st={st} deleted={u7b.get('cache_deleted_input_tokens')} "
+          f"cached={u7b.get('cached_tokens')}/{u7b.get('prompt_tokens')}")
+
+    # T7c 删除后再全量重发：被删块原样发送 → 服务端替换 → 不复活且命中
+    st, r7c = chat(
+        mgd_msgs(2) + [{"role": "user",
+                        "content": "M1 结果里提到的特征数字是多少？"
+                                   "如数据不可用请明确说明。"}],
+        session_id=sid_mgd, tools=tools_demo, max_tokens=64)
+    u7c = r7c.get("usage", {})
+    ans7c = (r7c.get("choices") or [{}])[0].get("message", {}).get(
+        "content", "") or ""
+    check("managed resend：被删数据不可见 + 命中", st == 200 and
+          u7c.get("cached_tokens", 0) > 0 and "9302571" not in ans7c,
+          f"st={st} cached={u7c.get('cached_tokens')}/"
+          f"{u7c.get('prompt_tokens')} ans={ans7c[:60]!r}")
+
+    # T7d refs 可观测：mode/tombstone_text
+    st, refs7d = call("/v1/cache/refs?session_id=" + sid_mgd)
+    del7 = (refs7d.get("deleted") or {}).get("toolu_m1") or {}
+    check("managed refs mode/tombstone_text", st == 200 and
+          del7.get("mode") == "tombstone"
+          and "toolu_m1" in (del7.get("tombstone_text") or ""),
+          f"deleted.toolu_m1={del7}")
+
+    # T7e 托管 defer + flush：零契约下懒删除/结算指令语义不变。
+    # 段尺寸须使整链 ≥2 完整块（块=1536 tok）——链不足一块时引擎
+    # 无块可手术，defer 入队（纯账本）成功但 flush 报 evicted（安全
+    # 降级路径，与立即删除 409 口径一致），非本用例目标
+    seg_m3 = "[managed M3] 明细行 " * 300 + "aggregate: m3 汇总\n"
+    m3_hist = [{"role": "system", "content": "托管测试 system。"},
+               {"role": "user", "content": [
+                   {"type": "tool_result", "tool_use_id": "toolu_m3",
+                    "content": seg_m3},
+                   {"type": "text", "text": "数据入库。简短确认。"}]}]
+    st, _ = chat(m3_hist, session_id=sid_mgd2, tools=tools_demo, max_tokens=8)
+    st, r7e = chat(
+        m3_hist + [{"role": "user", "content": "继续。"}],
+        session_id=sid_mgd2, tools=tools_demo, defer=True,
+        cache_edits=[{"type": "delete", "cache_reference": "toolu_m3"}],
+        tombstone=True, max_tokens=8)
+    u7e = r7e.get("usage", {})
+    ok_defer = (st == 200 and u7e.get("deferred")
+                and u7e.get("deferred_total_tokens", 0) > 0)
+    st, r7f = chat(
+        m3_hist + [{"role": "user", "content": "继续。"}],
+        session_id=sid_mgd2, tools=tools_demo, max_tokens=1,
+        cache_edits=[{"type": "flush"}])
+    u7f = r7f.get("usage", {})
+    ok_flush = (st == 200 and u7f.get("flushed")
+                and u7f.get("flushed_total_tokens", 0) > 0
+                and not u7f.get("edit_errors"))
+    check("managed defer + flush 指令", ok_defer and ok_flush,
+          f"defer={u7e.get('deferred_total_tokens')} "
+          f"flush={u7f.get('flushed_total_tokens')} "
+          f"errors={u7f.get('edit_errors')}")
 
     print(f"\nSUMMARY: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:

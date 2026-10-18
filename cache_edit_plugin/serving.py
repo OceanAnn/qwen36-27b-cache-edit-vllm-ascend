@@ -43,6 +43,7 @@ import time
 import uuid
 
 from . import compat
+from . import materialize
 from .session_state import SessionRegistry
 
 _ENABLED = os.environ.get("CACHE_EDIT_PLUGIN") == "1"
@@ -148,7 +149,23 @@ def _register_chain(sid, ids, labels):
     _REGISTRY.register_chain(sid, ids, labels)
 
 
-# ---------------- 删除执行（chat 内联与独立端点共用） ----------------
+# ---------------- 删除执行（chat 内联与托管路径共用）----------------
+def _record_subst(sid, refs, tombstone, texts=None):
+    """删除消费成功后记录托管替换依据（server-managed-context）。
+
+    mode + 回执口径的 tombstone_text（立即删除=语境修正后的回执文本；
+    defer 入队=deferred 回执文本）——托管路径物化时按 tool_use_id 块级
+    替换。仅记录**成功删除**的 ref（手术失败/未入队的 ref 保持链上可见
+    且可被后续缓存命中，与其消费状态一致）。
+    """
+    t = texts or {}
+    for r in refs:
+        if tombstone and t.get(r):
+            _REGISTRY.record_substitution(sid, r, "tombstone", t[r])
+        else:
+            _REGISTRY.record_substitution(sid, r, "pure")
+
+
 def _tombstone_markers(refs, summaries=None):
     """服务端模板生成墓碑：{ref: (text, token_ids)}。
 
@@ -283,6 +300,11 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                 if tombstone else {})}
             for r in refs])
         _REGISTRY.persist(sid)
+        # 托管替换记录（defer 语义：指令即删除——未手术期间替换生效，
+        # 该轮从首个删除点起与未压缩链分叉重算，与旧契约客户端立即修剪
+        # 的代价曲线一致）
+        _record_subst(sid, refs, tombstone,
+                      {r: markers[r][0] for r in refs} if tombstone else None)
         # 阈值自动结算仅在进程级配置了阈值（>0）时生效——显式 defer=true
         # 在默认配置（阈值 0）下必须是纯入队（否则 1600>=0 恒真，defer
         # 退化为立即结算，违背 defer 语义）
@@ -340,6 +362,8 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
         # 未定义的 m ——合并+墓碑+多段组合首次被内联 priming 触发即 500）
         marks_len = {r2: len(mk) if mk else 0
                      for (_, _, r2), mk in zip(pairs, marks)}
+        # 托管替换记录（合并手术成功，回执口径文本）
+        _record_subst(sid, refs, tombstone, adj_texts if tombstone else None)
         for r in refs:
             _, A, B = resolved[r]
             deleted.append({"cache_reference": r, "tokens": B - A,
@@ -399,6 +423,8 @@ async def _apply_edits(edits, sid, window_blocks=0, repair_tail=False,
                         **({"tombstone_text": mt,
                             "marker_tokens": L}
                            if tombstone else {})})
+        # 托管替换记录（单段手术成功；tombstone 被 W 窗口降级时为 pure）
+        _record_subst(sid, [r], tombstone and bool(mt), {r: mt} if mt else None)
         # 标签/生命周期已在 claim_refs 原子消费
     _REGISTRY.persist(sid)
     return {"deleted": deleted, "deferred": [], "errors": []}
@@ -586,12 +612,29 @@ async def _chat_with_cache_edit(request, body):
         except Exception as e:
             edit_errors.append({"error": repr(e)})
 
-    # 2) 渲染 prompt（标准 messages → chat template；
+    # 1c) 托管物化（server-managed-context）：结构化消息 → 序列化 +
+    #     自动标签 + 已删块替换（块级按 tool_use_id）。在删除指令之后
+    #     执行——本请求刚删除的 ref 即刻替换（与旧契约"删除后形态重发"
+    #     逐字同构，只是形态构造移到服务端）。客户端零契约：不发送
+    #     cache_labels、不参与修剪，永远重发全量原始历史。
+    msgs_eff = body.get("messages") or []
+    if materialize.is_managed(msgs_eff):
+        try:
+            msgs_eff, auto_labels = materialize.materialize(
+                msgs_eff, tools=body.get("tools"),
+                substitutions=_REGISTRY.deleted_substitutions(sid))
+        except ValueError as e:
+            # 未知块类型（vision 等）明确报错——静默丢弃不可接受
+            return _err(400, str(e))
+        # 显式 cache_labels 覆盖同 ref 的自动标签；不在自动集的追加
+        labels = materialize.merge_labels(auto_labels, labels)
+
+    # 2) 渲染 prompt（托管路径用物化后的有效 messages → chat template；
     #    chat_template_kwargs 透传——如 {"enable_thinking": false} 关思考）
     tok = _get_tokenizer(model)
     try:
         ctk = body.get("chat_template_kwargs") or {}
-        text = tok.apply_chat_template(body.get("messages") or [],
+        text = tok.apply_chat_template(msgs_eff,
                                        tokenize=False,
                                        add_generation_prompt=True,
                                        **ctk)
@@ -873,10 +916,18 @@ def _build_router():
     async def cache_refs(request: Request):
         sid = request.query_params.get("session_id") or "default"
         refs = _REGISTRY.list_refs(sid)
+        # 已删 ref 透出托管替换状态（server-managed-context）：mode +
+        # tombstone_text（墓碑回执口径）；无替换记录的旧删除视为 pure
+        subst = _REGISTRY.deleted_substitutions(sid)
+        deleted = {k: {"ts": v,
+                       "mode": (subst.get(k) or {}).get("mode", "pure"),
+                       "tombstone_text": (subst.get(k) or {})
+                       .get("tombstone_text")}
+                   for k, v in refs["deleted"].items()}
         return {"session_id": sid,
                 "registered": {k: list(v)
                                for k, v in refs["registered"].items()},
-                "deleted": {k: v for k, v in refs["deleted"].items()}}
+                "deleted": deleted}
 
     @router.post("/v1/cache/verify")
     async def cache_verify(request: Request):
@@ -994,11 +1045,15 @@ def patch_build_app():
                             body = None
                         if not isinstance(body, dict) or not (
                                 "cache_labels" in body
-                                or "cache_edits" in body):
-                            # 原生请求：直接透传。body 已被读取并缓存在
-                            # Starlette _CachedRequest 上（self._body），
-                            # wrapped_receive 状态机会自动向下游回放一次，
-                            # 之后转发原始 receive 等 http.disconnect——
+                                or "cache_edits" in body
+                                or "session_id" in body):
+                            # 原生请求：直接透传（session_id 也是扩展字段——
+                            # 托管客户端每个请求都携带以获得替换/物化服务；
+                            # 完全无扩展字段仍 100% 原生）。body 已被读取并
+                            # 缓存在 Starlette _CachedRequest 上
+                            # （self._body），wrapped_receive 状态机会自动
+                            # 向下游回放一次，之后转发原始 receive 等
+                            # http.disconnect——
                             # ⚠ 切勿自行覆盖 request._receive：那条路径
                             # 不经过缓存，会把 body 泄给 listen_for_disconnect
                             return await call_next(request)

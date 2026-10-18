@@ -1,25 +1,81 @@
-# Agent 侧集成指南（Cache Edit 插件 · inline-only）
+# Agent 侧集成指南（Cache Edit 插件 · 托管零契约 + 手动契约）
 
 > 面向把删除能力接入真实 agent/网关的开发者。协议概念见
 > [DESIGN-SIMPLE.md](DESIGN-SIMPLE.md) §6；接口字段见 [API-REFERENCE.md](API-REFERENCE.md)。
 > **编辑操作唯一入口 = chat body 的 `cache_edits` 指令块**（独立编辑端点
 > 已移除，见 API-REFERENCE §8 迁移映射）。
+> **推荐新集成用托管形态（§1，零契约）**；手动契约（§2 起）为高级/兼容
+> 形态——需要显式控制渲染文本或复用既有序列化管线时使用。
 > **为什么契约长这样**：定位/修改/命中三大机制的推导见
 > [DESIGN-DETAILED.md](DESIGN-DETAILED.md) §2——尤其 §2.3 命中机制解释了
 > "为什么 1 token 不对齐就全崩"。
-> 本文的参考客户端代码与测试基准（bench_lazy_delete.build_msgs）语义
-> **逐位一致**，可直接复制改造。
+> 手动契约的参考客户端代码与测试基准（bench_lazy_delete.build_msgs →
+> 插件 materialize 薄封装）语义**逐位一致**，可直接复制改造。
 
 ## 0. 前置条件
 
 - serve 已运行且插件挂载：`curl -s http://<host>:8915/v1/cache/edit/health`
   → `{"ok":true,...}`（响应含 `tombstone_template` 等生效配置，删除轮
-  预计算 marker 用）
+  预计算 marker 用——仅手动契约需要）
 - agent 会话内 tool_result 携带唯一 `tool_use_id`
-- （可选）为将来要删除的 tool_result 预生成摘要（≤100 字要点：
-  结论数字 + 关键属性 + 时间范围）
+- （可选，BS 臂质量增强）为将来要删除的 tool_result 预生成摘要
+  （≤100 字要点：结论数字 + 关键属性 + 时间范围）
 
-## 1. 集成三步
+## 1. 托管形态（server-managed-context，推荐 · 零契约）
+
+```
+① 每轮 chat：原始结构化 messages（tool_result/tool_use 块原样全量
+   重发）+ session_id +（可选）body.tools——服务端自动序列化 + 打标
+② 删除时：chat body 附 cache_edits（delete 指令，可带 tombstone/
+   defer/flush）——与手动契约完全一致
+③ 删除后：什么都不用做——继续原样全量重发，服务端按 tool_use_id
+   块级替换被删段（墓碑回执文本 / 空壳）
+```
+
+参考客户端（~30 行，可直接复制）：
+
+```python
+"""managed_client.py — 托管形态参考客户端（零契约）。
+
+服务端负责：序列化（含 tools 烘焙）/ 自动打标（occurrence v2）/
+已删 tool_result 块替换。客户端只做一件事：原始消息全量重发 +
+按需下发删除指令。字段协议见 API-REFERENCE §2b。
+"""
+import json, urllib.request
+
+BASE = "http://localhost:8915"
+
+def chat(session, messages, tools=None, delete=None,
+         tombstone=True, max_tokens=2048):
+    body = {"model": "qwen36-27b", "session_id": session,   # 托管触发字段
+            "messages": messages, "temperature": 0, "max_tokens": max_tokens}
+    if tools:
+        body["tools"] = tools              # 服务端烘焙进 system
+    if delete:
+        body["cache_edits"] = [{"type": "delete",
+                                "cache_reference": t} for t in delete]
+        body["tombstone"] = tombstone      # 推荐开（防残影幻觉）
+    req = urllib.request.Request(
+        BASE + "/v1/chat/completions", json.dumps(body).encode(),
+        {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req) as r:
+        return json.loads(r.read())
+
+# agent 循环：history 即原始结构化消息（永不修剪）
+# history = [{"role":"user","content":[{"type":"tool_result",
+#              "tool_use_id":"toolu_01","content":<工具结果>}, ...]}, ...]
+# r1 = chat("sess-1", history, tools=TOOLS)          # 自动打标
+# r2 = chat("sess-1", history + [new_round], delete=["toolu_01"])
+#     # 之后 history 里 toolu_01 块继续原样发——服务端替换，命中不断
+```
+
+边界：消息含未知块类型（vision 等）→ 400（当前托管路径仅
+text / tool_result / tool_use）；会话 LRU 淘汰后替换停止（该会话
+已删块按原文渲染——按 `CACHE_EDIT_MAX_SESSIONS` 规划容量）。
+
+## 2. 手动契约形态（高级 / 兼容）
+
+## 2.0 集成三步
 
 ```
 ① 每轮 chat：messages + cache_labels（段全文 + occurrence）
@@ -29,10 +85,10 @@
    末条 user 消息尾部追加摘要段；之后摘要随历史，不再重复加
 ```
 
-## 2. 参考客户端（可直接复制）
+### 2.1 参考客户端（可直接复制）
 
 ```python
-"""cache_edit_client.py — Cache Edit 协议参考客户端（inline-only）。
+"""cache_edit_client.py — Cache Edit 协议参考客户端（手动契约）。
 
 与 bench_lazy_delete.build_msgs（实测基准）语义逐位一致：
   - 标签 content 与渲染文本逐字一致（消息首段 lstrip / 末段 rstrip）
@@ -229,7 +285,7 @@ def delete_inline(messages, labels, sid, tids, tombstone=True,
     return resp, texts
 ```
 
-### 典型 agent 循环接入
+### 2.2 典型 agent 循环接入
 
 ```python
 history = [...]                       # agent 自己维护的原始会话结构
@@ -286,17 +342,23 @@ python3 -X utf8 tools_nest_dump.py <文件>          # 嵌套段落原文 dump +
 ## 6. 验收测试
 
 ```bash
-# 冒烟（10 项协议检查）
+# 冒烟（22 项协议检查：17 手动契约 + T7 托管组 5 项）
 python3 -X utf8 test_serve_mode.py
 # 三臂基准（你的数据；BS 臂需 abstract/<同名>.jsonl 摘要文件）
 python3 -X utf8 tools_make_abstract.py --dataset <数据目录> --abstract-dir abstract
 python3 -X utf8 bench_lazy_delete.py --dataset <数据目录> --arms A,B,BS \
     --port 8915 --out-dir results_check --abstract-dir abstract
 python3 -X utf8 visualize_bench.py results_check
+# 零契约影子（托管形态逐轮生成对比；--zero-contract 即 §1 客户端形态）
+python3 -X utf8 agent_rhythm_shadow_test.py <数据目录> --base-url http://localhost:8915 \
+    --abstract-dir abstract --out-dir results_shadow --zero-contract
+# 物化位对齐（无 NPU：托管渲染 ≡ 手动契约渲染，逐字节）
+python3 -X utf8 test_materialize_align.py <数据目录>
 ```
 
 通过标准：0 错误、无 not tracked；B 臂命中 ≥96%（实测 98.9-99.9%）；
-BS 臂 ≥93%（实测 96.3-96.8%）；B/BS 的 TTFT 与 A 同量级（0.5-1.5s）。
+BS 臂 ≥93%（实测 96.3-96.8%）；B/BS 的 TTFT 与 A 同量级（0.5-1.5s）；
+零契约影子 BS 命中与手动契约同级（.88 量级）。
 
 ## 7. FAQ
 
@@ -316,11 +378,14 @@ occurrence=k）；文本嵌在其他段内（嵌套出现也计数）。参考�
 计算，无需手工传。
 
 **Q：能不能不传 cache_labels？**
-可以——无扩展字段的请求 100% 走原生路径。但没打标的段无法删除。
+能——用托管形态（§1）：发结构化消息（tool_result 块数组），服务端按
+tool_use_id 自动打标，无 cache_labels 也能删。手动契约下不打标的段
+无法删除。
 
 **Q：serve 重启会怎样？**
-账本经 WAL 自动重建（会话/链/标签/懒删除队列）；引擎 KV 缓存清空，
-后续请求自然重新填充。删除操作不需要重放。
+账本经 WAL 自动重建（会话/链/标签/懒删除队列/替换记录——旧 WAL 无
+mode 字段视为 pure）；引擎 KV 缓存清空，后续请求自然重新填充。删除
+操作不需要重放。
 
 ---
 

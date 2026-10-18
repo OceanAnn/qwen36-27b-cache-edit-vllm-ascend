@@ -38,6 +38,8 @@ import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -232,13 +234,98 @@ def cmp_badge(cmp_rec):
 
 
 # ---------------- 回放（影子模式 · 逐轮全生成）----------------
+def _summary_fp(summary):
+    """摘要指纹（strip 后前 16 字符——服务端墓碑以 summary.strip()
+    逐字嵌入，保留内部空白；此处不得压空白，否则子串断言必失败）。"""
+    return (summary or "").strip()[:16]
+
+
+def _refs_call(base, sid):
+    """GET /v1/cache/refs?session_id=（零契约 BS 逐步摘要验证用）。"""
+    req = urllib.request.Request(
+        f"{base}/v1/cache/refs?session_id={urllib.parse.quote(sid or '')}")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, json.loads(r.read())
+
+
+def stream_chat(base, messages, labels=None, edits=None, max_tokens=512,
+                tombstone=False, sid=None, tools=None, timeout=600):
+    """流式 chat：返回 (st, response_dict, perf)。
+
+    response_dict 与非流式同构（choices/message/content + usage——usage
+    取尾帧）；perf = {ttft, inc}：首字时延（首个含内容增量帧）与增量
+    ms/token（(末帧-首帧)/(帧数-1)）。
+    """
+    body = {"model": "qwen36-27b", "messages": messages, "temperature": 0,
+            "max_tokens": max_tokens, "stream": True}
+    if labels:
+        body["cache_labels"] = labels
+    if sid:
+        body["session_id"] = sid
+    if tools:
+        body["tools"] = tools
+    if edits:
+        body["cache_edits"] = edits
+        if tombstone:
+            body["tombstone"] = True
+    req = urllib.request.Request(
+        base + "/v1/chat/completions", json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read()), None
+        except Exception:
+            return e.code, {}, None
+    if resp.status != 200:
+        return resp.status, {}, None
+    ttft, last, chunks, answer, usage = None, None, 0, "", {}
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data: "):
+            continue
+        data = line[6:]
+        if data == "[DONE]":
+            break
+        try:
+            j = json.loads(data)
+        except Exception:
+            continue
+        if j.get("usage"):
+            usage = j["usage"]
+        for ch in (j.get("choices") or []):
+            piece = (ch.get("delta") or {}).get("content") or ""
+            if piece:
+                now = time.time() - t0          # 时延（非 epoch！）
+                if ttft is None:
+                    ttft = now
+                last = now
+                chunks += 1
+                answer += piece
+    if ttft is None:
+        return 502, {"usage": usage}, None
+    perf = {"ttft": ttft, "inc": (last - ttft) * 1000 / max(1, chunks - 1)}
+    return 200, {"choices": [{"message": {"content": answer}}],
+                 "usage": usage}, perf
+
+
 def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
-           summaries=None, gen=2048, closures=None, final_q=None):
+           summaries=None, gen=2048, closures=None, final_q=None,
+           zero_contract=False, sid=None, stream=False):
     """逐轮回放，**每一轮完整生成**并与该轮原轨迹 response 对比。
 
     影子模式：生成结果不进回放历史（下一轮 build_msgs 仍取原轨迹
     response）——每轮命中仍 ≈ 上一轮 prompt 的块边界（生成分叉只在
     请求尾部，不破坏下一轮前缀命中链）。
+
+    zero_contract（server-managed-context）：A/B/BS 臂发送**原始结构化
+    消息**（raw system + body.tools，tool_result 块原样全量重发，无
+    cache_labels、无修剪）——物化/自动打标/已删块替换全在服务端；删除
+    指令照常下发。各臂使用独立 session_id（subst 会话作用域——共享会话
+    会使先跑臂的删除替换泄漏进后续臂的轮次）。C 臂（朴素修剪基线）
+    仍客户端序列化+修剪（它度量的就是"没有插件时客户端要做的活"）。
 
     mode：
       plain（A）  不删除
@@ -252,6 +339,13 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
     dropped, turns, rounds = set(), [], []
     tomb_texts, notes = {}, []
     prev_upto = 0
+    # 零契约形态的固定输入（raw system + body.tools）
+    zc_managed = zero_contract and mode != "naive"
+    # 零契约 BS：摘要走 delete 指令（服务端烘焙进墓碑文本，逐步注入），
+    # 客户端不追加摘要日志——"剩下的过程由服务端操作"
+    zc_directive_summary = zc_managed and mode == "tomb"
+    raw_system = record["request"].get("system")
+    raw_tools = record["request"].get("tools") or None
     for i in range(1, n_turns + 1):
         upto = 2 * i - 1
         visible_now = [tid for tid, idx in refs if idx < upto]
@@ -264,14 +358,23 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
             del_segs = len(to_del)
             to_del = []
         elif mode == "tomb" and to_del:
-            # marker 预计算（D4）：删除随本轮请求内联，标记原位预置
-            tomb_texts.update(
-                {t: BENCH.tomb_template().replace("{ref}", t)
-                 for t in to_del})
-        msgs, labels = build_msgs(record, upto,
-                                  drop_ids=dropped | set(to_del),
-                                  tombstones=tomb_texts or None)
-        if mode == "tomb" and to_del:
+            # marker 预计算（D4，手动契约路径用）；零契约路径由服务端
+            # 替换（回执文本入账本），此处无需预置
+            if not zc_managed:
+                tomb_texts.update(
+                    {t: BENCH.tomb_template().replace("{ref}", t)
+                     for t in to_del})
+        if zc_managed:
+            # 零契约：原始结构化消息全量重发（被删块原样在内——服务端
+            # 按 tool_use_id 块级替换）；无 labels
+            msgs = ([{"role": "system", "content": raw_system}]
+                    + record["request"]["messages"][:upto])
+            labels = None
+        else:
+            msgs, labels = build_msgs(record, upto,
+                                      drop_ids=dropped | set(to_del),
+                                      tombstones=tomb_texts or None)
+        if mode == "tomb" and to_del and not zc_directive_summary:
             notes.append((0, list(to_del)))   # 占位，下面用实际 idx 固化
         if notes:
             for k, (idx, batch) in enumerate(notes):
@@ -281,6 +384,9 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
                                           [BENCH.seg_summary(
                                               record, t, summaries)
                                            for t in batch]))
+            # 摘要日志是客户端自有内容（agent 记忆），手动契约 BS 由
+            # 客户端追加（只增不改——非修剪）；零契约 BS 不追加——
+            # 摘要经 delete 指令由服务端烘焙进墓碑（逐步注入）
             msgs = apply_notes(msgs, notes)
         edits = None
         tomb_flag = False
@@ -288,15 +394,30 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
             edits = [{"type": "delete", "cache_reference": t}
                      for t in to_del] or None
         elif mode == "tomb":
-            edits = [{"type": "delete", "cache_reference": t}
-                     for t in to_del] or None
+            if zc_directive_summary:
+                # 零契约 BS：delete 指令携带摘要（服务端墓碑三层文本）
+                edits = [{"type": "delete", "cache_reference": t,
+                          "summary": BENCH.seg_summary(record, t, summaries)}
+                         for t in to_del] or None
+            else:
+                edits = [{"type": "delete", "cache_reference": t}
+                         for t in to_del] or None
             tomb_flag = bool(to_del)
         is_final_ask = final_q is not None and i == n_turns
         if is_final_ask:
             msgs = msgs + [{"role": "user", "content": final_q}]
         t0 = time.time()
-        st, r = chat(base, msgs, labels=labels or None, edits=edits,
-                     max_tokens=gen, tombstone=tomb_flag)
+        if stream:
+            st, r, perf = stream_chat(base, msgs, labels=labels or None,
+                                      edits=edits, max_tokens=gen,
+                                      tombstone=tomb_flag, sid=sid,
+                                      tools=(raw_tools if zc_managed
+                                             else None))
+        else:
+            st, r = chat(base, msgs, labels=labels or None, edits=edits,
+                         max_tokens=gen, tombstone=tomb_flag,
+                         sid=sid, tools=(raw_tools if zc_managed else None))
+            perf = None
         dt = round(time.time() - t0, 1)
         if st != 200:
             ck and ck(f"{tag}t{i} HTTP {st}", False)
@@ -328,6 +449,24 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
         if mode != "naive" and i > 1:
             ck and ck(f"{tag}t{i} 命中>0（前缀链复用）",
                       (u.get("cached_tokens") or 0) > 0)
+        # 零契约 BS：逐步摘要注入验证——账本墓碑文本须含本批摘要要点
+        tomb_ok = None
+        if zc_directive_summary and to_del:
+            try:
+                st_r, refs_r = _refs_call(base, sid)
+                delg = (refs_r.get("deleted") or {}) if st_r == 200 else {}
+                tomb_ok = all(
+                    (delg.get(t) or {}).get("tombstone_text")
+                    and _summary_fp(
+                        BENCH.seg_summary(record, t, summaries)) in
+                    delg[t]["tombstone_text"]
+                    for t in to_del if t in delg)
+                tomb_ok = bool(tomb_ok) and len(
+                    [t for t in to_del if t in delg]) == len(to_del)
+            except Exception:
+                tomb_ok = False
+            ck and ck(f"{tag}t{i} 逐步摘要入墓碑（refs 可观测）",
+                      bool(tomb_ok))
         is_closure = i in (closures or {})
         # ---- 关注点 2：本轮生成 vs 原轨迹 response ----
         reply = reply_text(r)
@@ -346,7 +485,11 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
             "final": is_final_ask,
             "prompt": u.get("prompt_tokens"),
             "cached": u.get("cached_tokens") or 0,
-            "wall_s": dt})
+            "wall_s": dt,
+            **({"ttft": round(perf["ttft"], 3),
+                "inc_ms_tok": round(perf["inc"], 2),
+                "del_toks": del_toks,
+                "tomb_ok": tomb_ok} if perf else {})})
         turns.append({"turn": i, "prompt": u.get("prompt_tokens"),
                       "cached": u.get("cached_tokens") or 0,
                       "deleted": del_toks,
@@ -361,7 +504,8 @@ def replay(base, record, n_turns, keep, sliding, ck, tag, mode="plain",
 
 
 # ---------------- 单文件 ----------------
-def run_one(base, path, keep, gen, abstract_dir=None):
+def run_one(base, path, keep, gen, abstract_dir=None, zero_contract=False,
+            stream=False):
     records = load_records(path)
     if not records:
         return {"file": os.path.basename(path), "status": "empty"}
@@ -401,13 +545,20 @@ def run_one(base, path, keep, gen, abstract_dir=None):
         ("A", "plain", False), ("B", "inline", True),
         ("BS", "tomb", True), ("C", "naive", True),
     ]
+    # 会话名带运行后缀：同 serve 上重跑（如修复后重测部分文件）时不被
+    # 上一次运行的同名会话残留（deleted 记录/subst）污染——409 误报
+    run_suffix = str(int(time.time()) % 1000000)
     arm_out = {}
     for name, mode, sliding in arms_cfg:
         reset_cache(base)
+        # 零契约：各臂独立会话（subst 会话作用域——共享会话会让先跑臂
+        # 的删除替换泄漏进后续臂轮次）；C 臂走客户端修剪路径，无 sid
+        arm_sid = (f"zc{run_suffix}_{name}" if zero_contract else None)
         turns, rounds, dropped, tomb_texts, notes = replay(
             base, record, n_turns, keep, sliding, ck, f"{name}-",
             mode=mode, summaries=summaries, gen=gen, closures=closures,
-            final_q=(last_q if need_final_ask else None))
+            final_q=(last_q if need_final_ask else None),
+            zero_contract=zero_contract, sid=arm_sid, stream=stream)
         ok_rounds = [c for c in rounds if "err" not in c]
         arm_out[name] = {
             "turns": turns, "rounds": rounds,
@@ -419,6 +570,24 @@ def run_one(base, path, keep, gen, abstract_dir=None):
             "surgery_ms": sum(t.get("surgery_ms", 0) for t in turns
                               if "err" not in t),
         }
+        # 流式口径：删除轮 vs 非删除轮 TTFT、增量中位（cache edit 对
+        # 首字/增量的逐轮影响）
+        tt = [c for c in ok_rounds if c.get("ttft")]
+        if tt:
+            def _med(vals):
+                vs = sorted(vals)
+                return round(vs[len(vs) // 2], 3) if vs else None
+            arm_out[name]["ttft_del"] = _med(
+                [c["ttft"] for c in tt if c.get("del_toks")])
+            arm_out[name]["ttft_nodel"] = _med(
+                [c["ttft"] for c in tt if not c.get("del_toks")])
+            arm_out[name]["inc_med"] = _med(
+                [c["inc_ms_tok"] for c in tt])
+            tombs = [c.get("tomb_ok") for c in ok_rounds
+                     if c.get("tomb_ok") is not None]
+            if tombs:
+                arm_out[name]["tomb_ok_rate"] = round(
+                    sum(1 for x in tombs if x) / len(tombs), 3)
         if errs:
             result["status"] = "error"
             result["error"] = f"{errs}"
@@ -756,6 +925,17 @@ def main():
                     help="BS 臂摘要目录（abstract/<同名>.jsonl，"
                          "缺条目启发式兜底）")
     ap.add_argument("--max-files", type=int, default=0)
+    ap.add_argument("--zero-contract", action="store_true",
+                    help="零契约模式（server-managed-context）：A/B/BS 臂"
+                         "发原始结构化消息（raw system + body.tools，"
+                         "tool_result 块原样全量重发，无 cache_labels、"
+                         "无修剪），各臂独立 session_id；C 臂仍客户端修剪。"
+                         "BS 臂摘要走 delete 指令（服务端烘焙进墓碑，"
+                         "逐步注入），不再客户端追加摘要日志")
+    ap.add_argument("--stream", action="store_true",
+                    help="流式生成：逐轮采集 TTFT/增量 ms-token（报告 "
+                         "arm_*.ttft_del/ttft_nodel/inc_med——cache edit "
+                         "对首字与增量的逐轮影响）")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -785,7 +965,6 @@ def main():
                      else ""))
         return
 
-    import urllib.request
     try:
         with urllib.request.urlopen(
                 args.base_url + "/v1/cache/edit/health", timeout=5) as r:
@@ -804,7 +983,8 @@ def main():
         print(f"\n[{i + 1}/{len(paths)}] {os.path.basename(p)}", flush=True)
         try:
             r = run_one(args.base_url, p, args.keep_recent, args.gen_tokens,
-                        abstract_dir=args.abstract_dir)
+                        abstract_dir=args.abstract_dir,
+                        zero_contract=args.zero_contract, stream=args.stream)
         except Exception as e:
             r = {"file": os.path.basename(p), "status": "error",
                  "error": repr(e)}
@@ -835,7 +1015,14 @@ def main():
 
     agg = summarize(results)
     out = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-           "mode": "shadow-every-round (逐轮生成对比·原轨迹续写)",
+           "mode": ("zero-contract+stream (托管·零契约·逐轮生成对比·"
+                    "指令摘要逐步注入·TTFT采集)"
+                    if args.zero_contract and args.stream else
+                    ("zero-contract (托管·零契约逐轮生成对比)"
+                     if args.zero_contract else
+                     ("shadow-every-round+stream (逐轮生成对比·TTFT采集)"
+                      if args.stream else
+                      "shadow-every-round (逐轮生成对比·原轨迹续写)"))),
            "keep_recent": args.keep_recent, "gen_tokens": args.gen_tokens,
            "aggregate": agg, "results": results,
            "total_s": round(time.time() - t0)}

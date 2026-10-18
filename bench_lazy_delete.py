@@ -388,7 +388,28 @@ def tool_refs(record):
 
 
 def build_msgs(record, drop_ids=None, tombstones=None, upto=None):
-    """构造 serve messages + 保留段 labels。
+    """构造 serve messages + 保留段 labels——薄封装：委托
+    cache_edit_plugin.materialize（单一事实源：托管路径与测试路径共用
+    一套序列化，防双实现漂移；与冻结参照 _build_msgs_legacy 的位对齐由
+    test_materialize_align.py 对拍守护）。
+
+    输入适配：record["_system"]（测试侧预烘焙 system+tools 文本）作为
+    首条 system 消息；drop_ids/tombstones 映射为托管替换表
+    （tombstones 有文本 → tombstone，否则 pure）。"""
+    from cache_edit_plugin import materialize as _M
+    tomb = tombstones or {}
+    subst = {r: {"mode": "tombstone" if tomb.get(r) else "pure",
+                 "tombstone_text": tomb.get(r)}
+             for r in (drop_ids or set())}
+    src = (record["request"]["messages"][:upto]
+           if upto is not None else record["request"]["messages"])
+    msgs = [{"role": "system", "content": record["_system"]}] + list(src)
+    return _M.materialize(msgs, tools=None, substitutions=subst)
+
+
+def _build_msgs_legacy(record, drop_ids=None, tombstones=None, upto=None):
+    """冻结参照实现（server-managed-context 之前的客户端序列化）——
+    仅供 test_materialize_align.py 对拍，勿再修改。
 
     drop_ids：被删 tool_result 集合；tombstones：{tid: 墓碑文本}（BT 臂）——
     被删段**原位替换**为回执下发的精确标记文本（含被删段尾随 \\n 的整段

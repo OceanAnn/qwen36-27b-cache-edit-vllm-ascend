@@ -400,6 +400,68 @@ def u7_summary_markers():
           f"tpl={ok1} tok={ok2} mix={ok3} compat={ok4} strip={ok5}")
 
 
+def u8_substitution_registry():
+    """托管替换表（server-managed-context）：roundtrip / TTL 不淘汰 /
+    WAL 新旧格式互读 / 会话 LRU 淘汰随会话消失。"""
+    import json
+    import time as _t
+    import importlib
+    tmp = tempfile.mkdtemp(prefix="ce_subst_ut_")
+    saved = {k: os.environ.get(k) for k in
+             ("CACHE_EDIT_STATE_DIR", "CACHE_EDIT_REF_TTL",
+              "CACHE_EDIT_MAX_SESSIONS")}
+    os.environ["CACHE_EDIT_STATE_DIR"] = tmp
+    os.environ["CACHE_EDIT_REF_TTL"] = "0.2"
+    os.environ["CACHE_EDIT_MAX_SESSIONS"] = "2"
+    ss2 = importlib.reload(importlib.import_module(
+        "cache_edit_plugin.session_state"))
+    try:
+        reg = ss2.SessionRegistry()
+        reg.register_chain("s1", list(range(100)), {"r1": (5, 50)})
+        reg.mark_deleted("s1", "r1")
+        reg.record_substitution("s1", "r1", "tombstone",
+                                "[tool_result r1 已删除，数据不可用]\n")
+        reg.record_substitution("s1", "r2", "pure")
+        # 1) 读写 roundtrip
+        sub = reg.deleted_substitutions("s1")
+        ok1 = (sub["r1"]["mode"] == "tombstone"
+               and sub["r1"]["tombstone_text"].startswith("[tool_result r1")
+               and sub["r2"] == {"mode": "pure", "tombstone_text": None})
+        # 2) TTL 过期：deleted（409 重复删除判定）清掉，替换记录保留
+        _t.sleep(0.35)
+        reg.mark_deleted("s1", "rx")            # 触发 s1 的 _expire_deleted
+        ok2 = (not reg.is_deleted("s1", "r1")
+               and "r1" in reg.deleted_substitutions("s1"))
+        # 3) WAL 重放：新格式（含 subst）恢复
+        reg2 = ss2.SessionRegistry()
+        ok3 = (reg2.deleted_substitutions("s1").get("r1", {})
+               .get("mode") == "tombstone")
+        # 4) 旧格式 WAL（无 subst 键）重放 → 空表不报错
+        with open(os.path.join(tmp, "wal.jsonl"), "a") as f:
+            f.write(json.dumps({"op": "snapshot", "session": "s_legacy",
+                                "chains": [], "deleted": {"old_ref": 1.0},
+                                "pending": [], "ts": 1.0}) + "\n")
+        reg3 = ss2.SessionRegistry()
+        ok4 = reg3.deleted_substitutions("s_legacy") == {}
+        # 5) 会话 LRU 淘汰（cap=2）：s_legacy → s1 依次淘汰，subst 随会话消失
+        reg3.register_chain("sx1", [1], {})
+        reg3.register_chain("sx2", [1], {})
+        ok5 = ("s1" not in reg3.all_sessions()
+               and reg3.deleted_substitutions("s1") == {}
+               and "sx2" in reg3.all_sessions())
+        check("U8 托管替换表（roundtrip/TTL不淘汰/WAL新旧互读/LRU随会话）",
+              all([ok1, ok2, ok3, ok4, ok5]),
+              f"rt={ok1} ttl={ok2} wal={ok3} legacy={ok4} lru={ok5}")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        importlib.reload(importlib.import_module(
+            "cache_edit_plugin.session_state"))
+
+
 def main():
     print("== U1 纯删除回归 ==")
     u1_regress_pure_delete()
@@ -415,6 +477,8 @@ def main():
     u6_preflight()
     print("== U7 摘要墓碑 ==")
     u7_summary_markers()
+    print("== U8 托管替换表 ==")
+    u8_substitution_registry()
     print(f"\nUNIT: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:
         print("FAILED:", FAIL)

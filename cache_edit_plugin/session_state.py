@@ -2,18 +2,24 @@
 """会话键控链注册表 + WAL 持久化（cache-edit-prod-hardening D4）。
 
 数据模型：{session_id: {"chains": [...], "deleted": {ref: ts},
-                        "pending": [...], "ts": float}}
+                        "pending": [...], "subst": {...}, "ts": float}}
   - chains：该会话的链（每链 = {"ids": [...], "labels": {ref:(A,B)}, "ts"}），
     会话内 LRU（CACHE_EDIT_MAX_CHAINS，默认 4）
-  - deleted：该会话已删 ref → 删除时间（CACHE_EDIT_REF_TTL 过期清理，默认 24h）
+  - deleted：该会话已删 ref → 删除时间（CACHE_EDIT_REF_TTL 过期清理，默认 24h；
+    仅管 409 重复删除判定）
   - pending：懒删除队列（CACHE_EDIT_LAZY_DELETE>0 时独立端点的删除先入队，
     累计达阈值或显式 flush 才合并手术）。每项
     {"ref", "chain_ts", "A", "B"}——坐标锁定入队时的链快照，立即手术压缩
     同链后由 shift_pending 平移。
+  - subst：托管替换表（server-managed-context）{ref: {"mode":
+    "tombstone"|"pure", "tombstone_text": str}}——已删 ref 在托管路径
+    请求中的块级替换依据。**随会话存活**（会话 LRU 淘汰即停止替换），
+    不随 CACHE_EDIT_REF_TTL 过期（淘汰即复活会撕裂删除语义）。
 
 持久化：每次会话变更（注册链 / 删除 / 入队 / flush）追加写全量快照到 JSONL
 WAL（CACHE_EDIT_STATE_DIR / wal.jsonl），启动重放重建；会话淘汰追加 evict
 事件。ids 内嵌（恢复链必需），单链 32K token ≈ 218KB，32 会话峰值 ~7MB。
+WAL 兼容：旧格式快照无 subst 键 → 重放为空表。
 
 线程：注册表在 API 进程事件循环内单线程访问，WAL 追加用锁保护（进程内
 可能经 to_thread 触及）。
@@ -84,6 +90,8 @@ class SessionRegistry:
                             "chains": ev.get("chains", []),
                             "deleted": ev.get("deleted", {}),
                             "pending": ev.get("pending", []),
+                            # WAL 兼容：旧格式无 subst → 空表
+                            "subst": ev.get("subst", {}),
                             "ts": ev.get("ts", time.time()),
                         }
                     elif op == "evict" and sid:
@@ -106,7 +114,8 @@ class SessionRegistry:
             return
         self._append({"op": "snapshot", "session": sid,
                       "chains": s["chains"], "deleted": s["deleted"],
-                      "pending": s["pending"], "ts": s["ts"]})
+                      "pending": s["pending"], "subst": s.get("subst", {}),
+                      "ts": s["ts"]})
 
     def persist(self, sid):
         """公开持久化入口（serving 侧在直接原地改链后调用）。"""
@@ -117,7 +126,7 @@ class SessionRegistry:
         s = self._sessions.get(sid)
         if s is None:
             s = {"chains": [], "deleted": {}, "pending": [],
-                 "ts": time.time()}
+                 "subst": {}, "ts": time.time()}
             self._sessions[sid] = s
             self._enforce_cap()
         else:
@@ -216,6 +225,29 @@ class SessionRegistry:
     def is_deleted(self, sid, ref):
         s = self._sessions.get(sid)
         return ref in (s["deleted"] if s else {})
+
+    # ---------------- 托管替换表（server-managed-context）----------------
+    def record_substitution(self, sid, ref, mode, tombstone_text=None):
+        """记录已删 ref 的托管替换依据（块级按 tool_use_id）。
+
+        删除指令消费 ref 时调用（立即/defer 路径都在 claim 后记录——
+        defer 未手术期间替换即生效，与旧契约"客户端立即修剪"语义对齐）。
+        tombstone_text 为删除回执的标记文本（与客户端回填口径一致）。
+        替换记录随会话存活，不随 CACHE_EDIT_REF_TTL 过期。
+        """
+        s = self._touch(sid)
+        s.setdefault("subst", {})[ref] = {
+            "mode": mode or "pure",
+            "tombstone_text": tombstone_text}
+        self._persist(sid)
+
+    def deleted_substitutions(self, sid):
+        """{ref: {"mode": ..., "tombstone_text": ...}}——托管路径物化时的
+        已删块替换表。会话 LRU 淘汰后本表随会话消失（替换停止）。"""
+        s = self._sessions.get(sid)
+        if not s:
+            return {}
+        return dict(s.get("subst") or {})
 
     def _expire_deleted(self, sid):
         s = self._sessions.get(sid)

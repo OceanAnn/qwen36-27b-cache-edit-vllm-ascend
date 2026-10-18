@@ -1,10 +1,8 @@
-# Spec: edit-endpoint-removal
+# edit-endpoint-removal Specification
 
-独立编辑端点退役——移除 agent 侧非 vLLM 编辑端点，保留运维/调试端点，
-提供可自诊断的迁移路径。
-
-## ADDED Requirements
-
+## Purpose
+TBD - created by archiving change inline-only-cache-edits. Update Purpose after archive.
+## Requirements
 ### Requirement: 编辑端点返回 410 Gone 过渡桩
 `POST /v1/cache_edits` 与 `POST /v1/cache_edits/flush` 路由 SHALL 替换为
 固定 `410 Gone` 响应：JSON body 含 `error.type = "cache_edit_removed"` 与
@@ -23,9 +21,9 @@
   影响，仍可经内联 flush 指令结算
 
 ### Requirement: 运维/调试端点不受影响
-`GET /v1/cache/inspect`、`GET /v1/cache/refs`、`POST /v1/cache/reset`、
-`POST /v1/cache/verify`、`GET /v1/cache/edit/health` SHALL 保持可用且行为
-不变（health 按内联协议规格新增**增量**字段除外）。
+下列运维/调试端点 SHALL 保持可用且行为不变：`GET /v1/cache/inspect`、
+`GET /v1/cache/refs`、`POST /v1/cache/reset`、`POST /v1/cache/verify`、
+`GET /v1/cache/edit/health`（health 按内联协议规格新增**增量**字段除外）。
 
 #### Scenario: 运维端点全量可用
 - **WHEN** 服务运行中依次调用 inspect / refs / reset / verify / health
@@ -58,3 +56,4 @@
 - **WHEN** 运行 `test_serve_mode.py`（冒烟）与 `test_agent_flow.py`
 - **THEN** 全部用例 PASS，其中原独立删除/defer/flush 用例的断言改由内联
   回执字段（`usage.deleted[]/deferred[]/flushed[]`）承载，数值口径不放宽
+

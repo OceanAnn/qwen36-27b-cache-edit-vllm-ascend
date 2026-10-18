@@ -1,4 +1,4 @@
-# API 速查手册（Cache Edit 插件 · inline-only）
+# API 速查手册（Cache Edit 插件 · inline-only + server-managed-context）
 
 > 所有扩展字段可选；**无扩展字段的请求 100% 走 vLLM 原生路径**。
 > 编辑操作唯一入口 = `/v1/chat/completions` body 的 `cache_edits` 指令块
@@ -57,6 +57,66 @@ POST /v1/chat/completions
 
 occurrence 语义错误会导致删除 404 / 命中崩 0——务必使用
 [AGENT-INTEGRATION.md](AGENT-INTEGRATION.md) §2 参考客户端的计算逻辑。
+
+## 2b. 托管形态（server-managed-context，推荐新集成）
+
+**客户端零契约**：只发自然结构化消息 + 删除指令——序列化、打标、
+被删段替换全部在服务端完成。
+
+```jsonc
+POST /v1/chat/completions
+{
+  "session_id": "sess-1",              // 托管触发字段之一（见下）
+  "messages": [
+    {"role": "system", "content": "..."},        // 原样；tools 会烘焙进此文本
+    {"role": "user", "content": [               // 结构化块数组 ⇒ 托管
+      {"type": "tool_result",
+       "tool_use_id": "toolu_01",               // 内容寻址主键
+       "content": "<工具结果全文>"},
+      {"type": "text", "text": "数据入库。"}
+    ]},
+    {"role": "assistant", "content": [          // 原样（tool_use 块照发）
+      {"type": "tool_use", "id": "toolu_01",
+       "name": "query", "input": {...}},
+      {"type": "text", "text": "已确认。"}
+    ]}
+    // …… 全量历史，每轮原样重发（含已被删除的块——服务端替换）
+  ],
+  "tools": [...],                      // 可选；服务端烘焙进 system（转发前移除）
+  "cache_edits": [                     // 删除指令与手动契约完全一致
+    {"type": "delete", "cache_reference": "toolu_01"}
+  ],
+  "tombstone": true                    // 墓碑口径与手动契约一致
+}
+```
+
+规则与语义：
+
+- **触发**：body 含 `session_id` / `cache_labels` / `cache_edits` 任一即进
+  插件路径；任一消息 content 为**块数组** ⇒ 托管物化（纯字符串消息 =
+  手动契约路径，行为不变）；
+- **自动打标**：`tool_result` 块按 `tool_use_id` 自动注册标签（occurrence
+  v2 服务端计算）——不再发送 `cache_labels`；显式 `cache_labels` 仍可用
+  （覆盖同 ref 自动标签）；
+- **替换**：已删 ref 的 `tool_result` 块在**后续请求**中被服务端按
+  `tool_use_id` 块级替换——`tombstone` 删除 → 回执墓碑文本原位替换；
+  纯删除 → 块跳过、保留空壳消息。客户端**永远全量重发原始历史**，
+  无需修剪、无需回填 marker；
+- **替换记录生命周期**：随会话存活（会话 LRU 淘汰即停止替换——之后
+  的原始块按未删渲染）；不受 `CACHE_EDIT_REF_TTL` 影响（TTL 只管
+  409 重复删除判定）；defer 入队即记录（指令即删除语义）；
+- **未知块类型**（vision 等）→ 400 明确报错，不静默丢弃；
+- 回执（`usage.deferred[]/flushed[]/edit_errors[]/deleted[]`）与
+  `/v1/cache/refs`、`/v1/cache/inspect` 等端点两种形态通用。
+
+| 对比 | 手动契约（§2） | 托管形态（§2b） |
+|---|---|---|
+| messages | 客户端序列化字符串 | 原始结构化块数组 |
+| cache_labels | 必发（occurrence 自算） | 不发（服务端自动） |
+| 删除后历史 | 客户端修剪/回填 marker 重发 | 原样全量重发（服务端替换） |
+| tools | 客户端烘焙进 system | `body.tools`（服务端烘焙） |
+| 删除指令 | `cache_edits`（同） | `cache_edits`（同） |
+| 位对齐保证 | — | 物化输出与手动契约逐字节一致（`test_materialize_align.py` 对拍守护） |
 
 ## 3. 编辑回执（统一在 usage）
 
@@ -119,8 +179,10 @@ marker），该轮从首个删除点起重算，回执拿到 marker 后下一轮
 # 账本 + 引擎对账（链长/标签数/每链 engine_cached_blocks/pending）
 curl -s http://localhost:8915/v1/cache/inspect
 
-# 会话在册/已删 ref
+# 会话在册/已删 ref（已删条目含 mode/tombstone_text——托管替换可观测）
 curl -s "http://localhost:8915/v1/cache/refs?session_id=sess-1"
+# → {"registered": {...}, "deleted": {"toolu_01":
+#      {"ts": ..., "mode": "tombstone", "tombstone_text": "[tool_result toolu_01 已删除，数据不可用]\n"}}}
 
 # 健康检查（含 vLLM 内部 API 五点兼容探测 + 生效配置发布）
 curl -s http://localhost:8915/v1/cache/edit/health
@@ -130,7 +192,7 @@ curl -s http://localhost:8915/v1/cache/edit/health
 
 | HTTP | 场景 | 客户端动作 |
 |---|---|---|
-| 400 | label content 不在渲染文本中 / occurrence 越界 / edits 重复 / 跨链混删 / 非法 edit type / summary 超 500 字 | 修 content 对齐或 occurrence 计算；拆分批次 |
+| 400 | label content 不在渲染文本中 / occurrence 越界 / edits 重复 / 跨链混删 / 非法 edit type / summary 超 500 字 / **托管消息含未知块类型（vision 等）** | 修 content 对齐或 occurrence 计算；拆分批次；托管路径降级为手动契约（文本+tool_result/tool_use 块） |
 | 404 | ref not tracked（未注册 / 已被先前手术丢弃） | 查 /v1/cache/refs；数据预检 tools_prefix_check |
 | 409 | already deleted / 手术源块被 LRU 逐出（链不足一块） | 幂等忽略 / 安全降级为部分重算，非错误 |
 | 410 | POST /v1/cache_edits（含 /flush） | 独立编辑端点已移除——迁移到内联（见 §8） |

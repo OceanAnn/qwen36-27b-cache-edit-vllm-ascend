@@ -31,12 +31,16 @@ MODEL = os.environ.get("SERVE_MODEL", "qwen36-27b")
 
 
 def chat(base, messages, labels=None, edits=None, max_tokens=512, window=0,
-         tombstone=False):
+         tombstone=False, sid=None, tools=None):
     body = {"model": MODEL, "messages": messages, "temperature": 0}
     if max_tokens:      # 0/None = 不限制（服务端默认：生成到 EOS 或上下文上限）
         body["max_tokens"] = max_tokens
     if labels:
         body["cache_labels"] = labels
+    if sid:
+        body["session_id"] = sid          # 托管路径触发字段（结构化消息物化）
+    if tools:
+        body["tools"] = tools             # 托管路径：body.tools 服务端烘焙
     if edits:
         body["cache_edits"] = edits
         body["window_blocks"] = window
