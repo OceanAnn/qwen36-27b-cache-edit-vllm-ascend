@@ -1,6 +1,9 @@
 # 第 8 讲：OpenAI 原生契约与先答后删
 
-> 对应改动：materialize.py 归一化层 + flow.py 时序重排 + protocol.py 字段
+> 对应改动（侵入式栈内完整路径）：`vllm/entrypoints/openai/cache_edit/materialize.py`
+> 归一化层 + `vllm/entrypoints/openai/cache_edit/flow.py` 时序重排 +
+> `vllm/entrypoints/openai/chat_completion/protocol.py` 字段
+> （容器内 = `/vllm-workspace/vllm/` + 上述路径；本仓库 clone = `overlay/vllm/` + 路径）
 > 前置知识：第 1 讲（链/命中）、第 2 讲（会话账本）、第 3 讲（物化）、第 6 讲（serving 装配线）
 > 本讲地位：**把第 3-6 讲建的机器接到"最小改动 OpenAI 接口"上**——客户端少改什么、
 > 服务端为此多做什么、时序为什么反过来。

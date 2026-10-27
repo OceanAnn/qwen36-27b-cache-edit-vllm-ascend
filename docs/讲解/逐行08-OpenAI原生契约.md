@@ -8,12 +8,17 @@
 ## 0. 本次改动全景
 
 ```
-改动文件（4 个源文件中的 3 个 + 测试）：
-  materialize.py   +135 行   归一化层：OpenAI 形态 → 内部块形态
-  flow.py          ~150 行   时序层：先答后删 + cache_edit_id + 回执嵌套
-  protocol.py      +5 行     请求模型：cache_edit_id 字段
-  test_materialize_openai.py 新增     归一化对拍单测（11 项）
-  test_openai_contract.py   新增     端到端冒烟（27 项，跑在容器里）
+改动文件（3 个源文件 + 2 个测试；侵入式栈内完整仓库路径）：
+  vllm/entrypoints/openai/cache_edit/materialize.py   +135 行  归一化层
+  vllm/entrypoints/openai/cache_edit/flow.py          ~150 行  时序层
+  vllm/entrypoints/openai/chat_completion/protocol.py +5 行    请求模型
+  test_materialize_openai.py（本地）                   新增     归一化对拍单测（11 项）
+  test_openai_contract.py（容器内跑）                   新增     端到端冒烟（27 项）
+
+路径换算：容器内 = /vllm-workspace/vllm/ + 上述路径；本仓库 clone =
+overlay/vllm/ + 上述路径（详见逐行09 §0.0）。插件侧孪生 =
+api-optimize/cache_edit_plugin/materialize.py——§1 的行号引用插件版
+（与侵入版逐字节一致），§2 的行号引用侵入版 flow.py。
 
 调用关系（一图看懂数据流）：
   POST /v1/chat/completions

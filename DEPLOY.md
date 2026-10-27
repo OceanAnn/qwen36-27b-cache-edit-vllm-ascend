@@ -39,6 +39,29 @@ ssh -p 10007 root@121.37.53.41 \
 `/vllm-workspace` 的 editable 源码树并做语法检查，输出 `APPLIED` 即成功。
 回滚：同命令加 `--revert`（git checkout 恢复）。
 
+落点清单（本仓库路径 ↔ 容器内路径前缀换算：`overlay/vllm/` ↔
+`/vllm-workspace/vllm/`，`overlay/vllm-ascend/` ↔ `/vllm-workspace/vllm-ascend/`）：
+
+```
+vllm 仓库（12 个；容器内前缀 /vllm-workspace/vllm/）
+  vllm/entrypoints/openai/api_server.py                     改 +9 行
+  vllm/entrypoints/openai/chat_completion/api_router.py     改 +28 行
+  vllm/entrypoints/openai/chat_completion/protocol.py       改 +14 行
+  vllm/v1/engine/async_llm.py                               改 +8 行
+  vllm/v1/engine/core.py                                    改 +30 行
+  vllm/v1/engine/core_client.py                             改 +36 行
+  vllm/entrypoints/openai/cache_edit/__init__.py            新（25 行）
+  vllm/entrypoints/openai/cache_edit/api.py                 新（191 行）
+  vllm/entrypoints/openai/cache_edit/flow.py                新（789 行）
+  vllm/entrypoints/openai/cache_edit/materialize.py         新（385 行）
+  vllm/entrypoints/openai/cache_edit/state.py               新（339 行）
+  vllm/v1/core/kv_cache_editor.py                           新（425 行）
+
+vllm-ascend 仓库（2 个；容器内前缀 /vllm-workspace/vllm-ascend/）
+  vllm_ascend/worker/worker.py                              改 +26 行
+  vllm_ascend/worker/cache_edit_ops.py                      新（472 行）
+```
+
 ## 3. 重启服务（kill 旧 → 等 HBM → 清 WAL → 起新）
 
 ```bash
@@ -49,6 +72,18 @@ ssh -p 10007 root@121.37.53.41 \
 脚本依次：kill 本容器旧 serve → 等卡 0-3 HBM 释放（跨卡噪音告警可忽略）
 → 清 WAL（`CACHE_EDIT_FRESH=1`，冒烟确定性；要跨重启保留会话则置 0）→
 `vllm serve`（TP=4，prefix caching 开，`CACHE_EDIT_PLUGIN=0` 侵入式模式）。
+
+**internal-only 总开关**：`CACHE_EDIT_API`（脚本内部部署默认 `1`；外部
+暴露的部署必须置 `0`/不设——cache-edit 接口仅内部调试/通信，未开启时
+扩展字段请求 400、`/v1/cache/*` 404、普通请求 100% 原生）。负向验收：
+
+```bash
+ssh -p 10007 root@121.37.53.41 docker exec -e CACHE_EDIT_API=0 cache-edit-dev \
+  bash /workspace/invasive-cache-edit/deploy/run_vllm_serve.sh
+# 等就绪后：
+ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
+  python /workspace/invasive-cache-edit/deploy/test_gate_off.py --stream
+```
 
 ## 4. 等就绪（~10 分钟：权重加载 + 图编译）
 
