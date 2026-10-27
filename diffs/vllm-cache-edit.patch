@@ -1782,7 +1782,8 @@ new file mode 100644
 +        s["pending"] = kept
 +        if kept or removed:
 +            self._persist(sid)
-+        return len(kept), removeddiff --git a/vllm/entrypoints/openai/chat_completion/api_router.py b/vllm/entrypoints/openai/chat_completion/api_router.py
++        return len(kept), removed
+diff --git a/vllm/entrypoints/openai/chat_completion/api_router.py b/vllm/entrypoints/openai/chat_completion/api_router.py
 --- a/vllm/entrypoints/openai/chat_completion/api_router.py
 +++ b/vllm/entrypoints/openai/chat_completion/api_router.py
 --- 

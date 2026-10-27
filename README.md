@@ -22,18 +22,25 @@
 ```
 invasive-cache-edit/
 ├── README.md                # 本文件（方案 + 进度账本）
-├── overlay/                 # ★ 侵入式改动（按原路径只放改过的文件）
-│   ├── vllm/                #   vllm core 改动
-│   └── vllm-ascend/         #   vllm-ascend 改动
-├── deploy/                  # 远端部署脚本（在宿主机或容器内执行）
-│   ├── 03_setup_container.sh
-│   ├── 04_clone_sources.sh
-│   ├── run_vllm_serve.sh    # 容器内启动（卡 0-3，端口 8915）
-│   └── probe_plugin.sh      # Phase 0.5 非侵入插件 0.25 探测
+├── DEPLOY.md                # ★ 快速部署指南（sync → apply_overlay → serve → 冒烟）
+├── overlay/                 # ★ 侵入式改动（按原路径只放改过的文件，14 个）
+│   ├── vllm/                #   vllm core 改动（12 文件 = 6 改 + 6 新）
+│   └── vllm-ascend/         #   vllm-ascend 改动（2 文件 = 1 改 + 1 新）
+├── overlay-pristine/        # 上游原版基线（7 个被改文件的原版，补丁 diff 用）
+├── diffs/                   # ★ 干净补丁（vllm-cache-edit.patch / vllm-ascend-cache-edit.patch）
+├── deploy/                  # 远端部署脚本（apply_overlay.sh / run_vllm_serve.sh /
+│                            #   test_openai_contract.py 27 项冒烟 / 回放分析等）
+├── docs/
+│   ├── cache-delete-api.md  # ★ 接口契约（OpenAI 最小改动 + 先答后删）
+│   └── 讲解/                # ★ 代码讲解（第08讲 + 逐行08 契约层 + 逐行09 全解）
+├── tools/                   # 轨迹转换器（convert_dataset_openai.py 等）
+├── dataset_openai/          # OpenAI 格式回放数据集
 ├── sync-invasive.ps1        # 本地 ↔ 10007 rsync（与全局自适应目录其余部分独立）
-├── findings/                # 0.23→0.25 漂移探测报告等
-└── diffs/                   # git diff 导出存档
+└── findings/                # 0.23→0.25 漂移探测报告等
 ```
+
+**学习路径**：先读 `docs/讲解/逐行09-侵入式修改全解.md`（14 个文件改了哪里、
+插入代码逐行讲解）→ 对照 `diffs/*.patch` 过真实 diff → 动手按 DEPLOY.md 部署。
 
 ## 转正映射表（api-optimize → 侵入式落点）
 
