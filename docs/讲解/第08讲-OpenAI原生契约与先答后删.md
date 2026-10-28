@@ -1,5 +1,12 @@
 # 第 8 讲：OpenAI 原生契约与先答后删
 
+> ⚠ **契约已演进（multi-instance-cache-edit）**：`cache_edits` / `text_id` /
+> `summary` / 404/409 均已退役——删除指令现为消息上的在位标记
+> `cache_control: "delete"`（设一次、永久携带），多实例正确性由共享删除
+> 账本 + 追平手术承载。**现行契约见第 10 讲与 docs/cache-delete-api.md**；
+> 本讲保留的价值：先答后删时序、摊销语义、归一化渲染机器（仍在服役，
+> 零改动）。以下为历史版本内容。
+
 > 对应改动（侵入式栈内完整路径）：`vllm/entrypoints/openai/cache_edit/materialize.py`
 > 归一化层 + `vllm/entrypoints/openai/cache_edit/flow.py` 时序重排 +
 > `vllm/entrypoints/openai/chat_completion/protocol.py` 字段

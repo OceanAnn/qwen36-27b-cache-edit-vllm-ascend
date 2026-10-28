@@ -135,29 +135,46 @@ def _fa_layout(worker, fa, bs):
     """从实际张量推导 full-attn 页布局（跨构建/跨硬件自适应）。
 
     vllm-ascend 的 K/V 张量布局由构建/内核配置决定：
-      - 0.23/0.25 pip 构建（910B3 实测）：K = [num_blocks*12, 128, 1, 256]
+      - 910B3/B4 pip 构建（0.23/0.25 实测）：K = [num_blocks*12, 128, 1, 256]
         （12 个 128-token kernel 子页/块）→ page_rows=128, pages_per_block=12
+      - 910 多 KV 头（TP=2 实测）：K = [pages, 128, H, 256]，H=每 rank
+        KV 头数（TP=4→1、TP=2→2）——行向量 = 头维拼接（H×dim 整行
+        拷贝；RoPE 角度仅依赖 token 位置，各头同角，旋转按 [m*H, dim]
+        展平逐行做）
       - 无子页展开的构建：K = [num_blocks, bs, 1, 256] → pages_per_block=1
-    返回 (page_rows, pages_per_block)；flat_page = 物理块 × pages_per_block
+      - 310P3（v0.26.0rc1-310p 实测，W8A8/TP4）：K = [num_blocks*14, 16, 64, 16]
+        ——页矩阵 [tokens=64, dim=256] 的 NZ 分块形态：token 轴在 dim 2，
+        256 维拆 16×16 环在 token 轴两侧（d//16 在前、d%16 在后），逐
+        token 向量 = K[p, :, t, :].reshape(-1)（(d//16)*16 + d%16 = d，
+        自然 dim 序）→ page_rows=64, pages_per_block=bs//64
+    返回 (page_rows, pages_per_block, nz)；flat_page = 物理块 × pages_per_block
     + off // page_rows，row = off % page_rows。布局不支持时明确报错。
     """
     mr = worker.model_runner
     li0 = fa["layer_indices"][0]
     K0 = mr.kv_caches[li0][0]
     shape = tuple(int(x) for x in K0.shape)
-    if len(shape) != 4 or shape[2] != 1:
+    nz = False
+    if len(shape) == 4 and shape[3] == 16 and bs % shape[2] == 0:
+        nz = True                                 # 310P NZ: [pages, dim/16, rows, 16]
+        page_rows = shape[2]
+    elif len(shape) == 4 and shape[2] >= 1 and shape[3] > 16:
+        page_rows = shape[1]          # 910 家族: [pages, rows, kv_heads, dim]
+    else:
         raise RuntimeError(
             f"unsupported K layout {shape} (expected 4-D "
-            "[pages, rows, 1, dim]) - probe: /v1/cache/edit/health workers")
-    page_rows = shape[1]
+            "[pages, rows, kv_heads, dim] (910, heads>=1) or NZ "
+            "[pages, dim/16, rows, 16] (310P) "
+            "- probe: /v1/cache/edit/health workers")
     if page_rows <= 0 or bs % page_rows != 0:
         raise RuntimeError(
             f"layout mismatch: block_size {bs} not divisible by page_rows "
             f"{page_rows} (K {shape}) - probe: /v1/cache/edit/health workers")
-    return page_rows, max(1, bs // page_rows)
+    return page_rows, max(1, bs // page_rows), nz
 
 
-def _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block):
+def _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block,
+               nz=False):
     """CPU 侧索引/布局预检（防 vector core 崩溃）。
 
     任何索引送上 NPU 前先在此校验边界——不匹配时抛 RuntimeError 并
@@ -200,9 +217,10 @@ def _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block):
         if mx_s >= K0.shape[0] or mx_d >= K0.shape[0]:
             errs.append(f"full-attn page OOB: max_src={mx_s} max_dst={mx_d}"
                         f" >= K dim0={K0.shape[0]}")
-        if max(mx_sr, mx_dr) >= K0.shape[1]:
+        row_bound = K0.shape[2] if nz else K0.shape[1]   # token 轴
+        if max(mx_sr, mx_dr) >= row_bound:
             errs.append(f"full-attn row OOB: max_row={max(mx_sr, mx_dr)}"
-                        f" >= K dim1={K0.shape[1]}")
+                        f" >= row bound={row_bound} (K {list(K0.shape)})")
         if bad:
             errs.append(f"block mapping invalid: {bad[:8]}")
     if mb and mb.get("groups"):
@@ -257,10 +275,10 @@ def cache_edit_surgery(worker, spec_json: str):
     # 布局自适应 + 索引/布局预检：任何 gather/scatter 上 NPU 之前完成
     #（CPU 侧纯形状校验，零 kernel）
     if fa and fa.get("copies"):
-        page_rows, pages_per_block = _fa_layout(worker, fa, bs)
+        page_rows, pages_per_block, nz = _fa_layout(worker, fa, bs)
     else:
-        page_rows, pages_per_block = 128, max(1, bs // 128)
-    _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block)
+        page_rows, pages_per_block, nz = 128, max(1, bs // 128), False
+    _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block, nz)
 
     def _phys_page(src_abs_val):
         """绝对源 token 号 → (物理页, 行)。链块号经 src_blocks 映射。"""
@@ -297,22 +315,59 @@ def cache_edit_surgery(worker, spec_json: str):
             chunk = _SURGERY_BATCH if _SURGERY_BATCH > 0 else n
             for i in range(0, n, chunk):
                 sl = slice(i, i + chunk)
-                V[d_page[sl], d_row[sl], 0] = V[s_page[sl], s_row[sl], 0]
-                k = K[s_page[sl], s_row[sl], 0].to(torch.float32)  # [m, 256]
+                if nz:
+                    # 310P NZ：K = [pages, dim/16, tokens, 16]。非相邻高级
+                    # 索引（K[p, :, t, :]）在 torch_npu 2.10（310P）上会触
+                    # 发未注册流算子——aclrtAllocatorGetByStream 报
+                    # "stream is not registered with any allocator"（EH0012，
+                    # 异步炸在后续 prefill 的 ReshapeCacheOperation）。
+                    # 改为展平单轴 index_select/index_copy_（注册算子族，
+                    # 与 910 路径同族）：(p, a, t) → 平铺行
+                    # (p*a16 + a)*pr + t；token 的 dim 向量 = a16 行 × 16
+                    # 元素，行主序展开即自然 dim 序（(d//16)*16+d%16=d）。
+                    a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
+                    K2 = K.view(-1, s3)
+                    V2 = V.view(-1, s3)
+                    ar = torch.arange(a16, device=K.device)
+                    sf = ((s_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
+                          + s_row[sl].unsqueeze(1)).reshape(-1)
+                    df = ((d_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
+                          + d_row[sl].unsqueeze(1)).reshape(-1)
+                    V2.index_copy_(0, df, V2.index_select(0, sf))
+                    k2d = K2.index_select(0, sf).reshape(
+                        -1, a16 * s3).to(torch.float32)      # [m, dim]
+                    m2 = k2d.shape[0]
+                    d2 = dlt_t[sl].float()
+                else:
+                    # 910 家族（含多 KV 头：TP=4 → H=1、TP=2 → H=2）：
+                    # 行向量 = 头维拼接，[p, r] 切片取整行（H=1 时与旧
+                    # [p, r, 0] 索引等价）；旋转角仅依赖 token 位置 →
+                    # 各头同角，按 [m*H, dim] 展平逐行旋转
+                    H = int(K.shape[2])
+                    V[d_page[sl], d_row[sl]] = V[s_page[sl], s_row[sl]]
+                    k3 = K[s_page[sl], s_row[sl]]             # [m, H, dim]
+                    m2 = k3.shape[0]
+                    k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
+                    d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
+                          .reshape(-1).float())               # [m*H]
                 d = dlt_t[sl]
                 if bool((d != 0).any()):
                     # 逐行旋转：delta=0 的前缀行角度为 0 → cos=1/sin=0，
                     # 自然恒等，无需 mask；多段合并的行各自带累计 Δ
                     half = rotary_dim // 2
                     inv = _inv_freq(worker, K.device)  # [half]
-                    ang = (-d.float()[:, None]) * inv[None, :]  # [m, half]
+                    ang = (-d2[:, None]) * inv[None, :]  # [m2, half]
                     c = torch.cos(ang)
                     s = torch.sin(ang)
-                    x1, x2 = k[:, :half], k[:, half:rotary_dim]
+                    x1, x2 = k2d[:, :half], k2d[:, half:rotary_dim]
                     x1n = x1 * c - x2 * s
                     x2n = x1 * s + x2 * c
-                    k = torch.cat([x1n, x2n, k[:, rotary_dim:]], dim=-1)
-                K[d_page[sl], d_row[sl], 0] = k.to(K.dtype)
+                    k2d = torch.cat([x1n, x2n, k2d[:, rotary_dim:]], dim=-1)
+                if nz:
+                    K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
+                else:
+                    K[d_page[sl], d_row[sl]] = \
+                        k2d.to(K.dtype).reshape(m2, H, -1)
 
     mb = spec.get("mamba")
     if mb:
@@ -337,8 +392,22 @@ def cache_edit_surgery(worker, spec_json: str):
             d_rw = dr % page_rows
             verify["checked"] += 1
             if verify["checked"] <= 64:
-                diff = float((K[d_pg, d_rw, 0] - K[s_pg, s_rw, 0])
-                             .abs().max())
+                if nz:
+                    # 展平单轴读（同上：避开非相邻高级索引的未注册流算子）
+                    a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
+                    K2 = K.view(-1, s3)
+                    offs = torch.arange(a16, device=K.device) * pr
+                    fs = (torch.tensor([s_pg * a16 * pr + s_rw],
+                                       device=K.device).unsqueeze(1)
+                          + offs).reshape(-1)
+                    fd = (torch.tensor([d_pg * a16 * pr + d_rw],
+                                       device=K.device).unsqueeze(1)
+                          + offs).reshape(-1)
+                    diff = float((K2.index_select(0, fd)
+                                  - K2.index_select(0, fs)).abs().max())
+                else:
+                    diff = float((K[d_pg, d_rw] - K[s_pg, s_rw])
+                                 .abs().max())
                 if diff > 0.01:
                     verify["mismatch"] += 1
         if verify["checked"] == 0:
@@ -379,7 +448,7 @@ def cache_edit_snapshot(worker, spec_json: str):
 
 def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
     """每块的 kernel 子页数（布局自适应；fa_layer 须为 full-attn 层号）。"""
-    _, ppb = _fa_layout(worker, {"layer_indices": [fa_layer]}, bs)
+    _, ppb, _ = _fa_layout(worker, {"layer_indices": [fa_layer]}, bs)
     return ppb
 
 
@@ -398,6 +467,8 @@ def cache_edit_compare(worker, spec_json: str):
     bs = spec.get("block_size", 1536)
     ppb = _pages_per_block(worker, spec["layer_indices"][0], bs)
     page_rows = bs // ppb
+    K0 = mr.kv_caches[spec["layer_indices"][0]][0]
+    nz = K0.dim() == 4 and K0.shape[2] != 1
     out, n_cmp = {}, 0
     for li in spec["layer_indices"]:
         KV = mr.kv_caches[li]
@@ -414,16 +485,25 @@ def cache_edit_compare(worker, spec_json: str):
             for t in (0, 1):
                 cur = KV[t][b * ppb:(b + 1) * ppb].to(torch.float32)
                 ref = snap[j][t].to(torch.float32)
+                if nz:
+                    # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
+                    #（permute 后 reshape 行主序 = 自然 dim 序，与手术口径一致）
+                    s1, s3 = cur.shape[1], cur.shape[3]
+                    cur = cur.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
+                    ref = ref.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
+                    dim_elems = s1 * s3
+                else:
+                    dim_elems = KV[t].shape[-1]
                 d = (cur - ref).abs()
                 for r in range(bs):
                     page, row = r // page_rows, r % page_rows
-                    dr = d[page, row, 0]
+                    dr = d[page, row]        # 910: [1,dim]；NZ: [dim]
                     key = ("k" if t == 0 else "v") + \
                         ("pre" if r < seam else "suf")
                     a = acc.setdefault(key, [0.0, 0, 0])
                     a[0] = max(a[0], float(dr.max()))
                     a[1] += int((dr > tol).sum())
-                    a[2] += KV[t].shape[-1]
+                    a[2] += dim_elems
         out[li] = {k: {"max": round(v[0], 4),
                        "bad_frac": round(v[1] / v[2], 6) if v[2] else None}
                    for k, v in acc.items()}
@@ -450,23 +530,31 @@ def cache_edit_sample(worker, spec_json: str):
     bs = spec.get("block_size", 1536)
     ppb = _pages_per_block(worker, li, bs)
     page_rows = bs // ppb
+    nz = KV[0].dim() == 4 and KV[0].shape[2] != 1
+
+    def _dims(t, page, row):
+        """布局无关：读取该 (页, token) 的向量（910 与 NZ 同口径）。"""
+        if nz:
+            return t[page, :, row, :].reshape(-1)
+        return t[page, row, 0]
+
     out = {"layer": li, "rows": {}}
     for j, b in spec["blocks"].items():
         j, b = int(j), int(b)
         ref = snap.get(j)
         for r in spec["rows"]:
             page, row = r // page_rows, r % page_rows
-            cur0 = [round(float(KV[0][b * ppb + page, row, 0][i]), 3)
+            cur0 = [round(float(_dims(KV[0], b * ppb + page, row)[i]), 3)
                     for i in (0, 31, 32, 63, 200)]
             ent = {"curK": cur0}
             if ref is not None:
-                rv = [round(float(ref[0][page, row, 0][i]), 3)
+                rv = [round(float(_dims(ref[0], page, row)[i]), 3)
                       for i in (0, 31, 32, 63, 200)]
                 ent["snapK"] = rv
-                cur1 = [round(float(KV[1][b * ppb + page, row, 0][i]), 3)
+                cur1 = [round(float(_dims(KV[1], b * ppb + page, row)[i]), 3)
                         for i in (0, 200)]
                 ent["curV"] = cur1
-                ent["snapV"] = [round(float(ref[1][page, row, 0][i]), 3)
+                ent["snapV"] = [round(float(_dims(ref[1], page, row)[i]), 3)
                                 for i in (0, 200)]
             out["rows"][f"blk{j}_r{r}"] = ent
     return json.dumps(out)

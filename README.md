@@ -22,25 +22,29 @@
 ```
 invasive-cache-edit/
 ├── README.md                # 本文件（方案 + 进度账本）
-├── DEPLOY.md                # ★ 快速部署指南（sync → apply_overlay → serve → 冒烟）
-├── overlay/                 # ★ 侵入式改动（按原路径只放改过的文件，14 个）
-│   ├── vllm/                #   vllm core 改动（12 文件 = 6 改 + 6 新）
+├── DEPLOY.md                # ★ 快速部署指南（sync → apply_overlay → serve → 冒烟 → 多实例）
+├── overlay/                 # ★ 侵入式改动（按原路径只放改过的文件，15 个）
+│   ├── vllm/                #   vllm core 改动（13 文件 = 6 改 + 7 新）
 │   └── vllm-ascend/         #   vllm-ascend 改动（2 文件 = 1 改 + 1 新）
 ├── overlay-pristine/        # 上游原版基线（7 个被改文件的原版，补丁 diff 用）
 ├── diffs/                   # ★ 干净补丁（vllm-cache-edit.patch / vllm-ascend-cache-edit.patch）
 ├── deploy/                  # 远端部署脚本（apply_overlay.sh / run_vllm_serve.sh /
-│                            #   test_openai_contract.py 27 项冒烟 / 回放分析等）
+│                            #   run_dual_instance.sh 双实例 / ledger_server.py 账本 /
+│                            #   test_openai_contract.py 42 项冒烟 / test_multi_instance.py
+│                            #   多实例用例 / replay_openai.py 三臂回放 / 本地单测）
 ├── docs/
-│   ├── cache-delete-api.md  # ★ 接口契约（OpenAI 最小改动 + 先答后删）
-│   └── 讲解/                # ★ 代码讲解（第08讲 + 逐行08 契约层 + 逐行09 全解）
+│   ├── cache-delete-api.md  # ★ 接口契约（在位标记 + 多实例行为表）
+│   ├── replay-test-report.md  # 真实轨迹回放报告（精度 + 性能）
+│   └── 讲解/                # ★ 代码讲解（第10讲·多实例 + 逐行08/09 + 第08讲）
 ├── tools/                   # 轨迹转换器（convert_dataset_openai.py 等）
 ├── dataset_openai/          # OpenAI 格式回放数据集
 ├── sync-invasive.ps1        # 本地 ↔ 10007 rsync（与全局自适应目录其余部分独立）
 └── findings/                # 0.23→0.25 漂移探测报告等
 ```
 
-**学习路径**：先读 `docs/讲解/逐行09-侵入式修改全解.md`（14 个文件改了哪里、
-插入代码逐行讲解）→ 对照 `diffs/*.patch` 过真实 diff → 动手按 DEPLOY.md 部署。
+**学习路径**：先读 `docs/讲解/第10讲-在位删除标记与多实例正确性.md`
+（现行契约与架构）→ `逐行09-侵入式修改全解.md`（引擎侧 8 文件零改动
++ API 侧重构全景）→ 对照 `diffs/*.patch` 过真实 diff → 按 DEPLOY.md 部署。
 
 ## 转正映射表（api-optimize → 侵入式落点）
 
@@ -87,8 +91,62 @@ invasive-cache-edit/
   （113.8s）——C5 长生成在途删除（免空闲手术，UTILITY 步间执行）、
   C6 16 线程读压 + 并发手术零死锁零错误、C7 并发流式 SSE 帧序合法
 - [x] **Phase 5a** .diff 导出 ✓：`diffs/vllm-cache-edit.patch`（12 文件
-  2159 行）+ `diffs/vllm-ascend-cache-edit.patch`（2 文件 515 行）
+  2435 行 patch 口径；2304 行源码插入；2026-10-27 重导出，含 OpenAI
+  契约 + internal-only 门禁增量）+ `diffs/vllm-ascend-cache-edit.patch`
+  （2 文件 515 行 patch 口径；498 行源码插入）
+- [x] **Phase 4c** OpenAI 契约 + 真实轨迹回放 ✓（2026-10-27）：
+  cache_edit_id/cache_edits/text_id/嵌套回执/先答后删；契约冒烟 27/27；
+  dataset_openai 8 轨迹 91 轮 A/B 两臂零协议错误——精度：删除机制零损坏
+  （大重算轮匹配率与缓存轮一致；B 臂下降集中于被删内容相关轮次，
+  575c 删 16.8K 反而上升）；性能：累计删 52,430 token、prompt 处理
+  -13.3%、命中保持 90-93%、TTFT 1.360→1.170s（报告
+  docs/replay-test-report.md）；max_model_len 32768→131072（生产最大
+  输入 80,254）
+- [x] **Phase 4d** internal-only 门禁 ✓（2026-10-27）：`CACHE_EDIT_API`
+  总开关（`cache_edit/__init__.py::API_ENABLED`，默认**关**）——未开启
+  部署：携带扩展字段请求 **400 显式拒绝**（不静默忽略，错误信息附指引）、
+  `/v1/cache/*` 端点不挂载（404）、普通请求 100% 原生路径；
+  `run_vllm_serve.sh` 内部部署默认置 1（可 `-e CACHE_EDIT_API=0` 覆盖）；
+  负向验收 `deploy/test_gate_off.py`；契约文档 §0「开放范围与总开关」
 - [ ] **Phase 5b** 上游 PR 拆分 + B4 交叉验证（旧机器 20002 拉 0.25 镜像冒烟）
+- [x] **Phase 6** 310P 交叉验证 ✓（2026-10-27，机器 `20003`）：
+  - 环境：8×310P3 44GB，容器 `cache-edit-310p`，官方 `v0.26.0rc1-310p`
+    镜像，`/models/Qwen3.6-27B-W8A8`（W8A8），TP=4 卡 0-3
+  - **overlay-026/**：vllm 0.26.0 rebase（api_router/core_client 上游零
+    漂移直接复用；5 个改文件重打同款 hunks；新文件共用；cache_edit_ops
+    两版逐字节一致）——B3/B4/310P 三兼容
+  - 启动配方差异：`--dtype float16`（无 BF16）+ `--quantization ascend`
+    （W8A8）+ `--language-model-only` + `--enforce-eager`（默认图捕获炸）
+  - KV 布局适配：block_size **896**、FA `[blocks*14,16,64,16]` **NZ 分块**
+    （token 轴 dim 2）、GDN 状态 FP16；`_fa_layout` 加 NZ 分支 +
+    preflight 行上界修正
+  - 修 torch_npu 2.10 未注册流算子坑：NZ 非相邻高级索引异步炸
+    ReshapeCacheOperation → 展平单轴 `index_select`/`index_copy_`
+    （三段二分定位：纯原生/会话无删/删除+后继轮）
+  - **契约冒烟 27/27 + 门禁负向 14/14**；档案 `findings/port-310p.md`
+- [x] **Phase 7** multi-instance-cache-edit ✓（2026-10-29）：
+  在位标记契约（`cache_control: "delete"` 三挂法，退役字段显式 400，
+  404/409 随独立删除 API 一起消失）+ 共享删除账本（append-only，
+  memory/http/redis 三后端，TTL 滑动）+ 追平手术（三态分类：
+  fresh / carried-local / carried-missing→catchup；守卫剥生成提示后缀）：
+  - **本地单测 29/29**（无 vllm 依赖，任意机器）；
+  - **契约冒烟 42/42**（三态回执 / 先答后删 / 摊销恢复命中 / 400s /
+    流式 / 幂等不复活 / 摘要=消息 / 批量多段）；
+  - **门禁负向 14/14 + 流式 15/15**（退役字段单独携带也显式 400——
+    分流判据含退役字段是本轮负向验收抓出的真 bug）；
+  - **真实轨迹回放 A/B 双臂 91 轮零协议错误**（TP=4 ×131072）：
+    B 臂累计删 52,430 token（与旧契约一字不差）、prompt 处理 -13.2%、
+    命中 92.4%、TTFT 1.223→0.766s、精度同形态（tool names 51/84 vs
+    A 臂 53/83；删除相关性下降集中于被删内容相关轮次）
+  - **双实例多实例用例 M1-M5 25/25**（TP=2×2 + http 账本）：四轮推演
+    （主场删除→漂移执行→回主场追平命中→稳定）/ 冷实例删除无 404/409 /
+    零复活 / 历史改写守卫退全量 / 账本停机降级自愈；
+  - **C 臂轮转回放**（同 sid 逐轮漂移双实例）：正确性零妥协，命中较
+    粘性臂下降为多实例固有经济学（每删除事件两实例各付一次重算）；
+  - 引擎侧增量仅一处 bring-up 修复：`cache_edit_ops._fa_layout` 多 KV
+    头分支（TP=2 → K `[pages,rows,2,dim]`，行拷贝按 H×dim 整行 +
+    RoPE 各头同角）——0.25/0.26 两版同步。
+  - 讲解新增第 10 讲（契约演进 + 账本 + 追平 + 验证体系）
 
 ### 对拍结果（2026-10-25，镜像 nightly-releases-v0.25.1rc-openeuler / vLLM 0.25.1 / vllm-ascend 0.25.1rc2.dev2 / 910B3）
 
@@ -123,11 +181,12 @@ overlay/vllm-ascend/vllm_ascend/worker/
 
 ### 遗留 TODO（上游化清单）
 
-- [ ] `CacheEditConfig`（vllm/config/）+ `--enable-cache-edit` CLI + env 兼容覆盖
+- [x] ~~总开关（过渡实现：`CACHE_EDIT_API` env，默认关）~~ → `cache_edit/__init__.py::API_ENABLED`；上行项保留
+- [ ] `CacheEditConfig`（vllm/config/）+ `--enable-cache-edit` CLI + env 兼容覆盖（env 总开关已落地：`CACHE_EDIT_API`）
 - [ ] `RequestBlockHasher.hash_chain(token_ids)` 公有方法替代 SimpleNamespace 垫片（PR-1 候选）
 - [ ] `BlockPool.register_cached_block(key, blk, num_tokens)` 封装三步注册
 - [ ] DP（多引擎）下 cache_edit 按 session 路由
-- [ ] 关闭态回归（`--enable-cache-edit` off → 100% 原生路径零开销验证）
+- [ ] 关闭态回归（行为级已验：`deploy/test_gate_off.py`——400/404/原生路径；剩余：关闭态性能零开销基准）
 
 ## 日常工作流
 

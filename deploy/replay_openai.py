@@ -1,21 +1,30 @@
 # -*- coding: utf-8 -*-
-"""OpenAI 契约真实轨迹回放（cache-edit-openai-native）：精度 + 性能。
+"""OpenAI 契约真实轨迹回放（multi-instance-cache-edit）：精度 + 性能 + 轮转。
 
 数据：dataset_openai/*.jsonl（生产轨迹转 OpenAI 形态）。统一处理两种文件
 形态：取每个文件最后一条记录，按 assistant 消息边界切轮——轮请求 =
 messages[:k]，录制回复 = 第 k 条 assistant 消息的服务端同口径序列化
 （复用容器内 api-optimize 的比较器与物化序列化，保证口径一致）。
 
-两臂：
-  A 精度臂（--delete-policy-age 0）：逐轮真生成，与录制回复比对——
-    tool 轮比对调用名/参数；文本轮比对 SequenceMatcher 相似度。
-    回答"和原来自带的 response 有没有区别"。
-  B 性能/删除臂（--delete-policy-age N）：老 tool 结果 N 轮后随问内联
-    删除（先答后删），逐轮记录 TTFT/命中/摊销重算/删除回执。
+删除契约（在位标记）：老 tool 结果注入 N 轮后，其 tool 消息打上
+cache_control: "delete"（消息级标记），此后【每轮永久携带】——设一次、
+值不变、从不摘除（append-only 全量重发）。服务端三态分类自动处理：
+fresh（本轮新标记→先答后删）/ carried（已删→物化剥离，prompt 压缩）。
+
+三臂：
+  A 精度臂（--delete-policy-age 0）：不标记，逐轮真生成，与录制回复比对
+    ——回答"和原来自带的 response 有没有区别"（托管基线）。
+  B 性能/删除臂（--delete-policy-age N）：标记如上，逐轮记录 TTFT/命中/
+    摊销重算/删除回执/三态分类。精度同样逐轮比对（删除对答案的影响）。
+  C 轮转臂（--base-urls u1,u2）：多实例逐轮轮转（同 sid 漂移）——
+    跨实例追平 + 共享账本正确性 + 性能。
 
 运行（容器内）：
   python /workspace/invasive-cache-edit/deploy/replay_openai.py \
       /workspace/invasive-cache-edit/dataset_openai --out /workspace/r.json
+  python /workspace/invasive-cache-edit/deploy/replay_openai.py \
+      /workspace/invasive-cache-edit/dataset_openai --delete-policy-age 4 \
+      --base-urls http://localhost:8915,http://localhost:8916 --out /workspace/rc.json
 """
 import argparse
 import json
@@ -59,14 +68,34 @@ def build_turns(record):
     return req.get("tools"), turns
 
 
+def apply_marks(req_msgs, marked_ids):
+    """给已标记的 tool 消息打永久在位标记（浅拷贝，不改原数据）。
+
+    marked_ids：tool_call_id 集合——一旦进入永不移除（契约：设一次、
+    永久携带、值永不变）。
+    """
+    if not marked_ids:
+        return req_msgs
+    out = []
+    for m in req_msgs:
+        if (m.get("role") == "tool"
+                and m.get("tool_call_id") in marked_ids):
+            m2 = dict(m)
+            m2["cache_control"] = "delete"
+            out.append(m2)
+        else:
+            out.append(m)
+    return out
+
+
 def stream_chat(base, body, timeout=1800):
-    """SSE → (status, 文本, usage, ttft_s, total_s)。"""
+    """SSE → (status, 文本, usage, cache_marks, ttft_s, total_s)。"""
     rq = urllib.request.Request(
         base + "/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"})
     t0 = time.time()
-    ttft, text, usage, status = None, "", None, 200
+    ttft, text, usage, marks, status = None, "", None, None, 200
     try:
         with urllib.request.urlopen(rq, timeout=timeout) as r:
             for raw in r:
@@ -79,18 +108,20 @@ def stream_chat(base, body, timeout=1800):
                 obj = json.loads(payload)
                 if obj.get("usage"):
                     usage = obj["usage"]
+                    marks = obj.get("cache_marks") or marks
                 for ch in obj.get("choices") or []:
                     d = (ch.get("delta") or {}).get("content")
                     if d:
                         if ttft is None:
                             ttft = time.time() - t0
                         text += d
-            return status, text, usage, ttft, time.time() - t0
+            return status, text, usage, marks, ttft, time.time() - t0
     except urllib.error.HTTPError as e:
         try:
-            return e.code, "", json.loads(e.read() or b"{}"), None, time.time() - t0
+            return (e.code, "", json.loads(e.read() or b"{}"), None, None,
+                    time.time() - t0)
         except Exception:
-            return e.code, "", {}, None, time.time() - t0
+            return e.code, "", {}, None, None, time.time() - t0
 
 
 def gen_budget(recorded):
@@ -98,7 +129,8 @@ def gen_budget(recorded):
     return max(96, min(1024, int(len(recorded or "") * 0.8) + 128))
 
 
-def replay_file(base, path, sid, policy_age, max_turns):
+def replay_file(bases, path, sid, policy_age, max_turns):
+    """bases：实例列表（逐轮轮转 bases[ti % len(bases)]）。"""
     with open(path, encoding="utf-8") as fh:
         recs = [json.loads(l) for l in fh if l.strip()]
     if not recs:
@@ -108,40 +140,41 @@ def replay_file(base, path, sid, policy_age, max_turns):
     if max_turns:
         turns = turns[:max_turns]
 
-    declared = {}          # tool_call_id -> 注入轮次
+    declared = {}          # tool_call_id -> 注入轮次（未标记）
+    marked = set()         # 已标记 tool_call_id —— 永久携带，只增不减
     rows, stats = [], {"tool_turns": 0, "names_match": 0, "args_match": 0,
                        "text_turns": 0, "sim_sum": 0.0, "sim_min": 1.0,
-                       "errors": 0}
+                       "errors": 0, "fresh_turns": 0}
     for ti, t in enumerate(turns):
         req_msgs = t["req_messages"]
         prev_n = len(turns[ti - 1]["req_messages"]) if ti else 0
         for m in req_msgs[prev_n:]:
             if m.get("role") == "tool" and m.get("tool_call_id"):
                 declared[m["tool_call_id"]] = ti
-        edits = None
-        if policy_age and declared:
-            due = [r for r, born in declared.items() if ti - born >= policy_age]
-            if due:
-                edits = [{"type": "delete", "cache_reference": r}
-                         for r in due]
+        new_marks = []
+        if policy_age:
+            for r, born in list(declared.items()):
+                if ti - born >= policy_age:
+                    marked.add(r)
+                    declared.pop(r, None)
+                    new_marks.append(r)
         body = {"model": MODEL, "cache_edit_id": sid,
-                "messages": req_msgs, "stream": True,
+                "messages": apply_marks(req_msgs, marked), "stream": True,
                 "max_tokens": gen_budget(t["recorded_reply"]),
                 "temperature": 0,
                 # 生产轨迹 enable_thinking=False（老测试同约定）
                 "chat_template_kwargs": {"enable_thinking": False}}
         if tools:
             body["tools"] = tools
-        if edits:
-            body["cache_edits"] = edits
-        st, text, usage, ttft, total = stream_chat(base, body)
+        base = bases[ti % len(bases)]
+        st, text, usage, srv_marks, ttft, total = stream_chat(base, body)
         u = usage or {}
         if st == 200 and u.get("prompt_tokens") is None:
             # 流异常终止（无 usage 尾帧——如超长被引擎中途中止）
             print(f"    [error] turn {ti}: stream ended without usage "
                   f"frame (gen_head={text[:80]!r})", flush=True)
             stats["errors"] += 1
-            rows.append({"turn": ti, "status": 502,
+            rows.append({"turn": ti, "status": 502, "base": base,
                          "error": "stream ended without usage frame",
                          "gen_head": text[:160]})
             break
@@ -149,9 +182,15 @@ def replay_file(base, path, sid, policy_age, max_turns):
             err = str(usage)[:200]
             print(f"    [error] turn {ti}: HTTP {st} {err}", flush=True)
             stats["errors"] += 1
-            rows.append({"turn": ti, "status": st, "error": err})
+            rows.append({"turn": ti, "status": st, "base": base,
+                         "error": err})
             break
-        u = usage or {}
+        mk = srv_marks or {}
+        fresh_pos = mk.get("fresh") or []
+        carried_n = len(mk.get("carried_local") or []) \
+            + len(mk.get("caught_up") or [])
+        if fresh_pos:
+            stats["fresh_turns"] += 1
         c = compare_answers(text, t["recorded_reply"])
         if c["kind"] == "tool_call":
             stats["tool_turns"] += 1
@@ -163,12 +202,10 @@ def replay_file(base, path, sid, policy_age, max_turns):
             stats["sim_min"] = min(stats["sim_min"], c["similarity"])
         d_tok = ((u.get("prompt_tokens_details") or {})
                  .get("cache_deleted_input_tokens")) or 0
-        for r in edits or []:
-            declared.pop(r["cache_reference"], None)
         hit = round(100 * (u.get("cached_tokens") or 0)
                     / max(1, u.get("prompt_tokens") or 1), 1)
         rows.append({
-            "turn": ti, "status": st,
+            "turn": ti, "status": st, "base": base,
             "gen_head": text[:160],
             "rec_head": t["recorded_reply"][:160],
             "prompt_tokens": u.get("prompt_tokens"),
@@ -178,17 +215,21 @@ def replay_file(base, path, sid, policy_age, max_turns):
             "ttft_s": round(ttft, 3) if ttft is not None else None,
             "total_s": round(total, 3),
             "compare": c, "deleted_tokens": d_tok,
-            "deleted_refs": [r["cache_reference"] for r in edits or []],
+            "new_marks": len(new_marks), "marked_total": len(marked),
+            "fresh_positions": fresh_pos, "carried_positions": carried_n,
             "gen_chars": len(text)})
         cmp_disp = (f"tool {int(c['names_match'])}/{int(c['args_match'])}"
                     if c["kind"] == "tool_call" else f"sim {c['similarity']}")
-        print(f"    turn {ti:>3}: pt={u.get('prompt_tokens'):>6} "
+        inst = (f"@{base.rsplit(':', 1)[-1]}" if len(bases) > 1 else "")
+        print(f"    turn {ti:>3}{inst:>6}: pt={u.get('prompt_tokens'):>6} "
               f"hit={hit:>5}% re={u.get('recomputed_tokens'):>5} "
               f"ttft={rows[-1]['ttft_s']}s tot={rows[-1]['total_s']}s "
-              f"del={d_tok} cmp={cmp_disp}", flush=True)
+              f"del={d_tok} mk=+{len(new_marks)}/{len(marked)} "
+              f"cls={len(fresh_pos)}f/{carried_n}c cmp={cmp_disp}", flush=True)
     ok = [r for r in rows if r.get("status") == 200]
     return {
         "file": os.path.basename(path), "policy": policy_age or "none",
+        "bases": bases,
         "turns": len(rows), "ok_turns": len(ok), "stats": stats,
         "precision": {
             "tool_names_match": f"{stats['names_match']}/{stats['tool_turns']}",
@@ -207,19 +248,27 @@ def replay_file(base, path, sid, policy_age, max_turns):
             "total_wall_s": round(sum(r["total_s"] for r in ok), 2),
             "deleted_tokens_total": sum(r["deleted_tokens"] for r in ok),
             "prompt_tokens_total": sum(r["prompt_tokens"] or 0 for r in ok),
-            "cached_tokens_total": sum(r["cached_tokens"] or 0 for r in ok)},
+            "cached_tokens_total": sum(r["cached_tokens"] or 0 for r in ok),
+            "fresh_delete_turns": stats["fresh_turns"]},
         "rows": rows}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--base-url", default="http://localhost:8915")
+    ap.add_argument("--base-url", default="http://localhost:8915",
+                    help="单实例地址")
+    ap.add_argument("--base-urls", default="",
+                    help="多实例逗号列表（逐轮轮转；如 "
+                         "http://localhost:8915,http://localhost:8916）")
     ap.add_argument("--delete-policy-age", type=int, default=0,
-                    help="0=不删；N=注入 N 轮后随问内联删除")
+                    help="0=不标记；N=tool 结果注入 N 轮后打永久删除标记")
     ap.add_argument("--max-turns", type=int, default=0)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+
+    bases = ([u.strip() for u in args.base_urls.split(",") if u.strip()]
+             or [args.base_url])
 
     paths = []
     for p in args.files:
@@ -234,8 +283,8 @@ def main():
     for p in paths:
         sid = f"replay-{os.path.splitext(os.path.basename(p))[0]}-{nonce}"
         print(f"== {os.path.basename(p)} (age={args.delete_policy_age or 'none'}"
-              f", sid={sid}) ==", flush=True)
-        rep = replay_file(args.base_url, p, sid,
+              f", bases={bases}, sid={sid}) ==", flush=True)
+        rep = replay_file(bases, p, sid,
                           args.delete_policy_age, args.max_turns)
         if rep:
             reports.append(rep)
@@ -246,12 +295,14 @@ def main():
             print(f"   perf: hit={rep['perf']['hit_pct']}%"
                   f" ttft_avg={rep['perf']['ttft_avg_s']}s"
                   f" ttft_max={rep['perf']['ttft_max_s']}s"
-                  f" deleted={rep['perf']['deleted_tokens_total']}", flush=True)
+                  f" deleted={rep['perf']['deleted_tokens_total']}"
+                  f" fresh_turns={rep['perf']['fresh_delete_turns']}",
+                  flush=True)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump({"nonce": nonce, "reports": reports}, fh,
-                      ensure_ascii=False, indent=1)
+            json.dump({"nonce": nonce, "bases": bases, "reports": reports},
+                      fh, ensure_ascii=False, indent=1)
         print(f"report -> {args.out}", flush=True)
 
     tot_tool = sum(r["stats"]["tool_turns"] for r in reports)

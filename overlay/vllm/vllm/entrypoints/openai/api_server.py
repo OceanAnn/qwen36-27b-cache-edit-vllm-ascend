@@ -184,13 +184,18 @@ def build_app(
     register_vllm_serve_api_routers(app)
 
     # Cache Edit 运维/调试端点（cache-edit-invasive）：inspect/verify/
-    # health/reset/refs + 410 桩。命令走 app.state.engine_client 的
-    # UTILITY 通道——engine_client 未就绪前挂载不影响（惰性使用）。
-    from vllm.entrypoints.openai.cache_edit.api import (
-        attach_router as register_cache_edit_api_router,
-    )
+    # health/reset/refs + 410 桩。internal-only——仅 CACHE_EDIT_API=1 时
+    # 挂载（默认不挂载，外部部署 404，见 cache_edit/__init__.py 开放范围）。
+    # 命令走 app.state.engine_client 的 UTILITY 通道——engine_client 未
+    # 就绪前挂载不影响（惰性使用）。
+    from vllm.entrypoints.openai.cache_edit import API_ENABLED as _cache_edit_on
 
-    register_cache_edit_api_router(app)
+    if _cache_edit_on:
+        from vllm.entrypoints.openai.cache_edit.api import (
+            attach_router as register_cache_edit_api_router,
+        )
+
+        register_cache_edit_api_router(app)
 
     from vllm.entrypoints.openai.models.api_router import (
         attach_router as register_models_api_router,

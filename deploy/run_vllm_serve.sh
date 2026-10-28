@@ -6,19 +6,36 @@
 #   VLLM_PORT=8915         服务端口
 #   CACHE_EDIT_PLUGIN=1    非侵入插件开关（Phase 0.5 探测期使用；
 #                          Phase 3+ 侵入式生效后置 0 回归原生）
-#   CACHE_EDIT_FRESH=1     （默认 1）启动前清 WAL（冒烟确定性）；
-#                          置 0 保留 /tmp/cache_edit_state（重启恢复测试用）
+#   CACHE_EDIT_API=1       （内部部署默认 1）cache-edit 接口总开关
+#                          （internal-only）：0 时扩展字段 400 拒绝、
+#                          调试端点不挂载、普通请求 100% 原生
+#   CACHE_EDIT_LEDGER_BACKEND   共享删除账本后端（memory|http|redis，
+#                          默认 memory=单实例）；多实例用 http/redis
+#   CACHE_EDIT_LEDGER_URL       http 后端的 mini 账本服务地址
+#   CACHE_EDIT_LEDGER_TTL       账本会话 TTL 秒（默认 7 天，滑动续期）
+#   QWEN36_TP=4            张量并行度（默认 4；双实例测试用 2 ×2）
 # ⚠ 只在容器内执行——共享机器，宿主机禁止全局 pkill。
 set -u
 cd /workspace 2>/dev/null || true
 
 MODEL=${QWEN36_MODEL:-/models/Qwen3.6-27B}
 PORT=${VLLM_PORT:-8915}
+TP=${QWEN36_TP:-4}
 # ⚠ 侵入式栈（overlay 生效）运行时必须置 0：插件仍 pip 装在容器里，
 # 置 1 会两套系统并行挂载（重复路由 + ZMQ/UTILITY 双通道）。
 # 插件版调试（对拍基线）才置 1。
 export CACHE_EDIT_PLUGIN=${CACHE_EDIT_PLUGIN:-0}
-# 共享机器：固定用卡 0-3（TP=4）。卡 6-7 他人在用，禁止改动这里。
+# internal-only 总开关：内部部署默认开启；外部暴露的部署必须置 0/不设
+# （cache-edit 接口仅用于内部调试与通信，暂不开放给外部）。
+export CACHE_EDIT_API=${CACHE_EDIT_API:-1}
+# 共享删除账本（multi-instance-cache-edit）：默认 memory（单实例）；
+# 多实例部署置 http（+CACHE_EDIT_LEDGER_URL）或 redis（+REDIS_URL）。
+export CACHE_EDIT_LEDGER_BACKEND=${CACHE_EDIT_LEDGER_BACKEND:-memory}
+export CACHE_EDIT_LEDGER_URL=${CACHE_EDIT_LEDGER_URL:-}
+export CACHE_EDIT_LEDGER_REDIS_URL=${CACHE_EDIT_LEDGER_REDIS_URL:-}
+export CACHE_EDIT_LEDGER_TTL=${CACHE_EDIT_LEDGER_TTL:-604800}
+# 共享机器：默认卡 0-3（TP=4）。双实例测试：0,1 + 2,3（QWEN36_TP=2）。
+# 卡 6-7 他人在用，禁止改动。
 export ASCEND_RT_VISIBLE_DEVICES=${QWEN36_DEVICES:-0,1,2,3}
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export CACHE_EDIT_RPC_PORT=${CACHE_EDIT_RPC_PORT:-25890}
@@ -47,22 +64,39 @@ for i in $(seq 1 36); do
     sleep 5
 done
 
-# ---- 3) WAL：默认清空（冒烟确定性）；CACHE_EDIT_FRESH=0 保留 ----
-if [ "${CACHE_EDIT_FRESH:-1}" = "1" ]; then
-    rm -rf /tmp/cache_edit_state && echo "WAL cleared (fresh state)"
-fi
+# ---- 3) WAL 已退役（multi-instance-cache-edit）：删除状态由共享账本
+#         接管，链与 KV 同生命周期（重启即冷、正确性无损）——无需清理 ----
 
 EAGER_FLAG=""
 if [ "${QWEN36_EAGER:-0}" = "1" ]; then EAGER_FLAG="--enforce-eager"; fi
 
+# dtype：310P3 不支持 BF16（aclnnInplaceNormal EZ1001），须显式 float16；
+# 910B3/B4 原生 BF16，缺省不传（跟随模型 config）。
+DTYPE_FLAG=""
+if [ -n "${QWEN36_DTYPE:-}" ]; then DTYPE_FLAG="--dtype ${QWEN36_DTYPE}"; fi
+
+# quant：310P W8A8（modelslim ascend 量化）必须显式 ascend——否则量化层
+# bias 被整体 FP16 化，aclnnQuantMatmul 报 "Bias dtype should be INT32"。
+# 配方出处：20003 机 dspark 任务的 kit/serve.sh（已验证固定配置）。
+QUANT_FLAG=""
+if [ -n "${QWEN36_QUANT:-}" ]; then QUANT_FLAG="--quantization ${QWEN36_QUANT}"; fi
+
+# language-model-only：多模态模型只起文本塔（BF16 崩溃点在视觉塔
+# embedding；纯文本服务也省显存）。310P 配方同上。
+LM_ONLY_FLAG=""
+if [ "${QWEN36_LM_ONLY:-0}" = "1" ]; then LM_ONLY_FLAG="--language-model-only"; fi
+
 nohup vllm serve "$MODEL" \
   --served-model-name qwen36-27b \
-  --tensor-parallel-size 4 \
+  --tensor-parallel-size "$TP" \
   --max-model-len "${QWEN36_MAX_LEN:-32768}" \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
   --trust-remote-code \
   $EAGER_FLAG \
+  $DTYPE_FLAG \
+  $QUANT_FLAG \
+  $LM_ONLY_FLAG \
   --port "$PORT" \
   > /tmp/vllm_serve.log 2>&1 &
 

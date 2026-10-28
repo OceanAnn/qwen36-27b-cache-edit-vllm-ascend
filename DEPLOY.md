@@ -1,7 +1,8 @@
-# 快速部署：OpenAI 原生契约（cache-edit-openai-native）
+# 快速部署：在位删除标记契约（multi-instance-cache-edit）
 
-> 目标：把带"先答后删 + OpenAI 原生契约"的 vLLM/vLLM-Ascend 修改部署到
-> 远程 910B3 实验机并以 27 项冒烟验证。全程约 15 分钟（大头是服务启动）。
+> 目标：把"cache_control 在位标记 + 共享删除账本 + 追平手术"的
+> vLLM/vLLM-Ascend 修改部署到远程 910B3 实验机，并以 42 项契约冒烟 +
+> 多实例用例验证。全程约 15 分钟（大头是服务启动）。
 
 ## 0. 前置条件（已具备则跳过）
 
@@ -35,7 +36,7 @@ ssh -p 10007 root@121.37.53.41 \
   docker exec cache-edit-dev bash /workspace/invasive-cache-edit/deploy/apply_overlay.sh
 ```
 
-把 `overlay/` 下 14 个文件（vllm 12 + vllm-ascend 2）复制进
+把 `overlay/` 下 15 个文件（vllm 13 + vllm-ascend 2）复制进
 `/vllm-workspace` 的 editable 源码树并做语法检查，输出 `APPLIED` 即成功。
 回滚：同命令加 `--revert`（git checkout 恢复）。
 
@@ -43,26 +44,27 @@ ssh -p 10007 root@121.37.53.41 \
 `/vllm-workspace/vllm/`，`overlay/vllm-ascend/` ↔ `/vllm-workspace/vllm-ascend/`）：
 
 ```
-vllm 仓库（12 个；容器内前缀 /vllm-workspace/vllm/）
-  vllm/entrypoints/openai/api_server.py                     改 +9 行
-  vllm/entrypoints/openai/chat_completion/api_router.py     改 +28 行
-  vllm/entrypoints/openai/chat_completion/protocol.py       改 +14 行
-  vllm/v1/engine/async_llm.py                               改 +8 行
-  vllm/v1/engine/core.py                                    改 +30 行
-  vllm/v1/engine/core_client.py                             改 +36 行
-  vllm/entrypoints/openai/cache_edit/__init__.py            新（25 行）
-  vllm/entrypoints/openai/cache_edit/api.py                 新（191 行）
-  vllm/entrypoints/openai/cache_edit/flow.py                新（789 行）
-  vllm/entrypoints/openai/cache_edit/materialize.py         新（385 行）
-  vllm/entrypoints/openai/cache_edit/state.py               新（339 行）
-  vllm/v1/core/kv_cache_editor.py                           新（425 行）
+vllm 仓库（13 个；容器内前缀 /vllm-workspace/vllm/）
+  vllm/entrypoints/openai/api_server.py                     改
+  vllm/entrypoints/openai/chat_completion/api_router.py     改
+  vllm/entrypoints/openai/chat_completion/protocol.py       改（退役字段哨兵）
+  vllm/v1/engine/async_llm.py                              改
+  vllm/v1/engine/core.py                                    改
+  vllm/v1/engine/core_client.py                             改
+  vllm/entrypoints/openai/cache_edit/__init__.py            新
+  vllm/entrypoints/openai/cache_edit/api.py                 新
+  vllm/entrypoints/openai/cache_edit/flow.py                新
+  vllm/entrypoints/openai/cache_edit/materialize.py         新
+  vllm/entrypoints/openai/cache_edit/state.py               新（纯内存注册表）
+  vllm/entrypoints/openai/cache_edit/ledger.py              新（共享删除账本）
+  vllm/v1/core/kv_cache_editor.py                           新
 
 vllm-ascend 仓库（2 个；容器内前缀 /vllm-workspace/vllm-ascend/）
-  vllm_ascend/worker/worker.py                              改 +26 行
-  vllm_ascend/worker/cache_edit_ops.py                      新（472 行）
+  vllm_ascend/worker/worker.py                              改
+  vllm_ascend/worker/cache_edit_ops.py                      新
 ```
 
-## 3. 重启服务（kill 旧 → 等 HBM → 清 WAL → 起新）
+## 3. 重启服务（kill 旧 → 等 HBM → 起新；WAL 已退役）
 
 ```bash
 ssh -p 10007 root@121.37.53.41 \
@@ -70,8 +72,18 @@ ssh -p 10007 root@121.37.53.41 \
 ```
 
 脚本依次：kill 本容器旧 serve → 等卡 0-3 HBM 释放（跨卡噪音告警可忽略）
-→ 清 WAL（`CACHE_EDIT_FRESH=1`，冒烟确定性；要跨重启保留会话则置 0）→
-`vllm serve`（TP=4，prefix caching 开，`CACHE_EDIT_PLUGIN=0` 侵入式模式）。
+→ `vllm serve`（TP=4，prefix caching 开，`CACHE_EDIT_PLUGIN=0` 侵入式
+模式）。删除状态由共享账本承载（单实例默认 `memory` 后端），
+**WAL/清 WAL 步骤已退役**——重启即冷、正确性无损。
+
+**共享删除账本环境变量**（多实例部署必须配置共享后端）：
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `CACHE_EDIT_LEDGER_BACKEND` | `memory`(默认)/`http`/`redis` | 单实例 memory 即最优；多实例须 http/redis |
+| `CACHE_EDIT_LEDGER_URL` | `http://<host>:8930` | http 后端的 mini 账本服务地址 |
+| `CACHE_EDIT_LEDGER_REDIS_URL` | `redis://...` | redis 后端（lazy import，不可用自动降级 memory+告警） |
+| `CACHE_EDIT_LEDGER_TTL` | 秒（默认 604800） | 会话 TTL，滑动续期（活跃会话永不过期） |
 
 **internal-only 总开关**：`CACHE_EDIT_API`（脚本内部部署默认 `1`；外部
 暴露的部署必须置 `0`/不设——cache-edit 接口仅内部调试/通信，未开启时
@@ -92,17 +104,36 @@ ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
   grep -c "Application startup complete" /tmp/vllm_serve.log   # 输出 1 即就绪
 ```
 
-## 5. 冒烟验证（27 项，全过即部署成功）
+## 5. 冒烟验证（42 项，全过即部署成功）
 
 ```bash
 ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
   python /workspace/invasive-cache-edit/deploy/test_openai_contract.py
-# 期望最后一行：RESULT: 27 PASS / 0 FAIL
+# 期望最后一行：RESULT: 42 PASS / 0 FAIL
 ```
 
-覆盖：OpenAI 形态自动注册 / 先答后删 / 嵌套回执 / 404/409 /
-消息级 text_id / 流式 / 幂等。数据规模内置（≥3 块，满足块=1536 的
-混合架构要求，**勿随意缩小测试数据**——不足 2 块会得到假故障）。
+覆盖：原生路径 / 在位标记三挂法 / 三态分类回执 / 先答后删 / 嵌套回执 /
+退役字段 400 / 非法值 400 / 流式 / 幂等不复活 / 摘要=普通消息 / 批量
+多段手术。数据规模内置（≥3 块，满足块=1536 的混合架构要求，
+**勿随意缩小测试数据**——不足 2 块会得到假故障）。
+
+本地无依赖单测（任意机器可跑）：`python deploy/test_local_units.py`。
+
+## 5b. 多实例验证（双实例 + 共享账本）
+
+```bash
+# 起双实例环境（卡 0-1/2-3，TP=2×2，端口 8915/8916 + 账本 8930）
+ssh -p 10007 root@121.37.53.41 \
+  docker exec cache-edit-dev bash /workspace/invasive-cache-edit/deploy/run_dual_instance.sh
+# 等两实例就绪（各自 /tmp/vllm_a.log /tmp/vllm_b.log）后：
+ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
+  python /workspace/invasive-cache-edit/deploy/test_multi_instance.py
+```
+
+覆盖（M1-M5）：四轮推演复刻（主场删除→漂移执行→回主场追平→稳定
+命中）/ 删除轮漂冷实例（无 404/409）/ 删除后漂冷实例零复活 / 历史
+改写追平守卫退全量 / 账本停机降级自愈。多实例轮转回放（C 臂）：
+`replay_openai.py --base-urls http://localhost:8915,http://localhost:8916`。
 
 ## 6. 客户端接入（契约速查）
 
@@ -111,11 +142,13 @@ POST http://121.37.53.41:8915/v1/chat/completions     model: qwen36-27b
 ```
 
 ```jsonc
-// 每个请求带会话 ID；tool 消息零改动；可删 text 打 text_id
-{"model": "qwen36-27b", "cache_edit_id": "sess-42", "messages": [...],
- "cache_edits": [{"type": "delete", "cache_reference": "call_001"}],   // 删除轮
+// 每个请求带会话 ID；要删的 tool 消息/text part 打 cache_control 标记
+// （设一次，此后每轮全量重发都携带——漏带 = 已删内容复活）
+{"model": "qwen36-27b", "cache_edit_id": "sess-42", "messages": [
+   {"role": "tool", "tool_call_id": "call_001", "content": "...",
+    "cache_control": "delete"}],
  "max_tokens": 512}
-// 回执：usage.prompt_tokens_details.cache_deleted_input_tokens
+// 回执：usage.prompt_tokens_details.cache_deleted_input_tokens（仅计 fresh）
 ```
 
 完整契约：`docs/cache-delete-api.md`；逐行代码讲解：`docs/讲解/`。
@@ -126,6 +159,73 @@ POST http://121.37.53.41:8915/v1/chat/completions     model: qwen36-27b
 |---|---|
 | 手术报 `original chain fully evicted` | 测试数据 < 2 块（1536 tok/块）——加大数据 |
 | 删除轮之后一轮 TTFT 偏高一次 | 摊销重算（设计行为，见 docs/cache-delete-api.md §2） |
-| 404/409 | ref 未注册 / 重复删除——检查 `cache_edit_id` 是否贯穿同一会话 |
-| 服务重启后删除历史失效 | WAL 被清（默认 FRESH=1）——重启=新会话语义 |
+| 已删内容复活 | 客户端漏带标记（全量重发纪律）——查 warning 日志 `position ... unmarked` |
+| 带标记请求 400 | 非法值/挂法，或 CACHE_EDIT_API=0（门禁关闭）；退役字段附迁移指引 |
+| 多实例下重复删除回执 | 各实例账本隔离（未配共享后端）——设 `CACHE_EDIT_LEDGER_BACKEND=http/redis` |
 | 端口不通 | 安全组未放行 8915——`ssh -p 10007 -L 8915:localhost:8915 root@121.37.53.41` 走隧道 |
+
+---
+
+# 附：310P 验证机部署（vllm 0.26 树 / overlay-026）
+
+> 310P3 为推理卡（8×44GB LPDDR4X）。与 910B3 机的差异：**不支持 BF16**
+>（`aclnnInplaceNormal EZ1001` 报错，须 `--dtype float16`）、无 0.25.1 镜像
+> → 用官方 `v0.26.0rc1-310p`，overlay 需 **overlay-026**（0.26 rebase 版）。
+
+## 310P 环境速查
+
+| 项 | 值 |
+|---|---|
+| 机器 | `root@121.37.53.41`，SSH 端口 **20003**（凭据见 `server.txt`；已装公钥免密） |
+| 容器 | `cache-edit-310p`（镜像 `quay.io/ascend/vllm-ascend:v0.26.0rc1-310p`，host 网络，**无 docker0 网桥——一次性容器须 `--network host`**） |
+| NPU | 8× 310P3（卡 0-3 归我们 TP=4；两个 `qwen36-r8-*` 容器是他人任务，勿动） |
+| 模型 | `/models/Qwen3.6-27B-W8A8`（同 qwen3_5 混合架构；W8A8 权重 INT8、KV 不量化） |
+| 树 | `/vllm-workspace/{vllm,vllm-ascend}` = vllm **0.26.0** / vllm-ascend **0.26.0rc1**（editable） |
+
+## 310P 工作流
+
+```bash
+# 1) 同步（端口/根目录参数化）
+powershell -ExecutionPolicy Bypass -File sync-invasive.ps1 -Direction push -NoDelete `
+  -RemotePort 20003 -RemoteRoot /root/cache-edit-310p
+
+# 2) 应用 0.26 rebase 版 overlay
+ssh -p 20003 root@121.37.53.41 docker exec \
+  -e OVERLAY_DIR=/workspace/invasive-cache-edit/overlay-026 cache-edit-310p \
+  bash /workspace/invasive-cache-edit/deploy/apply_overlay.sh
+
+# 3) 启动（⚠ 必须带 QWEN36_DTYPE=float16；W8A8 模型 + 131072）
+ssh -p 20003 root@121.37.53.41 docker exec \
+  -e QWEN36_MODEL=/models/Qwen3.6-27B-W8A8 -e QWEN36_MAX_LEN=131072 \
+  -e QWEN36_DTYPE=float16 cache-edit-310p \
+  bash /workspace/invasive-cache-edit/deploy/run_vllm_serve.sh
+
+# 4) 冒烟/负向验收与 910B3 完全同命令（8915 端口同款）
+```
+
+## overlay/ 与 overlay-026/ 的关系
+
+| | `overlay/`（910B3/B4） | `overlay-026/`（310P） |
+|---|---|---|
+| 基线 | vllm 0.25.1 / vllm-ascend 0.25.1rc2.dev2 | vllm 0.26.0 / vllm-ascend 0.26.0rc1 |
+| 改动文件 | 15 个（6 改 + 9 新） | 同一批文件；`api_router.py`/`core_client.py` 上游零漂移直接复用，其余 4 个改文件按 0.26 基重打同款 hunks |
+| 新文件 | `kv_cache_editor.py`、`cache_edit/`×6（含 ledger.py）、`cache_edit_ops.py` 两版共用（上游 API `FullAttentionSpec`/`MambaSpec`/`make_block_hash_with_group_id` 均在 0.26 在位） |
+
+> 后续 910B4 交叉验证若也换 0.26 镜像，`overlay-026/` 即唯一基线；
+> B3 机器升 0.26 后 `overlay/` 退役。
+
+## 310P 常见问题
+
+| 症状 | 原因/处理 |
+|---|---|
+| Worker 起不来，日志 `Self dtype DT_BF16 not support` | 310P3 无 BF16——启动必须带 `QWEN36_DTYPE=float16` |
+| `Bias dtype should be INT32, actual dtype is DT_FLOAT16` | W8A8 必须显式 `QWEN36_QUANT=ascend` |
+| `rtStreamEndCapture ... invalidated the stream capture` | 310P 默认 cudagraph 捕获失败——功能验证用 `QWEN36_EAGER=1`（性能调优再上显式 compilation-config） |
+| `docker run` 报 `could not find bridge docker0` | 该机无 docker0——加 `--network host` |
+| ssh 命令报 `Permission denied` | 用 `server.txt` 里 20003 的密码；或先装公钥（已装则免密） |
+
+## 310P 验证结果（2026-10-27）
+
+**契约冒烟 27/27 + 门禁负向 14/14 全过**（W8A8 + float16 + ascend 量化 +
+language-model-only + eager，TP=4 卡 0-3）。310P 适配与布局档案：
+`findings/port-310p.md`。

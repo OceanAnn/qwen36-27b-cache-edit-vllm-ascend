@@ -2,14 +2,16 @@
     [ValidateSet("push", "pull")]
     [string]$Direction = "push",
     [switch]$DryRun,
-    [switch]$NoDelete
+    [switch]$NoDelete,
+    [string]$RemotePort = "10007",
+    [string]$RemoteRoot = "/root/cache-edit-invasive"
 )
 
 $ErrorActionPreference = "Stop"
 
-# ===================== Config (10007 / 910B3) =====================
+# ============ Config ============
+# 默认 10007 / 910B3；310P 机：-RemotePort 20003 -RemoteRoot /root/cache-edit-310p
 $RemoteHost = "121.37.53.41"
-$RemotePort = "10007"
 $RemoteUser = "root"
 $SshKey     = "C:\Users\Administrator\.ssh\id_ed25519"
 $RsyncBin   = "C:\ProgramData\chocolatey\lib\rsync\tools\bin"
@@ -17,10 +19,10 @@ $RsyncBin   = "C:\ProgramData\chocolatey\lib\rsync\tools\bin"
 $Here       = $PSScriptRoot                       # ...\invasive-cache-edit
 $RootDir    = Split-Path -Parent $Here            # workspace root (contains api-optimize)
 $Pairs = @(
-    @{ Local = $Here;                                   Remote = "/root/cache-edit-invasive/invasive-cache-edit/" },
-    @{ Local = (Join-Path $RootDir "api-optimize");     Remote = "/root/cache-edit-invasive/api-optimize/" }
+    @{ Local = $Here;                                   Remote = "$RemoteRoot/invasive-cache-edit/" },
+    @{ Local = (Join-Path $RootDir "api-optimize");     Remote = "$RemoteRoot/api-optimize/" }
 )
-# =================================================================
+# ================================================================
 
 function ConvertTo-CygPath {
     param([Parameter(Mandatory = $true)][string]$WindowsPath)

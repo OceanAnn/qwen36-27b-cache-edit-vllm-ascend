@@ -1,24 +1,28 @@
 # -*- coding: utf-8 -*-
-"""OpenAI 最小改动契约冒烟（cache-edit-openai-native）。
+"""multi-instance-cache-edit 契约冒烟（在位标记 + 先答后删 + 三态分类）。
 
 ⚠ 数据规模：块=1536 token（混合 Mamba align 模式）——链须 ≥2 完整块
-  才有手术对象（不足一块时引擎无可操作缓存，test_serve_mode 同口径）。
+  才有手术对象（不足一块时引擎无可操作缓存，勿随意缩小测试数据）。
   本冒烟总 prompt ~7.3K token（4.8 块），删除量 ~4.2K token。
 
-验证 docs/cache-delete-api.md 契约在侵入式栈上的端到端行为：
-  S0  纯 OpenAI 请求（无扩展字段）→ 原生路径不受影响
-  S1  OpenAI 形态自动注册（tool_call_id + 块级 text_id）
-  S2  先答后删：删除随问内联，本轮回答仍基于全量上下文（含被删内容），
-      回执在 usage.prompt_tokens_details.cache_deleted_input_tokens
-  S3  下一轮生效：prompt 压缩、前缀命中压缩链、回执为 0
-  S4  404：未注册 ref 快速失败（生成前，无 choices）
-  S5  409：重复删除
-  S6  消息级 text_id 简写：注册 → 删除 → 下一轮压缩
+验证（deploy 契约文档口径）：
+  S0  纯 OpenAI 请求（无扩展）→ 原生路径不受影响
+  S1  在位标记托管：cache_marks 回执口径、嵌套删除回执字段存在且为 0
+  S2  先答后删（tool 消息标记 + 块级 part 标记）：本轮回答基于全文
+      （prompt 含被删内容、前缀高命中）、回执 deleted[].ref = tool_call_id
+  S3  下一轮生效：prompt 压缩、回执 0、标记转 carried_local
+  S3b 重发恢复命中（重算后的稳定态）
+  S4  退役字段显式 400：cache_edits / text_id / tombstone / defer / window_blocks
+  S5  非法 cache_control 值 → 400
+  S6  消息级简写（字符串 content）→ 删除 → 下一轮压缩
   S7  流式：先答后删，usage 尾帧携带嵌套回执
-  S8  幂等：删除后继续重发原 messages 不复活
+  S8  幂等：标记持续携带，重复重发不复活（prompt 保持压缩）
+  S9  摘要=普通消息：删除 + 摘要随行 → 下一轮摘要仍在上下文
+  S10 批量：一轮两个 fresh 删除（多段合并手术）
 
 运行（容器内）: python /workspace/invasive-cache-edit/deploy/test_openai_contract.py
 """
+import copy
 import json
 import random
 import string
@@ -45,6 +49,9 @@ def check(name, ok, detail=""):
 
 
 def chat(body, timeout=300):
+    body = dict(body)
+    # thinking 关闭：输出确定性（录制/断言口径；不影响历史字节）
+    body.setdefault("chat_template_kwargs", {"enable_thinking": False})
     req = urllib.request.Request(
         BASE, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
@@ -59,11 +66,13 @@ def chat(body, timeout=300):
 
 
 def chat_stream(body, timeout=300):
-    """SSE → (拼接文本, usage 尾帧)。"""
+    """SSE → (拼接文本, usage 尾帧, 尾帧 cache_marks)。"""
+    body = dict(body)
+    body.setdefault("chat_template_kwargs", {"enable_thinking": False})
     req = urllib.request.Request(
         BASE, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
-    text, usage = "", None
+    text, usage, marks = "", None, None
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8").strip()
@@ -75,11 +84,12 @@ def chat_stream(body, timeout=300):
             obj = json.loads(payload)
             if obj.get("usage"):
                 usage = obj["usage"]
+                marks = obj.get("cache_marks")
             for ch in obj.get("choices") or []:
                 d = (ch.get("delta") or {}).get("content")
                 if d:
                     text += d
-    return text, usage
+    return text, usage, marks
 
 
 # ---- 数据规模对齐块=1536：总链 ~7.3K token，删除量 ~4.2K token ----
@@ -94,7 +104,11 @@ NOTE = ("NOTE: the dataset refreshes daily at 02:00; VIP terminals are "
 EXTRA = ("analysis context follows below for the operations team. "
          + "historical baseline metric and configuration record entry with "
          "indexed fields and per-site aggregates. " * 145)   # ~3K tok
+SUMMARY = ("SUMMARY: terminal fleet online 9311/68722, dataset refreshes "
+           "daily at 02:00, retention 90 days.")             # ~30 tok
 
+# 消息下标：0 sys / 1 user / 2 assistant / 3 tool(BIG, 标记→"3")
+# / 4 user parts[NOTE(标记→"4.0"), EXTRA]
 msgs = [
     {"role": "system", "content": "You are a terse test assistant."},
     {"role": "user", "content": "query terminals"},
@@ -102,9 +116,10 @@ msgs = [
         {"id": "call_001", "type": "function",
          "function": {"name": "query",
                       "arguments": json.dumps({"k": "vip"})}}]},
-    {"role": "tool", "tool_call_id": "call_001", "content": BIG},
+    {"role": "tool", "tool_call_id": "call_001", "content": BIG,
+     "cache_control": "delete"},
     {"role": "user", "content": [
-        {"type": "text", "text_id": "note_01", "text": NOTE},
+        {"type": "text", "text": NOTE, "cache_control": "delete"},
         {"type": "text", "text": EXTRA}]},
 ]
 
@@ -115,37 +130,47 @@ st, r = chat({"model": MODEL,
 check("S0 200 + choices", st == 200 and r.get("choices"),
       f"status={st} body={str(r)[:200]}")
 
-print("== S1 OpenAI 形态自动注册（tool_call_id + 块级 text_id）==")
-sid = "smoke-oai-01-" + NONCE
-st, r1 = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs,
+print("== S1 在位标记托管（无删除轮：注册链 + 回执口径）==")
+sid = "smoke-mi-01-" + NONCE
+msgs1 = copy.deepcopy(msgs)                   # deepcopy：防 S1 摘标变异共享 parts
+for m in msgs1:                               # 首轮不带标记（注册轮）
+    m.pop("cache_control", None)
+    for b in (m.get("content") or []):
+        if isinstance(b, dict):
+            b.pop("cache_control", None)
+st, r1 = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs1,
                "max_tokens": 16, "temperature": 0})
 u1 = (r1.get("usage") or {})
 ptd1 = (u1.get("prompt_tokens_details") or {})
-reg1 = r1.get("cache_labels_registered") or []
 check("S1 200", st == 200, f"status={st} {str(r1)[:200]}")
 check("S1 嵌套回执字段存在且为 0",
       ptd1.get("cache_deleted_input_tokens") == 0, str(u1)[:300])
-check("S1 注册 call_001 + note_01",
-      "call_001" in reg1 and "note_01" in reg1, str(reg1))
+check("S1 cache_marks 口径（fresh/carried 为空）",
+      (r1.get("cache_marks") or {}).get("fresh") == []
+      and (r1.get("cache_marks") or {}).get("carried_local") == [],
+      str(r1.get("cache_marks")))
 pt_s1 = u1.get("prompt_tokens") or 0
 check("S1 prompt ≥ 3 块（>4608）", pt_s1 > 4608, f"pt={pt_s1}")
 
-print("== S2 先答后删（随问内联，本轮不生效）==")
+print("== S2 先答后删（tool 消息标记 + 块级 part 标记，本轮不生效）==")
 msgs2 = msgs + [{"role": "user", "content": "summarize the status"}]
 st, r2 = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs2,
-               "cache_edits": [
-                   {"type": "delete", "cache_reference": "call_001"},
-                   {"type": "delete", "cache_reference": "note_01"}],
                "max_tokens": 16, "temperature": 0})
 u2 = (r2.get("usage") or {})
 ptd2 = (u2.get("prompt_tokens_details") or {})
 d2 = ptd2.get("cache_deleted_input_tokens")
+mk2 = r2.get("cache_marks") or {}
 check("S2 200 + 有回答（先答）", st == 200
       and (r2.get("choices") or [{}])[0].get("message", {}).get("content"),
       f"status={st} {str(r2)[:200]}")
 check("S2 删除回执 > 0（嵌套字段）", (d2 or 0) > 0, str(u2)[:300])
 check("S2 兼容顶层字段 == 嵌套字段",
       u2.get("cache_deleted_input_tokens") == d2, str(u2)[:300])
+check("S2 fresh = ['3', '4.0']（消息下标/块下标）",
+      mk2.get("fresh") == ["3", "4.0"], str(mk2))
+check("S2 deleted[].ref = tool_call_id（tool 块身份）",
+      any(d.get("ref") == "call_001" for d in (u2.get("deleted") or [])),
+      str(u2.get("deleted"))[:200])
 check("S2 本轮 prompt 仍含被删内容（先答后删）",
       (u2.get("prompt_tokens") or 0) > pt_s1,
       f"s1={pt_s1} s2={u2.get('prompt_tokens')}")
@@ -157,27 +182,27 @@ check("S2 无 edit_errors", not u2.get("edit_errors"),
 ans2 = (r2.get("choices") or [{}])[0].get("message", {}).get("content") or ""
 del_tok = d2 or 0
 
-print("== S3 下一轮生效（压缩 + 一次性重算 + 恢复命中）==")
+print("== S3 下一轮生效（压缩 + 一次性摊销重算 + 恢复命中）==")
+# 摊销语义（与旧系统对拍一致）：术后紧凑链首次 prefill 必然重算
+#（cached 低是预期——引擎 prefix cache 此前持有的是全量链的块）；
+# S3 自身 prefill 后紧凑块入缓存，S3b（重发）恢复命中。本轮不断言 cached。
 msgs3 = msgs2 + [{"role": "assistant", "content": ans2},
                  {"role": "user", "content": "what else"}]
 st, r3 = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs3,
                "max_tokens": 16, "temperature": 0})
 u3 = (r3.get("usage") or {})
 ptd3 = (u3.get("prompt_tokens_details") or {})
+mk3 = r3.get("cache_marks") or {}
 check("S3 200", st == 200, f"status={st}")
 check("S3 prompt 压缩（较 S2 下降 ≥ 删除量的 2/3）",
       (u3.get("prompt_tokens") or 0)
       < (u2.get("prompt_tokens") or 0) - del_tok * 2 // 3,
       f"s2={u2.get('prompt_tokens')} s3={u3.get('prompt_tokens')} del={del_tok}")
-# 摊销边界：删除后重新分块的尾部行无源可拷（部分块不入哈希表），由本
-# 轮正常 prefill 一次性重算（等价老流程 delete-turn 的 repair 语义）；
-# 本轮允许 cached 低，由 S3b 验证重算后恢复命中。
-check("S3 嵌套回执为 0", ptd3.get("cache_deleted_input_tokens") == 0,
-      str(u3)[:300])
-check("S3 已删段不再注册",
-      "call_001" not in (r3.get("cache_labels_registered") or [])
-      and "note_01" not in (r3.get("cache_labels_registered") or []),
-      str(r3.get("cache_labels_registered")))
+check("S3 嵌套回执为 0（追平/剥离不计）",
+      ptd3.get("cache_deleted_input_tokens") == 0, str(u3)[:300])
+check("S3 标记转 carried_local = ['3', '4.0']",
+      mk3.get("carried_local") == ["3", "4.0"] and mk3.get("fresh") == [],
+      str(mk3))
 
 print("== S3b 重发恢复命中（重算后的稳定态）==")
 st, r3b = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs3,
@@ -187,25 +212,45 @@ check("S3b 恢复前缀命中（cached > 0）",
       (u3b.get("cached_tokens") or 0) > 0,
       f"pt={u3b.get('prompt_tokens')} cached={u3b.get('cached_tokens')}")
 
-print("== S4 404 未注册 ref（生成前快速失败）==")
-st, r4 = chat({"model": MODEL, "cache_edit_id": sid,
-               "messages": msgs3 + [{"role": "user", "content": "x"}],
-               "cache_edits": [{"type": "delete",
-                                "cache_reference": "no_such_ref"}],
-               "max_tokens": 16})
-check("S4 404 且无 choices", st == 404 and not r4.get("choices"),
-      f"status={st} {str(r4)[:200]}")
+print("== S4 退役字段显式 400（含迁移指引）==")
+plain = {"model": MODEL, "cache_edit_id": sid,
+         "messages": [{"role": "user", "content": "x"}],
+         "max_tokens": 4}
+for field, extra in [
+        ("cache_edits", {"cache_edits": [
+            {"type": "delete", "cache_reference": "call_001"}]}),
+        ("text_id", {"messages": [
+            {"role": "user", "content": "x", "text_id": "note_01"}]}),
+        ("tombstone", {"tombstone": True}),
+        ("defer", {"defer": True}),
+        ("window_blocks", {"window_blocks": 1}),
+]:
+    body = dict(plain, **extra)
+    st, r = chat(body)
+    ok = st == 400
+    hint = ""
+    if ok:
+        msg = ((r.get("error") or {}).get("message")
+               or r.get("message") or "")
+        ok = "retired" in msg
+        hint = "" if ok else f"→ 无迁移指引: {msg[:120]}"
+    check(f"S4 {field} → 400（显式拒绝+指引）", ok, f"(got {st}) {hint}")
 
-print("== S5 409 重复删除 ==")
+print("== S5 非法 cache_control 值 → 400 ==")
 st, r5 = chat({"model": MODEL, "cache_edit_id": sid,
-               "messages": msgs3 + [{"role": "user", "content": "x"}],
-               "cache_edits": [{"type": "delete",
-                                "cache_reference": "call_001"}],
-               "max_tokens": 16})
-check("S5 409", st == 409, f"status={st} {str(r5)[:200]}")
+               "messages": [{"role": "user", "content": "x",
+                             "cache_control": "pending"}],
+               "max_tokens": 4})
+check("S5 'pending' → 400（唯一合法值为 delete）", st == 400,
+      f"status={st} {str(r5)[:150]}")
+st, r5b = chat({"model": MODEL, "cache_edit_id": sid,
+                "messages": [{"role": "user", "content": "x",
+                              "cache_control": "delete@42"}],
+                "max_tokens": 4})
+check("S5 复合值/轮次戳 → 400", st == 400, f"status={st}")
 
-print("== S6 消息级 text_id 简写 ==")
-sid6 = "smoke-oai-06-" + NONCE
+print("== S6 消息级简写（字符串 content）==")
+sid6 = "smoke-mi-06-" + NONCE
 memo = ("MEMO: customer A requires escalation for all outages above "
         "severity two; the on-call rota covers weekends only; vendor "
         "maintenance windows are announced two weeks ahead. "
@@ -213,23 +258,32 @@ memo = ("MEMO: customer A requires escalation for all outages above "
         "with duty manager and shift handover notes. " * 95)
 m6 = [
     {"role": "system", "content": "You are a terse test assistant."},
-    {"role": "user", "content": memo, "text_id": "memo_01"},
+    {"role": "user", "content": memo, "cache_control": "delete"},
     {"role": "user", "content": EXTRA},
 ]
 st, r6a = chat({"model": MODEL, "cache_edit_id": sid6, "messages": m6,
                 "max_tokens": 16, "temperature": 0})
-check("S6a 注册 memo_01（消息级简写）",
-      st == 200 and "memo_01" in (r6a.get("cache_labels_registered") or []),
-      str(r6a.get("cache_labels_registered")))
+mk6a = r6a.get("cache_marks") or {}
+u6a = (r6a.get("usage") or {})
+d6a = ((u6a.get("prompt_tokens_details") or {})
+       .get("cache_deleted_input_tokens") or 0)
+check("S6a 消息级标记 fresh = ['1']", mk6a.get("fresh") == ["1"],
+      str(mk6a))
+check("S6a 首轮即删（回执 > 0，先答后删）", d6a > 0, str(u6a)[:300])
+pt6a = u6a.get("prompt_tokens") or 0
 m6b = m6 + [{"role": "user", "content": "confirm you kept it"}]
 st, r6b = chat({"model": MODEL, "cache_edit_id": sid6, "messages": m6b,
-                "cache_edits": [{"type": "delete",
-                                 "cache_reference": "memo_01"}],
                 "max_tokens": 16, "temperature": 0})
 u6b = (r6b.get("usage") or {})
 ptd6b = (u6b.get("prompt_tokens_details") or {})
-check("S6b 删除回执 > 0",
-      (ptd6b.get("cache_deleted_input_tokens") or 0) > 0, str(u6b)[:300])
+mk6b = r6b.get("cache_marks") or {}
+check("S6b 标记转 carried（分类口径）", mk6b.get("carried_local") == ["1"]
+      and mk6b.get("fresh") == [], str(mk6b))
+check("S6b 下一轮压缩（memo 剥离，prompt < 首轮 - 1000）",
+      (u6b.get("prompt_tokens") or 0) < pt6a - 1000,
+      f"s6a={pt6a} s6b={u6b.get('prompt_tokens')}")
+check("S6b carried 回执为 0",
+      ptd6b.get("cache_deleted_input_tokens") == 0, str(u6b)[:300])
 check("S6b 无 edit_errors", not u6b.get("edit_errors"),
       str(u6b.get("edit_errors"))[:300])
 ans6 = (r6b.get("choices") or [{}])[0].get("message", {}).get("content") or ""
@@ -238,38 +292,84 @@ st, r6c = chat({"model": MODEL, "cache_edit_id": sid6,
                                    {"role": "user", "content": "again"}],
                 "max_tokens": 16, "temperature": 0})
 u6c = (r6c.get("usage") or {})
-check("S6c 下一轮压缩（prompt 下降 ≥ 1000）",
-      (u6c.get("prompt_tokens") or 0)
-      < (u6b.get("prompt_tokens") or 0) - 1000,
+check("S6c 稳定态不复活（prompt ≈ S6b + 小增量）",
+      0 <= (u6c.get("prompt_tokens") or 0)
+      - (u6b.get("prompt_tokens") or 0) <= 60,
       f"s6b={u6b.get('prompt_tokens')} s6c={u6c.get('prompt_tokens')}")
+check("S6c 恢复前缀命中（摊销重算后的稳定态）",
+      (u6c.get("cached_tokens") or 0) > 0,
+      f"pt={u6c.get('prompt_tokens')} cached={u6c.get('cached_tokens')}")
 
 print("== S7 流式（先答后删，尾帧嵌套回执）==")
-sid7 = "smoke-oai-07-" + NONCE
-st7, r7a = chat({"model": MODEL, "cache_edit_id": sid7, "messages": msgs,
-                 "max_tokens": 16, "temperature": 0})
+sid7 = "smoke-mi-07-" + NONCE
+st7, r7a = chat({"model": MODEL, "cache_edit_id": sid7,
+                 "messages": msgs1, "max_tokens": 16, "temperature": 0})
 m7b = msgs + [{"role": "user", "content": "summarize now"}]
-text7, usage7 = chat_stream({
-    "model": MODEL, "cache_edit_id": sid7, "messages": m7b, "stream": True,
-    "cache_edits": [{"type": "delete", "cache_reference": "call_001"}],
-    "max_tokens": 16, "temperature": 0})
-ptd7 = ((usage7 or {}).get("prompt_tokens_details") or {})
-check("S7 流式有内容", bool(text7), f"text={text7!r}")
+text7, u7, mk7 = chat_stream({"model": MODEL, "cache_edit_id": sid7,
+                              "messages": m7b, "max_tokens": 16,
+                              "temperature": 0, "stream": True})
+check("S7 流式有回答", bool(text7), text7[:80])
+ptd7 = ((u7 or {}).get("prompt_tokens_details") or {})
 check("S7 尾帧嵌套回执 > 0",
-      (ptd7.get("cache_deleted_input_tokens") or 0) > 0, str(usage7)[:300])
-check("S7 尾帧无 edit_errors", not (usage7 or {}).get("edit_errors"),
-      str((usage7 or {}).get("edit_errors"))[:300])
+      (ptd7.get("cache_deleted_input_tokens") or 0) > 0, str(u7)[:300])
+check("S7 尾帧 fresh 口径",
+      (mk7 or {}).get("fresh") == ["3", "4.0"], str(mk7))
 
-print("== S8 幂等（删除后原样重发不复活）==")
-st, r8 = chat({"model": MODEL, "cache_edit_id": sid,
-               "messages": msgs3 + [{"role": "user", "content": "again"}],
+print("== S8 幂等（标记持续携带，重复重发不复活）==")
+st, r8 = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs3,
                "max_tokens": 16, "temperature": 0})
 u8 = (r8.get("usage") or {})
-check("S8 prompt 稳定（较 S3 变化 ≤ 8）",
-      abs((u8.get("prompt_tokens") or 0) - (u3.get("prompt_tokens") or 0)) <= 8,
-      f"s3={u3.get('prompt_tokens')} s8={u8.get('prompt_tokens')}")
-check("S8 回执为 0",
-      ((u8.get("prompt_tokens_details") or {})
-       .get("cache_deleted_input_tokens") == 0), str(u8)[:300])
+st, r8b = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs3,
+                "max_tokens": 16, "temperature": 0})
+u8b = (r8b.get("usage") or {})
+check("S8 重发 prompt 保持压缩（不复活）",
+      (u8b.get("prompt_tokens") or 0) == (u8.get("prompt_tokens") or 0)
+      and (u8b.get("prompt_tokens") or 0) < (u2.get("prompt_tokens") or 0),
+      f"s8={u8.get('prompt_tokens')} s8b={u8b.get('prompt_tokens')} "
+      f"s2={u2.get('prompt_tokens')}")
+
+print("== S9 摘要 = 普通消息（删除 + 摘要随行 → 下一轮摘要仍在）==")
+sid9 = "smoke-mi-09-" + NONCE
+st, r9a = chat({"model": MODEL, "cache_edit_id": sid9, "messages": msgs1,
+                "max_tokens": 16, "temperature": 0})
+m9b = msgs + [{"role": "user", "content": SUMMARY},
+              {"role": "user", "content": "answer from the summary"}]
+st, r9b = chat({"model": MODEL, "cache_edit_id": sid9, "messages": m9b,
+                "max_tokens": 16, "temperature": 0})
+u9b = (r9b.get("usage") or {})
+ptd9b = (u9b.get("prompt_tokens_details") or {})
+check("S9b 删除回执 > 0（摘要随行不影响删除）",
+      (ptd9b.get("cache_deleted_input_tokens") or 0) > 0, str(u9b)[:300])
+ans9 = (r9b.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+m9c = m9b + [{"role": "assistant", "content": ans9},
+             {"role": "user", "content": "repeat the summary"}]
+st, r9c = chat({"model": MODEL, "cache_edit_id": sid9, "messages": m9c,
+                "max_tokens": 32, "temperature": 0})
+u9c = (r9c.get("usage") or {})
+check("S9c 下一轮压缩但仍含摘要（压缩量 < 全删量）",
+      (u9c.get("prompt_tokens") or 0)
+      < (u9b.get("prompt_tokens") or 0)
+      - (ptd9b.get("cache_deleted_input_tokens") or 0) * 2 // 3
+      + 100,
+      f"s9b={u9b.get('prompt_tokens')} s9c={u9c.get('prompt_tokens')} "
+      f"del={ptd9b.get('cache_deleted_input_tokens')}")
+ans9c = ((r9c.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+check("S9c 摘要在上下文中生效（回答含 9311）", "9311" in ans9c,
+      ans9c[:150])
+
+print("== S10 批量：一轮两个 fresh（多段合并手术）==")
+sid10 = "smoke-mi-10-" + NONCE
+st, r10a = chat({"model": MODEL, "cache_edit_id": sid10,
+                 "messages": msgs1, "max_tokens": 16, "temperature": 0})
+st, r10b = chat({"model": MODEL, "cache_edit_id": sid10, "messages": msgs2,
+                 "max_tokens": 16, "temperature": 0})
+u10b = (r10b.get("usage") or {})
+d10 = ((u10b.get("prompt_tokens_details") or {})
+       .get("cache_deleted_input_tokens") or 0)
+check("S10 两个 fresh 一次回执（回执 ≈ S2 同量级）",
+      d10 > del_tok * 0.8, f"del={d10} vs s2={del_tok}")
+check("S10 无 edit_errors（合并手术一次成功）",
+      not u10b.get("edit_errors"), str(u10b.get("edit_errors"))[:300])
 
 print(f"\nRESULT: {_PASSED} PASS / {_FAILED} FAIL")
 sys.exit(1 if _FAILED else 0)

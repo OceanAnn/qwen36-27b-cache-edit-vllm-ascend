@@ -3,7 +3,9 @@
 # 用法（容器内）: bash /workspace/invasive-cache-edit/deploy/apply_overlay.sh
 #   --revert 可回滚（git checkout 恢复被改文件）
 set -e
-OV=/workspace/invasive-cache-edit/overlay
+# OVERLAY_DIR：默认 overlay/（0.25.1 基线，910B3/B4）；
+# 310P（vllm 0.26 树）用 /workspace/invasive-cache-edit/overlay-026
+OV="${OVERLAY_DIR:-/workspace/invasive-cache-edit/overlay}"
 
 if [ "${1:-}" = "--revert" ]; then
     echo "=== revert overlay changes (git) ==="
