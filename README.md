@@ -35,7 +35,7 @@ invasive-cache-edit/
 ├── docs/
 │   ├── cache-delete-api.md  # ★ 接口契约（在位标记 + 多实例行为表）
 │   ├── replay-test-report.md  # 真实轨迹回放报告（精度 + 性能）
-│   └── 讲解/                # ★ 代码讲解（第10讲·多实例 + 逐行08/09 + 第08讲）
+│   └── 讲解/                # ★ 代码讲解（第10讲·多实例 + 逐行08-12 + 第08讲）
 ├── tools/                   # 轨迹转换器（convert_dataset_openai.py 等）
 ├── dataset_openai/          # OpenAI 格式回放数据集
 ├── sync-invasive.ps1        # 本地 ↔ 10007 rsync（与全局自适应目录其余部分独立）
@@ -43,11 +43,14 @@ invasive-cache-edit/
 ```
 
 **学习路径**：先读 `docs/讲解/第10讲-在位删除标记与多实例正确性.md`
-（现行契约与架构）→ `逐行11-全链路：从HTTP到NPU张量.md`
-（**侵入式 15 文件全链路逐行**：上游插入点 → 手术规划器 → NPU
-张量手术）→ `逐行10-multi-instance契约层逐行全解.md`（API 侧包全量
-逐行）→ `逐行09-侵入式修改全解.md`（上游插入点逐 hunk 补充）→
-对照 `diffs/*.patch` 过真实 diff → 按 DEPLOY.md 部署。
+（现行契约与架构）→ `逐行12-执行序逐行：一次删除请求的完整代码之旅.md`
+（**主线深潜：严格按请求到达后的执行顺序逐行，每个中间变量讲透，
+未讲到的自定义函数提前声明**）→
+`逐行11-全链路：从HTTP到NPU张量.md`（粗粒度总图：15 文件插入点
+定位，当索引用）→ `逐行10-multi-instance契约层逐行全解.md`
+（API 侧包全量逐行）→ `逐行09-侵入式修改全解.md`（上游插入点
+逐 hunk 补充）→ 对照 `diffs/*.patch` 过真实 diff →
+按 DEPLOY.md 部署。
 
 ## 转正映射表（api-optimize → 侵入式落点）
 
