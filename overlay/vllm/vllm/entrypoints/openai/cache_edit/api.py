@@ -94,6 +94,7 @@ async def cache_inspect(request: Request):
             try:
                 rec = await _rpc_async(eng, {"op": "inspect", "ids": chain})
                 out["engine_cached_blocks"] = rec.get("full_blocks")
+                out["chain_block_ids"] = rec.get("chain_block_ids")
             except Exception as e:
                 out["engine_cached_blocks"] = f"error:{e}"
         sessions[sid] = out
