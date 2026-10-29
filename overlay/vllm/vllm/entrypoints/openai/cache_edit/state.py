@@ -63,6 +63,10 @@ class SessionRegistry:
     def drop(self, sid):
         self._s.pop(sid, None)
 
+    def clear(self):
+        """全量清空（reset 端点：单实例冷启动模拟——链丢弃，删除真相在账本）。"""
+        self._s.clear()
+
     def all_sessions(self):
         return {k: {"chain_tokens": len(v["chain"]),
                     "deleted": sorted(v["deleted"])}

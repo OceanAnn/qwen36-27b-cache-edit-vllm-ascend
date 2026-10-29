@@ -1,6 +1,6 @@
 {
  "model": "qwen36-27b",
- "cache_edit_id": "manual-edit-demo",
+ "cache_edit_id": "manual-edit-demo-s",
  "messages": [
   {
    "role": "system",
@@ -49,6 +49,10 @@
  ],
  "max_tokens": 8,
  "temperature": 0,
+ "stream": true,
+ "stream_options": {
+  "include_usage": true
+ },
  "chat_template_kwargs": {
   "enable_thinking": false
  }

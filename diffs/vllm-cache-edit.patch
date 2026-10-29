@@ -81,10 +81,10 @@ index 0000000..d5877a0
 +API_ENABLED = os.environ.get("CACHE_EDIT_API", "0") == "1"
 diff --git a/vllm/entrypoints/openai/cache_edit/api.py b/vllm/entrypoints/openai/cache_edit/api.py
 new file mode 100755
-index 0000000..60ba3b8
+index 0000000..8a0fa54
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/api.py
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,184 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— 运维/调试端点（multi-instance-cache-edit）。
 +
@@ -161,6 +161,7 @@ index 0000000..60ba3b8
 +        return JSONResponse(status_code=500, content={"error": repr(e)})
 +    if rec.get("status") != "ok":
 +        return JSONResponse(status_code=500, content=rec)
++    flow._REGISTRY.clear()
 +    return rec
 +
 +
@@ -181,6 +182,7 @@ index 0000000..60ba3b8
 +            try:
 +                rec = await _rpc_async(eng, {"op": "inspect", "ids": chain})
 +                out["engine_cached_blocks"] = rec.get("full_blocks")
++                out["chain_block_ids"] = rec.get("chain_block_ids")
 +            except Exception as e:
 +                out["engine_cached_blocks"] = f"error:{e}"
 +        sessions[sid] = out
@@ -1473,10 +1475,10 @@ index 0000000..e5fe074
 +    return out, segments
 diff --git a/vllm/entrypoints/openai/cache_edit/state.py b/vllm/entrypoints/openai/cache_edit/state.py
 new file mode 100755
-index 0000000..fe28d7c
+index 0000000..b9b872b
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/state.py
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,73 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""实例内会话注册表（multi-instance-cache-edit）——纯内存，无持久化。
 +
@@ -1541,6 +1543,10 @@ index 0000000..fe28d7c
 +
 +    def drop(self, sid):
 +        self._s.pop(sid, None)
++
++    def clear(self):
++        """全量清空（reset 端点：单实例冷启动模拟——链丢弃，删除真相在账本）。"""
++        self._s.clear()
 +
 +    def all_sessions(self):
 +        return {k: {"chain_tokens": len(v["chain"]),
