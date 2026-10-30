@@ -10,11 +10,25 @@
   5. 哈希注册（blk.block_hash + map.insert），free 成"已缓存可逐出"态
 
 之后客户端重发压缩后的 token 流即按普通 prefix-cache 路径命中。
+
+0.25 兼容（vllm >= 0.25）：KVCacheBlock.block_hash 变只读 property，
+写入走 set_block_hash(key, num_tokens)；num_tokens = 链上第 j 块的
+累计前缀 token 数 (j+1)*block_size（对齐 BlockPool.cache_full_blocks 的
+num_hash_tokens 语义）。0.23 仍走旧 property setter。
 """
 
 import json
 
 from . import compat
+
+
+def _set_blk_hash(blk, key, num_tokens):
+    """跨版本块哈希写入（write-once 语义两代一致）。"""
+    setter = getattr(blk, "set_block_hash", None)
+    if setter is not None:          # vLLM >= 0.25
+        setter(key, num_tokens)
+    else:                           # vLLM 0.23 及更早
+        blk.block_hash = key
 
 
 def _compact_map(orig_len, edits):
@@ -190,7 +204,8 @@ class SurgeryPlanner:
                            "dst_rows": dst_rows,
                            "deltas": deltas})
             new_blocks.append(blk)
-            reg.append((self._mkkey(h_C[j], self.fa_group_id), blk))
+            reg.append((self._mkkey(h_C[j], self.fa_group_id), blk,
+                        (j + 1) * bs))
             injected_j.append(j)
 
         # 待补洞块（未缓存的洞；W 窗口内的洞由 W mini-prefill 顺带覆盖）
@@ -232,7 +247,7 @@ class SurgeryPlanner:
                                     "src_slot": src_blk.block_id,
                                     "dst_slot": dst.block_id})
                 new_blocks.append(dst)
-                reg.append((mkey, dst))
+                reg.append((mkey, dst, (j_deep + 1) * bs))
 
         # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
         if not copies and not mamba_specs:
@@ -275,9 +290,10 @@ class SurgeryPlanner:
 
         # ---- 哈希注册 + 释放为已缓存态 ----
         # reg 里都是分配前已确认缺失的块（引擎主循环单线程，无并发注册竞态），
-        # 直接写入即可。
-        for key, blk in reg:
-            blk.block_hash = key
+        # 直接写入即可。0.25+ 经 set_block_hash（含累计 num_tokens），
+        # 旧版走 property setter——见模块头 _set_blk_hash。
+        for key, blk, nt in reg:
+            _set_blk_hash(blk, key, nt)
             self.bp.cached_block_hash_to_block.insert(key, blk)
         self.bp.free_blocks(new_blocks)
 
