@@ -206,6 +206,24 @@ invasive-cache-edit/
   http 共享账本，**25/25 全过**（四轮推演追平命中 / 冷实例删除无
   404 / 零复活 / 历史改写守卫退全量 / 账本停机降级自愈）——
   v2 契约下多实例正确性与 v1 等价
+- [x] **Phase 9** plugin-port-v2：非侵入插件版（api-optimize）契约 v2
+  移植 + 同机对拍 ✓（2026-10-30，用户要求）：
+  - **移植**：materialize/state/ledger/serving/手术规划逐字对齐侵入式；
+    ZMQ+猴补壳保留；openspec change `plugin-port-v2`（capability
+    `plugin-port`）
+  - **同套测试全绿**（deploy/ 自识别 health.mode）：冒烟 **45/45**
+    （含 S2b 删除量对账）、门禁负向 **16/16**、回放 91×2 轮
+    **0 协议错误**、双实例 M1-M5 **25/25**
+  - **不变量逐位一致**：B 臂删 **52,430 一字不差**、A/B prompt
+    3,483,394/3,025,276 逐位一致、降幅 -13.2% 同值、对账 91/91
+    精确相等
+  - **精度**：A 臂 names 54/83 vs 侵入式 53/83（±1 轮 run-to-run
+    分叉）；B 臂敏感轮分叉（删除语义边界，非机制损坏）
+  - **性能**：A 臂（公平冷启动对比）hit 90.7% 相同、TTFT +6ms
+    （中间件稳态开销）；报告
+    `docs/plugin-vs-invasive-report.md`
+  - 过程修复：插件 `worker_ops.py` 移植侵入式多布局版（v1 硬编码
+    单 KV 头 → TP=2 双实例崩；同时获得 310P NZ 兼容）
 
 ### 对拍结果（2026-10-25，镜像 nightly-releases-v0.25.1rc-openeuler / vLLM 0.25.1 / vllm-ascend 0.25.1rc2.dev2 / 910B3）
 
