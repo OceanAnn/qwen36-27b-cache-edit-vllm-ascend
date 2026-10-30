@@ -363,7 +363,13 @@ class KVCacheEditor:
             return {"status": "ok",
                     "uncached_entries": self.uncache(msg["ids"])}
         if op == "reset_cache":
-            self.bp.reset_prefix_cache()
+            if not self.bp.reset_prefix_cache():
+                # 失败必须上报：此前恒返回 ok → 端点照常清注册表，
+                # 留下"引擎热、注册表冷"的半复位不一致态
+                return {"status": "error",
+                        "error": ("reset failed: some blocks are still "
+                                  "allocated (requests in flight); retry "
+                                  "when the engine is idle")}
             return {"status": "ok",
                     "hash_map_size": len(self.bp.cached_block_hash_to_block),
                     "free_blocks": self.bp.free_block_queue.num_free_blocks}

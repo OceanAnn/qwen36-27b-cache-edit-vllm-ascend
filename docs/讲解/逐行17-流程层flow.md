@@ -871,9 +871,10 @@ L498                  "cache_deleted_input_tokens": del_tok,
 L499                  "deleted": deleted,
 L500                  "edit_errors": edit_errors},
 L501                  "cache_marks": {"fresh": sorted(fresh),
-L502                                  "carried_local": sorted(carried_local)}})
-      # ← 注意流式回显的 cache_marks 少 caught_up（历史原因：流式路径
-      #   落地早于三态回显字段，保持 wire 稳定）
+L502                                  "carried_local": sorted(carried_local),
+L503                                  "caught_up": sorted(catchup)}})
+      # ← 流式回显的 cache_marks 与非流式对齐（2026-10-30 修复：补
+      #   caught_up——此前缺字段，catchup 轮显示空 marks 易误判为异常轮）
 L503              yield "data: [DONE]\n\n"
       # ← SSE 终止哨（OpenAI 协议）
 L504          except Exception as e:

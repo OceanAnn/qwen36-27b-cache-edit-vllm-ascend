@@ -146,7 +146,15 @@ cached = 1536        ← 命中保持！1536 = 压缩链(2594 tok)的全部完�
 
 （自动化校验：`bash deploy/verify_edit_bodies.sh` 跑同一序列（独立
 scratch sid，不占用你的 `manual-edit-demo-s`）并打印上述全部数字，
-末尾自动 reset。）
+末尾自动 reset。
+
+⚠ **勿与手工观测并发跑**：scratch sid 只隔离账本/注册表，**引擎
+prefix cache 是全局共享的**——脚本开头/结尾的两次 `/v1/cache/reset`
+会把所有会话（含你手工跑的）的缓存块一起清掉。2026-10-30 的实测
+事故即此：手工 t1 删除轮之后并发跑了一次校验脚本，其结尾 reset 清
+掉了手术刚注入的紧凑块，导致下一轮手工 t1 `cached=0` 全量重算
+（回执 marks 全空 + prompt 掉到压缩后长度——那是"账本还在、引擎
+已冷"的 catchup 形态，不是删除失效）。）
 
 ## 两个"不变"不是 bug
 

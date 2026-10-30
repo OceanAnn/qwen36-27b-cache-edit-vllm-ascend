@@ -303,6 +303,8 @@ async def handle_chat(serving_chat, request, raw_request=None):
             catchup = [p for p in candidates if p in shared]
             fresh = [p for p in candidates if p not in shared]
     _warn_dropped(sid, local, marks, len(messages))
+    _log(f"session={sid}: marks={sorted(marks)} "
+         f"carried_local={carried_local} catchup={catchup} fresh={fresh}")
 
     # ---- 3) 追平（prefill 前；仅当有本地旧链且存在 missing）----
     if catchup and chain:
@@ -341,7 +343,7 @@ async def handle_chat(serving_chat, request, raw_request=None):
     if request.stream:
         return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
                                      sid, model, sampling, strip_all,
-                                     sorted(fresh), carried_local)
+                                     sorted(fresh), carried_local, catchup)
 
     out_text, cached, n_gen = "", 0, 0
     async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
@@ -385,13 +387,17 @@ async def handle_chat(serving_chat, request, raw_request=None):
 
 # ---------------- 流式路径 ----------------
 def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
-                          sampling, strip_all, fresh, carried_local):
+                          sampling, strip_all, fresh, carried_local, catchup):
     """流式 chat.completion.chunk（SSE）——先答后删 + 追平/回执契约。
 
     进入本函数时分类/追平/有效 prompt 已完成；流中仅生成增量。正常完成
     后：fresh 手术 → 注册最终链 → 账本写透 → usage 尾帧 → [DONE]。
     客户端提前断开：finally 兜底注册（ids, strip_all）——fresh 未执行
     未记账，下轮按 fresh 重来（幂等）。
+
+    尾帧 cache_marks 与非流式对齐：fresh / carried_local / caught_up
+    三态齐全（catchup 轮不再显示为空 marks——2026-10-30 事故的
+    可观测性修复）。
     """
     from starlette.responses import StreamingResponse
 
@@ -456,7 +462,8 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                 "deleted": deleted,
                 "edit_errors": edit_errors},
                 "cache_marks": {"fresh": sorted(fresh),
-                                "carried_local": sorted(carried_local)}})
+                                "carried_local": sorted(carried_local),
+                                "caught_up": sorted(catchup)}})
             yield "data: [DONE]\n\n"
         except Exception as e:
             _log(f"stream {rid} aborted: {e!r}")
