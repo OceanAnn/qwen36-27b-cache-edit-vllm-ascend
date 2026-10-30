@@ -76,6 +76,14 @@ ssh -p 10007 root@121.37.53.41 \
 模式）。删除状态由共享账本承载（单实例默认 `memory` 后端），
 **WAL/清 WAL 步骤已退役**——重启即冷、正确性无损。
 
+> **回放/长会话必须带 `QWEN36_MAX_LEN=131072`**（默认 32768 会在
+> 长轨迹处超限中断流——`stream ended without usage frame`）：
+> ```bash
+> ssh -p 10007 root@121.37.53.41 \
+>   docker exec -e QWEN36_MAX_LEN=131072 cache-edit-dev \
+>   bash /workspace/invasive-cache-edit/deploy/run_vllm_serve.sh
+> ```
+
 **共享删除账本环境变量**（多实例部署必须配置共享后端）：
 
 | 变量 | 值 | 说明 |
@@ -104,20 +112,24 @@ ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
   grep -c "Application startup complete" /tmp/vllm_serve.log   # 输出 1 即就绪
 ```
 
-## 5. 冒烟验证（42 项，全过即部署成功）
+## 5. 冒烟验证（45 项，全过即部署成功）
 
 ```bash
 ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
   python /workspace/invasive-cache-edit/deploy/test_openai_contract.py
-# 期望最后一行：RESULT: 42 PASS / 0 FAIL
+# 期望最后一行：RESULT: 45 PASS / 0 FAIL
 ```
 
-覆盖：原生路径 / 在位标记三挂法 / 三态分类回执 / 先答后删 / 嵌套回执 /
-退役字段 400 / 非法值 400 / 流式 / 幂等不复活 / 摘要=普通消息 / 批量
-多段手术。数据规模内置（≥3 块，满足块=1536 的混合架构要求，
-**勿随意缩小测试数据**——不足 2 块会得到假故障）。
+覆盖：原生路径 / 在位标记三挂法（对象形态）/ 三态分类回执 / 先答后删 /
+嵌套回执 / **S2b 删除 token 数对账（tokenizer 独立编码，总量+逐段）** /
+旧字段 200 不分流 / 非法形态 400（含契约 v1 裸常量）/ 额外键容忍 /
+流式 / 幂等不复活 / 摘要=普通消息 / 批量多段手术。数据规模内置
+（≥3 块，满足块=1536 的混合架构要求，**勿随意缩小测试数据**——
+不足 2 块会得到假故障）。
 
-本地无依赖单测（任意机器可跑）：`python deploy/test_local_units.py`。
+本地无依赖单测（任意机器可跑）：`python deploy/test_local_units.py`
+（53 项，含 materialize 新旧对拍固化）+
+`python deploy/test_materialize_parity.py`（40 项对拍）。
 
 ## 5b. 多实例验证（双实例 + 共享账本）
 
@@ -143,12 +155,14 @@ POST http://121.37.53.41:8915/v1/chat/completions     model: qwen36-27b
 
 ```jsonc
 // 每个请求带会话 ID；要删的 tool 消息/text part 打 cache_control 标记
-// （设一次，此后每轮全量重发都携带——漏带 = 已删内容复活）
-{"model": "qwen36-27b", "cache_edit_id": "sess-42", "messages": [
+// （对象 {"type": "delete"}，设一次，此后每轮全量重发都携带——
+//  漏带 = 已删内容复活；裸常量 "delete" 为契约 v1 形态，已 400）
+{"model": "qwen36-27b", "session_id": "sess-42", "messages": [
    {"role": "tool", "tool_call_id": "call_001", "content": "...",
-    "cache_control": "delete"}],
+    "cache_control": {"type": "delete"}}],
  "max_tokens": 512}
-// 回执：usage.prompt_tokens_details.cache_deleted_input_tokens（仅计 fresh）
+// 回执：usage.prompt_tokens_details.cache_deleted_input_tokens（仅计 fresh；
+// 冒烟 S2b / 回放逐轮以 tokenizer 独立编码对账删除量）
 ```
 
 完整契约：`docs/cache-delete-api.md`；逐行代码讲解：`docs/讲解/`。

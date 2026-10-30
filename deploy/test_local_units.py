@@ -1,17 +1,23 @@
 # -*- coding: utf-8 -*-
-"""multi-instance-cache-edit 本地单元测试（无 vllm 依赖，任意机器可跑）。
+"""cache-edit 本地单元测试（契约 v2：purge-legacy-contract；无 vllm 依赖）。
 
 覆盖：
-  materialize.scan_marks     三种挂法 / text_id 退役 / 非法值 / 非法挂法
+  materialize.scan_marks     三种挂法 / 对象形态校验（裸常量、ephemeral、
+                             非 dict → ValueError；额外键忽略）/ 非法挂法
+                             / text_id 携带被忽略（不再报错）
   materialize.materialize    标记剥离 + 空壳保留 / 渲染字节不变式
-                             （标记不改变渲染；剥离 = 段文本精确移除）
-                             / 段定位产出（pos/ref/occurrence 文档序）
+                              （标记不改变渲染；剥离 = 段文本精确移除）
+                              / 段定位产出（pos/ref/occurrence 文档序）
+  materialize 新旧对拍       materialize_corpus 语料经契约 v1 参照
+                              （legacy_materialize_v1，裸常量）与 v2 实现
+                              （对象形态）双算，渲染与段注册逐项相等
   ledger（memory 后端）     只增/幂等并集 / 按需读 / TTL 清扫
   state.SessionRegistry      record/get 原子性 / LRU 上限
 
 运行：python deploy/test_local_units.py
 """
 import asyncio
+import copy
 import importlib.util
 import os
 import sys
@@ -32,6 +38,13 @@ def load(name):
     return mod
 
 
+def load_path(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def check(name, cond, detail=""):
     global PASS, FAIL
     PASS, FAIL = PASS + bool(cond), FAIL + (not cond)
@@ -43,8 +56,10 @@ def check(name, cond, detail=""):
 mat = load("materialize")
 st = load("state")
 
+MARK = {"type": "delete"}
+
 # ---------------- scan_marks ----------------
-print("== scan_marks（三种挂法 + 退役/非法拒绝）==")
+print("== scan_marks（三种挂法 + 对象形态校验）==")
 
 msgs_basic = [
     {"role": "system", "content": "sys"},
@@ -53,12 +68,12 @@ msgs_basic = [
         {"id": "call_001", "type": "function",
          "function": {"name": "query", "arguments": "{}"}}]},
     {"role": "tool", "tool_call_id": "call_001", "content": "BIG",
-     "cache_control": "delete"},                       # 消息级（tool）
+     "cache_control": MARK},                        # 消息级（tool）
     {"role": "user", "content": [
-        {"type": "text", "text": "NOTE", "cache_control": "delete"},  # 块级
+        {"type": "text", "text": "NOTE", "cache_control": MARK},  # 块级
         {"type": "text", "text": "plain"}]},
     {"role": "user", "content": "memo body",
-     "cache_control": "delete"},                      # 消息级（字符串）
+     "cache_control": MARK},                        # 消息级（字符串）
 ]
 marks = mat.scan_marks(msgs_basic)
 check("tool 消息级标记 → '3'", marks.get("3") is True, marks)
@@ -66,22 +81,36 @@ check("text part 块级标记 → '4.0'", marks.get("4.0") is True, marks)
 check("字符串消息级标记 → '5'", marks.get("5") is True, marks)
 check("无标记消息不计", set(marks) == {"3", "4.0", "5"}, marks)
 
-for name, bad, kw in [
-    ("text_id 退役 → ValueError",
-     [{"role": "user", "content": "x", "text_id": "note_01"}], {}),
+# 正向容忍：额外键忽略（对象可携带元数据）；text_id 携带被忽略（契约 v2）
+check("额外键忽略：{'type':'delete',...} 合法",
+      mat.scan_marks([{"role": "user", "content": "x",
+                       "cache_control": {"type": "delete", "ttl": "1h"}}])
+      == {"0": True})
+check("text_id 携带 → 忽略不报错、不产生标记",
+      mat.scan_marks([{"role": "user", "content": "x",
+                       "text_id": "note_01"}]) == {})
+
+for name, bad in [
+    ("契约 v1 裸常量 'delete' → ValueError",
+     [{"role": "user", "content": "x", "cache_control": "delete"}]),
     ("非法值 'deleted' → ValueError",
-     [{"role": "user", "content": "x", "cache_control": "deleted"}], {}),
+     [{"role": "user", "content": "x", "cache_control": "deleted"}]),
     ("非法值 'pending' → ValueError",
-     [{"role": "user", "content": "x", "cache_control": "pending"}], {}),
+     [{"role": "user", "content": "x", "cache_control": "pending"}]),
+    ("对象 type 非 delete（ephemeral）→ ValueError",
+     [{"role": "user", "content": "x",
+       "cache_control": {"type": "ephemeral"}}]),
+    ("非 dict 非 str 取值 → ValueError",
+     [{"role": "user", "content": "x", "cache_control": ["delete"]}]),
     ("assistant 挂标记 → ValueError",
-     [{"role": "assistant", "content": "x", "cache_control": "delete"}], {}),
+     [{"role": "assistant", "content": "x", "cache_control": MARK}]),
     ("消息级挂 list content → ValueError",
      [{"role": "user", "content": [{"type": "text", "text": "x"}],
-       "cache_control": "delete"}], {}),
+       "cache_control": MARK}]),
     ("块级挂非 text part → ValueError",
      [{"role": "user", "content": [
          {"type": "image_url", "image_url": {"url": "u"},
-          "cache_control": "delete"}]}], {}),
+          "cache_control": MARK}]}]),
 ]:
     try:
         mat.scan_marks(bad)
@@ -127,7 +156,6 @@ check("全剥离：消息壳保留（空消息占位；合并消息 plain 存活
 # 渲染字节不变式：标记不改变【模板渲染】——中间装配层消息级尾随空白
 # 差异（字符串路径 +\n vs 块路径 rstrip）由 chat template 的消息级 strip
 # 归一（旧版同口径，materialize 注释"使 content 与渲染文本逐字一致"）
-import copy
 msgs_unmarked = copy.deepcopy(msgs_basic)
 for m in msgs_unmarked:
     m.pop("cache_control", None)
@@ -152,15 +180,45 @@ check("块级剥离：NOTE 移除、同消息 plain 保留",
 # occurrence 消歧：同内容两次出现
 dup = [
     {"role": "user", "content": [
-        {"type": "text", "text": "SAME", "cache_control": "delete"},
+        {"type": "text", "text": "SAME", "cache_control": MARK},
         {"type": "text", "text": "mid"}]},
     {"role": "user", "content": [
-        {"type": "text", "text": "SAME", "cache_control": "delete"}]},
+        {"type": "text", "text": "SAME", "cache_control": MARK}]},
 ]
 _, segs_dup = mat.materialize(dup)
 check("同内容重复：occurrence 1/2 消歧",
       sorted(s["occurrence"] for s in segs_dup) == [1, 2],
       [(s["pos"], s["occurrence"]) for s in segs_dup])
+
+# ---------------- materialize 新旧对拍（契约 v1 裸常量 vs v2 对象形态）----------------
+print("== materialize 新旧对拍（渲染字节 + 段注册逐项相等）==")
+
+legacy = load_path("legacy_materialize_v1",
+                   os.path.join(HERE, "legacy_materialize_v1.py"))
+corpus = load_path("materialize_corpus",
+                   os.path.join(HERE, "materialize_corpus.py"))
+for case in corpus.CASES:
+    msgs_old, tools, strip = corpus.concretize(case, "delete")
+    msgs_new, _, _ = corpus.concretize(case, {"type": "delete"})
+    try:
+        out_old, segs_old = legacy.materialize(
+            msgs_old, tools=tools, strip_positions=strip)
+        old_err = None
+    except Exception as e:
+        out_old, segs_old, old_err = None, None, repr(e)
+    try:
+        out_new, segs_new = mat.materialize(
+            msgs_new, tools=tools, strip_positions=strip)
+        new_err = None
+    except Exception as e:
+        out_new, segs_new, new_err = None, None, repr(e)
+    if old_err or new_err:
+        check(f"对拍 {case['name']}（异常口径一致）",
+              (old_err is None) == (new_err is None),
+              f"old={old_err} new={new_err}")
+        continue
+    check(f"对拍 {case['name']}", out_new == out_old and segs_new == segs_old,
+          f"out diff={out_new != out_old}, segs diff={segs_new != segs_old}")
 
 # ---------------- ledger（memory 后端）----------------
 print("== ledger memory 后端（只增/幂等/读/TTL）==")

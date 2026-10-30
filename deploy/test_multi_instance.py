@@ -128,9 +128,10 @@ def marked(msgs, positions):
     for p in positions:
         if "." in p:
             mi, pi = p.split(".")
-            out[int(mi)]["content"][int(pi)]["cache_control"] = "delete"
+            out[int(mi)]["content"][int(pi)]["cache_control"] = {
+                "type": "delete"}
         else:
-            out[int(p)]["cache_control"] = "delete"
+            out[int(p)]["cache_control"] = {"type": "delete"}
     return out
 
 
@@ -160,14 +161,14 @@ reset_engines()
 sid = f"mi-m1-{NONCE}"
 
 # T1 → A：注册轮（无标记）
-st, t1 = chat(A, {"model": MODEL, "cache_edit_id": sid,
+st, t1 = chat(A, {"model": MODEL, "session_id": sid,
                   "messages": base_msgs, "max_tokens": 16, "temperature": 0})
 check("T1→A 注册轮 200", st == 200, f"status={st}")
 pt1 = ptok(t1)
 
 # T2 → A：删除 B 段（fresh，先答后删）
 m2 = marked(base_msgs, ["4"]) + [{"role": "user", "content": "summarize"}]
-st, t2 = chat(A, {"model": MODEL, "cache_edit_id": sid,
+st, t2 = chat(A, {"model": MODEL, "session_id": sid,
                   "messages": m2, "max_tokens": 16, "temperature": 0})
 check("T2→A 删除 B：200", st == 200, f"status={st}")
 check("T2→A 先答后删（回执 > 0）", deltok(t2) > 0, str(u_of(t2))[:200])
@@ -180,7 +181,7 @@ m3 = marked(base_msgs, ["1", "4"]) + [
     {"role": "user", "content": "summarize"},
     {"role": "assistant", "content": ans2},
     {"role": "user", "content": "what else"}]
-st, t3 = chat(B, {"model": MODEL, "cache_edit_id": sid,
+st, t3 = chat(B, {"model": MODEL, "session_id": sid,
                   "messages": m3, "max_tokens": 16, "temperature": 0})
 mk3 = (t3.get("cache_marks") or {})
 check("T3→B 漂移删除轮 200（无 404/409）", st == 200,
@@ -200,7 +201,7 @@ m4 = marked(base_msgs, ["1", "4"]) + [
     {"role": "user", "content": "what else"},
     {"role": "assistant", "content": ans3},
     {"role": "user", "content": "final question"}]
-st, t4 = chat(A, {"model": MODEL, "cache_edit_id": sid,
+st, t4 = chat(A, {"model": MODEL, "session_id": sid,
                   "messages": m4, "max_tokens": 16, "temperature": 0})
 mk4 = (t4.get("cache_marks") or {})
 check("T4→A 回主场 200", st == 200, f"status={st}")
@@ -216,7 +217,7 @@ check("T4→A 零复活（prompt 较 T3 再降——A 段已剥）",
       ptok(t4) < pt3 - 1500, f"pt4={ptok(t4)} pt3={pt3}")
 
 # T5 → A：稳定命中（追平吸收后两段均 carried_local）
-st, t5 = chat(A, {"model": MODEL, "cache_edit_id": sid,
+st, t5 = chat(A, {"model": MODEL, "session_id": sid,
                   "messages": m4, "max_tokens": 16, "temperature": 0})
 mk5 = (t5.get("cache_marks") or {})
 check("T5→A 稳定命中（cached 高）",
@@ -230,7 +231,7 @@ print("== M2 删除轮直接漂冷实例（零注册历史）==")
 reset_engines()
 sid2 = f"mi-m2-{NONCE}"
 m_a = marked(base_msgs, ["4"]) + [{"role": "user", "content": "go"}]
-st, r = chat(B, {"model": MODEL, "cache_edit_id": sid2,
+st, r = chat(B, {"model": MODEL, "session_id": sid2,
                  "messages": m_a, "max_tokens": 16, "temperature": 0})
 check("M2 冷实例删除轮 200（无 404）", st == 200, f"status={st}")
 check("M2 fresh 正常执行（回执 > 0）", deltok(r) > 0, str(u_of(r))[:200])
@@ -241,7 +242,7 @@ m_b = marked(base_msgs, ["4"]) + [
     {"role": "user", "content": "go"},
     {"role": "assistant", "content": ans_m2},
     {"role": "user", "content": "next"}]
-st, r3 = chat(A, {"model": MODEL, "cache_edit_id": sid2,
+st, r3 = chat(A, {"model": MODEL, "session_id": sid2,
                   "messages": m_b, "max_tokens": 16, "temperature": 0})
 mk = (r3.get("cache_marks") or {})
 check("M3 冷主场（A 无本地记录）200", st == 200, f"status={st}")
@@ -252,10 +253,10 @@ check("M3 carried-missing 剥离零复活",
 print("== M4 历史改写 → 追平守卫放弃 → 全量正确 ==")
 reset_engines()
 sid4 = f"mi-m4-{NONCE}"
-st, r4a = chat(A, {"model": MODEL, "cache_edit_id": sid4,
+st, r4a = chat(A, {"model": MODEL, "session_id": sid4,
                    "messages": base_msgs, "max_tokens": 16, "temperature": 0})
 m4b = marked(base_msgs, ["4"]) + [{"role": "user", "content": "summarize"}]
-st, r4b = chat(A, {"model": MODEL, "cache_edit_id": sid4,
+st, r4b = chat(A, {"model": MODEL, "session_id": sid4,
                    "messages": m4b, "max_tokens": 16, "temperature": 0})
 check("M4a 主场删除 200", st == 200 and deltok(r4b) > 0, f"status={st}")
 ans4 = answer(r4b)
@@ -265,7 +266,7 @@ tampered[1]["content"] = tampered[1]["content"].replace(
     "site manifest", "TAMPERED site manifest", 1)
 tampered += [{"role": "assistant", "content": ans4},
              {"role": "user", "content": "again"}]
-st, r4c = chat(A, {"model": MODEL, "cache_edit_id": sid4,
+st, r4c = chat(A, {"model": MODEL, "session_id": sid4,
                    "messages": tampered, "max_tokens": 16, "temperature": 0})
 check("M4b 改写后 200（守卫放弃追平，退全量）", st == 200, f"status={st}")
 check("M4b 剥离照常（B 段仍不复活，carried）",
@@ -275,10 +276,10 @@ check("M4b 剥离照常（B 段仍不复活，carried）",
 print("== M5 账本停机降级（候选当 fresh → 渲染一轮 + 重删 → 自愈）==")
 sid5 = f"mi-m5-{NONCE}"
 reset_engines()
-st, r5a = chat(A, {"model": MODEL, "cache_edit_id": sid5,
+st, r5a = chat(A, {"model": MODEL, "session_id": sid5,
                    "messages": base_msgs, "max_tokens": 16, "temperature": 0})
 m5 = marked(base_msgs, ["4"]) + [{"role": "user", "content": "summarize"}]
-st, r5b = chat(A, {"model": MODEL, "cache_edit_id": sid5,
+st, r5b = chat(A, {"model": MODEL, "session_id": sid5,
                    "messages": m5, "max_tokens": 16, "temperature": 0})
 check("M5a 停机前删除 200", st == 200 and deltok(r5b) > 0, f"status={st}")
 ans5 = answer(r5b)
@@ -288,7 +289,7 @@ m5c = marked(base_msgs, ["4"]) + [
     {"role": "user", "content": "next"}]
 subprocess.run(["pkill", "-9", "-f", "ledger_server"], check=False)
 time.sleep(1)
-st, r5c = chat(B, {"model": MODEL, "cache_edit_id": sid5,
+st, r5c = chat(B, {"model": MODEL, "session_id": sid5,
                    "messages": m5c, "max_tokens": 16, "temperature": 0})
 mk5 = (r5c.get("cache_marks") or {})
 check("M5b 停机中 200（不硬失败）", st == 200, f"status={st}")
@@ -302,7 +303,7 @@ subprocess.Popen(
     stdout=open("/tmp/ledger_server.log", "a"),
     stderr=subprocess.STDOUT, start_new_session=True)
 time.sleep(3)
-st, r5d = chat(A, {"model": MODEL, "cache_edit_id": sid5,
+st, r5d = chat(A, {"model": MODEL, "session_id": sid5,
                    "messages": m5c, "max_tokens": 16, "temperature": 0})
 check("M5c 账本恢复后收敛（fresh 重记账 → carried）",
       st == 200 and (r5d.get("cache_marks") or {}).get("fresh") == [],

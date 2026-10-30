@@ -1,6 +1,6 @@
 diff --git a/vllm_ascend/worker/cache_edit_ops.py b/vllm_ascend/worker/cache_edit_ops.py
 new file mode 100755
-index 000000000..1cde21b3d
+index 0000000..1cde21b
 --- /dev/null
 +++ b/vllm_ascend/worker/cache_edit_ops.py
 @@ -0,0 +1,560 @@
@@ -565,7 +565,7 @@ index 000000000..1cde21b3d
 +            out["rows"][f"blk{j}_r{r}"] = ent
 +    return json.dumps(out)
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
-index 55051f30d..8f60d2a2b 100644
+index 55051f3..8f60d2a 100644
 --- a/vllm_ascend/worker/worker.py
 +++ b/vllm_ascend/worker/worker.py
 @@ -1021,6 +1021,32 @@ class NPUWorker(WorkerBase):

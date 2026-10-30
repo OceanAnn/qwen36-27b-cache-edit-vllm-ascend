@@ -272,19 +272,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
     # --8<-- [end:chat-completion-sampling-params]
 
     # --8<-- [start:cache-edit-params]
-    # Cache Edit 扩展字段（multi-instance-cache-edit 契约）。无这些字段
-    # 的请求 100% 原生路径。协议与语义见 vllm/entrypoints/openai/cache_edit/。
-    # 删除指令 = 消息上的在位标记 cache_control: "delete"（裸常量、设一次、
-    # 永久携带）——不再经由下列任何顶层字段。
-    # 下列字段均已【退役】：字段声明保留仅为了显式拒绝（非默认值 → 400
-    # 附迁移指引），不得静默忽略。
-    cache_labels: list[dict] | None = None          # deprecated：接受并忽略（告警）
-    cache_edits: list[dict] | None = None           # retired：非 None → 400
-    session_id: str | None = None                   # 保留（会话标识，低优先级）
-    cache_edit_id: str | None = None                # 保留（会话标识，优先）
-    window_blocks: int | None = 0                   # retired：非 0 → 400
-    tombstone: bool | None = False                  # retired：非 False → 400
-    defer: bool | None = None                       # retired：非 None → 400
+    # Cache Edit 扩展字段（契约 v2：purge-legacy-contract）。无此字段的请求
+    # 100% 原生路径。删除指令 = 消息上的在位标记
+    # cache_control: {"type": "delete"}（对象形态、设一次、永久携带）。
+    # 历史扩展字段（cache_labels/cache_edits/cache_edit_id/window_blocks/
+    # tombstone/defer）已整体退役：不再声明、不再识别，携带旧字段不构成
+    # 托管路径信号（干净切换——按上游未知字段行为处理：验证通过、语义忽略）。
+    session_id: str | None = None                   # 唯一扩展字段（会话标识）
     # --8<-- [end:cache-edit-params]
 
     # --8<-- [start:chat-completion-extra-params]

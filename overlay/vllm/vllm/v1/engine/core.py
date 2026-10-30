@@ -864,8 +864,8 @@ class EngineCore:
     # vllm/v1/core/kv_cache_editor.py（api-optimize 插件移植）。
     # ------------------------------------------------------------------
     def cache_edit(self, payload: dict) -> dict:
-        """Cache-edit op dispatch（probe/delete_span/delete_spans/
-        inspect/uncache/reset_cache）。payload 为纯 dict（msgspec 直传）。"""
+        """Cache-edit op dispatch（probe/delete_spans/inspect/uncache/
+        reset_cache）。payload 为纯 dict（msgspec 直传）。"""
         editor = self._get_cache_editor()
         return editor.handle(payload)
 

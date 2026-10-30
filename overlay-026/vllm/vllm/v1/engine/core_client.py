@@ -204,7 +204,7 @@ class EngineCoreClient(ABC):
     def cache_edit(self, payload: dict) -> dict:
         """Cache-edit surgery op（UTILITY 通道；见 EngineCore.cache_edit）。
 
-        payload: {"op": "probe"|"delete_span"|"delete_spans"|"inspect"|
+        payload: {"op": "probe"|"delete_spans"|"inspect"|
                        "uncache"|"reset_cache", ...}——协议见
         vllm/v1/core/kv_cache_editor.py。
         """

@@ -1,13 +1,21 @@
-# 缓存删除接口（在位标记版 · multi-instance-cache-edit）
+# 缓存删除接口（在位标记版 · 契约 v2 purge-legacy-contract）
 
 > **请求**：现有 OpenAI 请求基础上，删除指令 = 消息上的在位标记
-> `cache_control: "delete"`（**唯一合法取值；裸常量，设一次、永久携带**）；
-> 顶层仅保留 1 个会话字段 `cache_edit_id`（原 `session_id` 亦可）
+> `cache_control: {"type": "delete"}`（**唯一合法形态：对象、type
+> 必须 = "delete"、额外键忽略；设一次、永久携带**）；
+> 顶层仅 1 个扩展字段 `session_id`
 > **响应**：`usage.prompt_tokens_details` 内 1 个回执字段
 > `cache_deleted_input_tokens`（仅计本轮 fresh 删除），同级兼容顶层字段；
 > 另有调试性 `cache_marks`（三态分类回执）
 > **消息格式**：tool 结果零改动 + 加标记；文本段在 user parts 上加标记
 > **多实例**：网关任意路由正确——共享删除账本 + 追平手术，零路由约束
+>
+> **契约 v2（本版）**：历史扩展字段
+> （`cache_labels`/`cache_edits`/`cache_edit_id`/`window_blocks`/
+> `tombstone`/`defer`）与 `text_id` 寻址、`/v1/cache_edits` 端点桩
+> （410）整体退役——**携带旧字段不再分流、不再报错**（实测
+> pydantic `extra='allow'`：验证通过、语义忽略、不构成托管信号）；
+> 引擎侧墓碑/洞块补洞/W 窗口机器一并移除（纯删除语义）。
 
 ---
 
@@ -15,8 +23,8 @@
 
 **本接口仅用于内部调试与通信，暂不开放给外部部署。**
 
-全部扩展面（消息 `cache_control` 标记、请求字段 `cache_edit_id` /
-`session_id`，以及运维/调试端点 `/v1/cache/*`）统一受服务端总开关
+全部扩展面（消息 `cache_control` 标记、请求字段 `session_id`，
+以及运维/调试端点 `/v1/cache/*`）统一受服务端总开关
 `CACHE_EDIT_API` 门禁，**默认关闭**：
 
 | 部署形态 | CACHE_EDIT_API | 行为 |
@@ -37,7 +45,7 @@
 ```jsonc
 {
   "model": "qwen36-27b",
-  "cache_edit_id": "sess-001",
+  "session_id": "sess-001",
   "messages": [
     {"role": "user", "content": "查询终端状态"},
 
@@ -46,18 +54,18 @@
       {"id": "call_001", "type": "function",
        "function": {"name": "query", "arguments": "{...}"}}]},
     {"role": "tool", "tool_call_id": "call_001", "content": "<工具结果全文>",
-     "cache_control": "delete"},
+     "cache_control": {"type": "delete"}},
 
     // 挂法二【块级 · user text part】：只删被标记的 part
     {"role": "user", "content": [
       {"type": "text", "text": "<这段文本以后可能要删>",
-       "cache_control": "delete"},
+       "cache_control": {"type": "delete"}},
       {"type": "text", "text": "数据入库。"}
     ]},
 
     // 挂法三【消息级简写 · 字符串 content】：整条消息是一个可删段
     {"role": "user", "content": "<临时备忘全文>",
-     "cache_control": "delete"}
+     "cache_control": {"type": "delete"}}
   ],
   "max_tokens": 512,
   "temperature": 0
@@ -66,9 +74,11 @@
 
 ### 标记纪律（契约核心，违反即语义破坏）
 
-1. **值是裸常量**：`"delete"` 之外任何值（`"deleted"`、`"pending"`、
-   `"delete@42"`…）→ **400**。没有轮次戳、没有状态机、没有待定/已删
-   之分——**设一次，永久携带，值永不变**。
+1. **值是严格对象**：`{"type": "delete"}`——`type` 字段必须等于
+   `"delete"`，**额外键忽略**（控制对象可携带元数据）；其余一切取值
+   （裸常量 `"delete"`（契约 v1 形态）、`"deleted"`、`"pending"`、
+   `"delete@42"`、`{"type": "ephemeral"}`…）→ **400**。没有轮次戳、
+   没有状态机、没有待定/已删之分——**设一次，永久携带，值永不变**。
 2. **全量重发，永不修剪**：客户端每轮把全部历史（**含已删内容原文**）
    原样重发，标记随行。**漏带标记 = 已删内容复活**（服务端按"无标记=
    未删"处理）；反过来多带无害（幂等）。
@@ -128,7 +138,7 @@
     "cache_deleted_input_tokens": 1988,    // 兼容顶层（== 嵌套值）
     "deleted": [                          // fresh 删除明细（调试性）
       {"ref": "call_001", "tokens": 1900, "surgery_ms": 12.4,
-       "blocks_injected": 8, "blocks_skipped": 0}
+       "blocks_injected": 8}
     ],
     "edit_errors": []                     // 运行期失败（200 + 回执，不 5xx）
   },
@@ -142,6 +152,10 @@
 
 - `ref`：tool 块 = `tool_call_id`，文本块 = 结构位置；
 - carried 轮回执恒为 0（剥离不计删除）；
+- **删除量正确性**：`tokens`（逐段）与 `cache_deleted_input_tokens`
+  （总量）= 被删段的真实 token 数（段文本在渲染文本中的 token 跨度）；
+  冒烟 S2b 与回放逐轮以容器内 tokenizer 独立编码对账（容差 ±2/段，
+  吸收 span 边界 BPE 合并差）；
 - 流式：同字段随 usage 尾帧。
 
 ---
@@ -155,8 +169,8 @@
 |---|---|
 | 标记消息位置在上下文中逐字渲染（永远成立——消息就是客户端发的） | 正常执行 |
 | 同一标记重复携带（幂等重发） | carried 分类，正常 200 |
-| 非法 `cache_control` 值 / 非法挂法（assistant 消息、非 text part…） | **400**（生成前） |
-| 退役字段（`cache_edits` / `text_id` / `tombstone` / `defer` / `window_blocks`） | **400**（附迁移指引，不静默忽略） |
+| 非法 `cache_control` 值 / 非法挂法（assistant 消息、非 text part…、契约 v1 裸常量） | **400**（生成前） |
+| 旧扩展字段（`cache_edits` / `text_id` / `tombstone` / `defer` / `window_blocks` / `cache_edit_id` / `cache_labels`） | **不再识别、不再分流**：验证通过、语义忽略（干净切换；不带 `session_id`/标记 → 原生路径 200，带 `session_id` → 托管路径正常服务） |
 | 运行期失败（追平守卫不过 / 手术异常 / 账本不可达） | **降级不报错**：全量重算保证正确性，warning 日志 |
 | 生成期失败 | 与原生一致 |
 
@@ -198,10 +212,12 @@ TTL 滑动续期（活跃会话永不过期；默认 7 天）；账本只存位�
 
 ## 6. 规则汇总
 
-1. `cache_edit_id`（或 `session_id`）：会话唯一标识，同会话恒定不变；
+1. `session_id`：唯一顶层扩展字段（会话唯一标识，同会话恒定不变）；
+   旧会话字段 `cache_edit_id`/`cache_labels` 已退役——携带被忽略；
 2. messages 每轮**原样全量重发**（含已删内容 + 标记）——
    **漏带标记 = 已删内容复活**（warning 日志可查）；
-3. `cache_control` 值恒为 `"delete"`；assistant 消息不可挂；
+3. `cache_control` 值恒为对象 `{"type": "delete"}`（额外键忽略，
+   契约 v1 裸常量 `"delete"` 显式 400）；assistant 消息不可挂；
    list-content 的 user 消息须用块级挂法；
 4. **先答后删**：标记内容本轮参与生成，删除术后执行、下一轮生效；
 5. `cache_deleted_input_tokens` 仅计 fresh 删除（carried 剥离不计）；

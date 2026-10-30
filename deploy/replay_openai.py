@@ -6,10 +6,16 @@
 messages[:k]，录制回复 = 第 k 条 assistant 消息的服务端同口径序列化
 （复用容器内 api-optimize 的比较器与物化序列化，保证口径一致）。
 
-删除契约（在位标记）：老 tool 结果注入 N 轮后，其 tool 消息打上
-cache_control: "delete"（消息级标记），此后【每轮永久携带】——设一次、
-值不变、从不摘除（append-only 全量重发）。服务端三态分类自动处理：
-fresh（本轮新标记→先答后删）/ carried（已删→物化剥离，prompt 压缩）。
+删除契约（契约 v2 在位标记）：老 tool 结果注入 N 轮后，其 tool 消息打上
+cache_control: {"type": "delete"}（对象形态，消息级标记），此后【每轮
+永久携带】——设一次、值不变、从不摘除（append-only 全量重发）。服务端
+三态分类自动处理：fresh（本轮新标记→先答后删）/ carried（已删→物化
+剥离，prompt 压缩）。
+
+删除量对账（正确性验收，2026-10-30 用户要求）：每轮用同一 materialize
++ 容器内 tokenizer 独立编码本轮 fresh 段文本，与回执
+cache_deleted_input_tokens 比对（容差 = 2×段数 + 2，吸收 span 边界的
+BPE 合并差）；无新标记轮回执删除量必须为 0。
 
 三臂：
   A 精度臂（--delete-policy-age 0）：不标记，逐轮真生成，与录制回复比对
@@ -49,11 +55,32 @@ _spec = importlib.util.spec_from_file_location(
 _ce_mat = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ce_mat)
 
+_TOK = None
+
+
+def _tokenizer():
+    """容器内模型 tokenizer（删除量对账用；懒加载，找不到则跳过对账）。"""
+    global _TOK
+    if _TOK is None:
+        from transformers import AutoTokenizer
+        for cand in ("/models/Qwen3.6-27B", "/models/Qwen3.6-27B-W8A8"):
+            if os.path.isdir(cand):
+                _TOK = AutoTokenizer.from_pretrained(cand,
+                                                     trust_remote_code=True)
+                break
+        else:
+            _TOK = False
+    return _TOK or None
+
 
 def serialize_openai_assistant(m):
-    """OpenAI assistant 消息 → 服务端物化同口径文本（先归一化再序列化）。"""
-    conv = _ce_mat.normalize_openai([m])
-    return _ce_mat._serialize_assistant(conv[0])
+    """OpenAI assistant 消息 → 服务端物化同口径文本。
+
+    契约 v2：materialize 为纯 OpenAI 单路径（内部归一化层已随契约清理
+    移除），assistant 序列化直接消费 OpenAI 消息——dataset_openai 的
+    记录本就是该形态（tools/convert_dataset_openai.py 转换产物）。
+    """
+    return _ce_mat._serialize_assistant(m)
 
 
 def build_turns(record):
@@ -72,7 +99,7 @@ def apply_marks(req_msgs, marked_ids):
     """给已标记的 tool 消息打永久在位标记（浅拷贝，不改原数据）。
 
     marked_ids：tool_call_id 集合——一旦进入永不移除（契约：设一次、
-    永久携带、值永不变）。
+    永久携带、值永不变）。标记值 = 契约 v2 对象形态 {"type": "delete"}。
     """
     if not marked_ids:
         return req_msgs
@@ -81,7 +108,7 @@ def apply_marks(req_msgs, marked_ids):
         if (m.get("role") == "tool"
                 and m.get("tool_call_id") in marked_ids):
             m2 = dict(m)
-            m2["cache_control"] = "delete"
+            m2["cache_control"] = {"type": "delete"}
             out.append(m2)
         else:
             out.append(m)
@@ -144,7 +171,8 @@ def replay_file(bases, path, sid, policy_age, max_turns):
     marked = set()         # 已标记 tool_call_id —— 永久携带，只增不减
     rows, stats = [], {"tool_turns": 0, "names_match": 0, "args_match": 0,
                        "text_turns": 0, "sim_sum": 0.0, "sim_min": 1.0,
-                       "errors": 0, "fresh_turns": 0}
+                       "errors": 0, "fresh_turns": 0,
+                       "del_checked": 0, "del_bad": 0, "del_max_abs": 0}
     for ti, t in enumerate(turns):
         req_msgs = t["req_messages"]
         prev_n = len(turns[ti - 1]["req_messages"]) if ti else 0
@@ -158,7 +186,7 @@ def replay_file(bases, path, sid, policy_age, max_turns):
                     marked.add(r)
                     declared.pop(r, None)
                     new_marks.append(r)
-        body = {"model": MODEL, "cache_edit_id": sid,
+        body = {"model": MODEL, "session_id": sid,
                 "messages": apply_marks(req_msgs, marked), "stream": True,
                 "max_tokens": gen_budget(t["recorded_reply"]),
                 "temperature": 0,
@@ -166,6 +194,32 @@ def replay_file(bases, path, sid, policy_age, max_turns):
                 "chat_template_kwargs": {"enable_thinking": False}}
         if tools:
             body["tools"] = tools
+
+        # ---- 删除量对账（契约正确性）：本轮 fresh 段独立编码 token 数 ----
+        # 口径：fresh 段文本来自【发送的同一份消息】经同一 materialize
+        # 物化（carried 剥离 = 服务端本地记录的同构视图）；回执
+        # cache_deleted_input_tokens 只计本轮 fresh span 的 B-A。
+        # 无新标记轮 exp_del = 0 —— 回执删除量必须为 0。
+        exp_del, fresh_n = None, 0
+        tokz = _tokenizer()
+        if tokz:
+            try:
+                prev = marked - set(new_marks)
+                carried_pos = {str(i) for i, m in enumerate(req_msgs)
+                               if m.get("role") == "tool"
+                               and m.get("tool_call_id") in prev}
+                _, segs = _ce_mat.materialize(body["messages"], tools=tools,
+                                              strip_positions=carried_pos)
+                fresh_segs = [s for s in segs
+                              if s.get("ref") in set(new_marks)]
+                fresh_n = len(fresh_segs)
+                exp_del = sum(len(tokz.encode(s["text"]))
+                              for s in fresh_segs)
+            except Exception as e:
+                print(f"    [warn] del-accounting skipped turn {ti}: {e!r}",
+                      flush=True)
+                exp_del, fresh_n = None, 0
+
         base = bases[ti % len(bases)]
         st, text, usage, srv_marks, ttft, total = stream_chat(base, body)
         u = usage or {}
@@ -202,6 +256,19 @@ def replay_file(bases, path, sid, policy_age, max_turns):
             stats["sim_min"] = min(stats["sim_min"], c["similarity"])
         d_tok = ((u.get("prompt_tokens_details") or {})
                  .get("cache_deleted_input_tokens")) or 0
+        acc = None
+        if exp_del is not None:
+            tol = 2 * fresh_n + 2      # 每段两侧 BPE 边界合并容差
+            acc = {"expected": exp_del, "actual": d_tok,
+                   "diff": d_tok - exp_del, "tol": tol,
+                   "ok": abs(d_tok - exp_del) <= tol}
+            stats["del_checked"] += 1
+            stats["del_max_abs"] = max(stats["del_max_abs"],
+                                       abs(d_tok - exp_del))
+            if not acc["ok"]:
+                stats["del_bad"] += 1
+                print(f"    [error] del-accounting turn {ti}: receipt="
+                      f"{d_tok} expected={exp_del} (tol ±{tol})", flush=True)
         hit = round(100 * (u.get("cached_tokens") or 0)
                     / max(1, u.get("prompt_tokens") or 1), 1)
         rows.append({
@@ -215,16 +282,19 @@ def replay_file(bases, path, sid, policy_age, max_turns):
             "ttft_s": round(ttft, 3) if ttft is not None else None,
             "total_s": round(total, 3),
             "compare": c, "deleted_tokens": d_tok,
+            "del_accounting": acc,
             "new_marks": len(new_marks), "marked_total": len(marked),
             "fresh_positions": fresh_pos, "carried_positions": carried_n,
             "gen_chars": len(text)})
         cmp_disp = (f"tool {int(c['names_match'])}/{int(c['args_match'])}"
                     if c["kind"] == "tool_call" else f"sim {c['similarity']}")
         inst = (f"@{base.rsplit(':', 1)[-1]}" if len(bases) > 1 else "")
+        acc_disp = (f" exp={exp_del} diff={d_tok - exp_del:+d}"
+                    if exp_del is not None else "")
         print(f"    turn {ti:>3}{inst:>6}: pt={u.get('prompt_tokens'):>6} "
               f"hit={hit:>5}% re={u.get('recomputed_tokens'):>5} "
               f"ttft={rows[-1]['ttft_s']}s tot={rows[-1]['total_s']}s "
-              f"del={d_tok} mk=+{len(new_marks)}/{len(marked)} "
+              f"del={d_tok}{acc_disp} mk=+{len(new_marks)}/{len(marked)} "
               f"cls={len(fresh_pos)}f/{carried_n}c cmp={cmp_disp}", flush=True)
     ok = [r for r in rows if r.get("status") == 200]
     return {
@@ -247,6 +317,12 @@ def replay_file(bases, path, sid, policy_age, max_turns):
             "ttft_max_s": max([r["ttft_s"] or 0 for r in ok] or [0]),
             "total_wall_s": round(sum(r["total_s"] for r in ok), 2),
             "deleted_tokens_total": sum(r["deleted_tokens"] for r in ok),
+            "deleted_expected_total": sum(
+                (r.get("del_accounting") or {}).get("expected") or 0
+                for r in ok),
+            "deleted_accounting_checked": stats["del_checked"],
+            "deleted_accounting_bad": stats["del_bad"],
+            "deleted_accounting_max_abs_diff": stats["del_max_abs"],
             "prompt_tokens_total": sum(r["prompt_tokens"] or 0 for r in ok),
             "cached_tokens_total": sum(r["cached_tokens"] or 0 for r in ok),
             "fresh_delete_turns": stats["fresh_turns"]},
@@ -298,6 +374,14 @@ def main():
                   f" deleted={rep['perf']['deleted_tokens_total']}"
                   f" fresh_turns={rep['perf']['fresh_delete_turns']}",
                   flush=True)
+            print(f"   del-accounting: checked="
+                  f"{rep['perf']['deleted_accounting_checked']}"
+                  f" bad={rep['perf']['deleted_accounting_bad']}"
+                  f" max_abs_diff="
+                  f"{rep['perf']['deleted_accounting_max_abs_diff']}"
+                  f" (receipt={rep['perf']['deleted_tokens_total']}"
+                  f" expected={rep['perf']['deleted_expected_total']})",
+                  flush=True)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
@@ -316,6 +400,12 @@ def main():
     print(f"   precision: tool names {tot_names}/{tot_tool} |"
           f" args {tot_args}/{tot_tool} | text sim"
           f" {round(tot_sim / max(1, tot_text), 3)} avg over {tot_text} turns",
+          flush=True)
+    print(f"   del-accounting: bad="
+          f"{sum(r['stats']['del_bad'] for r in reports)}/"
+          f"{sum(r['stats']['del_checked'] for r in reports)} turns checked"
+          f" (max_abs_diff="
+          f"{max([r['stats']['del_max_abs'] for r in reports] or [0])})",
           flush=True)
 
 

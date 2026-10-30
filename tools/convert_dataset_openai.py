@@ -13,7 +13,9 @@
     arguments=input 的 JSON 字符串）；thinking 块丢弃（网关不回传，与生产一致）
   - request.tools：Claude {name,description,input_schema} → OpenAI
     {"type":"function","function":{name,description,parameters}}
-  - cache_control 等标记字段丢弃
+  - cache_control 等标记字段丢弃（生产侧 Claude 形态标记不构成契约；
+    回放侧由 replay_openai.py 按删除策略注入契约 v2 对象标记
+    {"type": "delete"}，故 dataset_openai 不嵌标记）
 校验：转换后逐记录检查 role:"tool" 的 tool_call_id 均能回指此前 assistant
   tool_calls（保序配对）；失败即报错退出（数据完整性优先）。
 用法：python convert_dataset_openai.py --src dataset --dst dataset_openai

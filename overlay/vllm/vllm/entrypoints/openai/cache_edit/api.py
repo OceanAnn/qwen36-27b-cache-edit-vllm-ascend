@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cache Edit —— 运维/调试端点（multi-instance-cache-edit）。
+"""Cache Edit —— 运维/调试端点（契约 v2：purge-legacy-contract）。
 
 端点（internal-only，受 CACHE_EDIT_API 门禁）：
 
@@ -10,7 +10,6 @@
   GET  /v1/cache/refs?session_id=           本地记录 + 共享账本对账（debug）
   POST /v1/cache/verify                     自包含 A/B 命中验证（debug）
   GET  /v1/cache/edit/health                健康检查 + 账本后端发布
-  POST /v1/cache_edits[/flush]              410 Gone 过渡桩（端点已移除）
 
 命令通道：app.state.engine_client.cache_edit_async（UTILITY）。
 """
@@ -36,28 +35,6 @@ def _eng(request: Request):
 def _tok(request: Request):
     sc = getattr(request.app.state, "openai_serving_chat", None)
     return flow._get_tokenizer(sc)
-
-
-# ---- 410 Gone 过渡桩（inline-only-cache-edits）----
-@router.post("/v1/cache_edits")
-async def cache_edits_gone():
-    return JSONResponse(status_code=410, content={
-        "error": {"type": "cache_edit_removed",
-                  "message": "POST /v1/cache_edits has been removed; edits "
-                             "are in-place now: mark deletable content with "
-                             'cache_control: "delete" on the message '
-                             "(tool result / text part / string-content "
-                             "user message) in the /v1/chat/completions "
-                             "request body"}})
-
-
-@router.post("/v1/cache_edits/flush")
-async def cache_edits_flush_gone():
-    return JSONResponse(status_code=410, content={
-        "error": {"type": "cache_edit_removed",
-                  "message": "deferred deletes and flush are retired; "
-                             "deletes are immediate in-place "
-                             '(cache_control: "delete")'}})
 
 
 @router.post("/v1/cache/reset")

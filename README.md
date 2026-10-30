@@ -30,19 +30,28 @@ invasive-cache-edit/
 ├── diffs/                   # ★ 干净补丁（vllm-cache-edit.patch / vllm-ascend-cache-edit.patch）
 ├── deploy/                  # 远端部署脚本（apply_overlay.sh / run_vllm_serve.sh /
 │                            #   run_dual_instance.sh 双实例 / ledger_server.py 账本 /
-│                            #   test_openai_contract.py 42 项冒烟 / test_multi_instance.py
-│                            #   多实例用例 / replay_openai.py 三臂回放 / 本地单测）
+│                            #   test_openai_contract.py 契约冒烟（含 S2b 删除量对账）/
+│                            #   test_multi_instance.py 多实例用例 / replay_openai.py
+│                            #   三臂回放（含删除量对账）/ test_local_units.py +
+│                            #   test_materialize_parity.py 本地套件）
 ├── docs/
 │   ├── cache-delete-api.md  # ★ 接口契约（在位标记 + 多实例行为表）
 │   ├── replay-test-report.md  # 真实轨迹回放报告（精度 + 性能）
-│   └── 讲解/                # ★ 代码讲解（第10讲·多实例 + 逐行08-12 + 第08讲）
+│   └── 讲解/                # ★ 代码讲解（第10讲·多实例 + 逐行08-12 + 第08讲
+│                            #   + 逐行13-20 全量逐行注释版系列：15 文件逐行）
 ├── tools/                   # 轨迹转换器（convert_dataset_openai.py 等）
 ├── dataset_openai/          # OpenAI 格式回放数据集
 ├── sync-invasive.ps1        # 本地 ↔ 10007 rsync（与全局自适应目录其余部分独立）
 └── findings/                # 0.23→0.25 漂移探测报告等
 ```
 
-**学习路径**：先读 `docs/讲解/第10讲-在位删除标记与多实例正确性.md`
+**学习路径**：
+0. `docs/讲解/逐行13-总览：15文件地图与本系列读法.md` → **全量逐行
+   注释版系列（逐行13-20，8 篇）**：15 个改动文件从头到尾逐行、注释
+   直接跟在代码行尾——当"带讲解的源码"读或 code review 底稿用
+   （14 API 边界 → 15 包骨架 → 16 物化 → 17 流程 → 18 运维端点 →
+   19 引擎+手术规划器 → 20 NPU 张量手术）；
+1. 先读 `docs/讲解/第10讲-在位删除标记与多实例正确性.md`
 （现行契约与架构）→ `逐行12-执行序逐行：一次删除请求的完整代码之旅.md`
 （**主线深潜：严格按请求到达后的执行顺序逐行，每个中间变量讲透，
 未讲到的自定义函数提前声明**）→
@@ -56,15 +65,15 @@ invasive-cache-edit/
 
 | 非侵入机制（api-optimize） | 侵入式落点 | 状态 |
 |---|---|---|
-| `vllm.general_plugins` entry point | 删除；`--enable-cache-edit` CLI 开关 | ⬜ |
-| `serving.py:patch_build_app` 猴补 | `vllm/entrypoints/openai/api_server.py` 直接挂路由 | ⬜ |
-| chat 中间件 body 重读 | `vllm/protocol.py` 扩展字段 + `serving_chat.py` 原生分支 | ⬜ |
-| ZMQ 侧信道 + `get_supported_tasks` 钩子 + `post_step` drain | `EngineCoreRequestType.CACHE_EDIT` 引擎原生消息 | ⬜ |
-| `compat.py` 五点探测 | 删除（树内 import；hasher 加 `hash_chain()` 公有方法） | ⬜ |
-| `surgery_planner.py` | `vllm/v1/core/kv_cache_editor.py` | ⬜ |
-| `worker_ops.py` NPUWorker 类补丁 | `vllm_ascend/worker/cache_edit_ops.py` + 原生方法 | ⬜ |
-| `session_state.py` / `materialize.py` | `vllm/entrypoints/openai/cache_edit/` | ⬜ |
-| `CACHE_EDIT_*` 环境变量 | `CacheEditConfig`（env 保留为兼容覆盖） | ⬜ |
+| `vllm.general_plugins` entry point | 删除；总开关改为 `CACHE_EDIT_API` env（`--enable-cache-edit` CLI 见上游化 TODO） | ✅ |
+| `serving.py:patch_build_app` 猴补 | `vllm/entrypoints/openai/api_server.py` 直接挂路由 | ✅ |
+| chat 中间件 body 重读 | `chat_completion/protocol.py` 扩展字段（契约 v2：仅 `session_id`）+ `api_router.py` 分流 | ✅ |
+| ZMQ 侧信道 + `get_supported_tasks` 钩子 + `post_step` drain | `EngineCoreRequestType.UTILITY` 引擎原生消息 | ✅ |
+| `compat.py` 五点探测 | 删除（树内 import；hasher 加 `hash_chain()` 公有方法） | ✅（垫片先行，公有方法见 TODO） |
+| `surgery_planner.py` | `vllm/v1/core/kv_cache_editor.py` | ✅ |
+| `worker_ops.py` NPUWorker 类补丁 | `vllm_ascend/worker/cache_edit_ops.py` + 原生方法 | ✅ |
+| `session_state.py` / `materialize.py` | `vllm/entrypoints/openai/cache_edit/`（materialize 为契约 v2 纯 OpenAI 单路径重写） | ✅ |
+| `CACHE_EDIT_*` 环境变量 | env 直读（`CacheEditConfig` 上游化候选） | ✅（env 形态） |
 
 ## 910B3 → 910B4 可复用性红线
 
@@ -153,6 +162,50 @@ invasive-cache-edit/
     头分支（TP=2 → K `[pages,rows,2,dim]`，行拷贝按 H×dim 整行 +
     RoPE 各头同角）——0.25/0.26 两版同步。
   - 讲解新增第 10 讲（契约演进 + 账本 + 追平 + 验证体系）
+- [x] **Phase 8** 契约 v2 清理（openspec change `purge-legacy-contract`）
+  ✓（2026-10-30，本地全绿；远端验证见 9.x 任务）：
+  - **字段收敛**：顶层仅 `session_id`；在位标记改为对象
+    `{"type": "delete"}`（type 必须为 delete，额外键忽略；契约 v1
+    裸常量显式 400）。旧字段（`cache_labels`/`cache_edits`/
+    `cache_edit_id`/`window_blocks`/`tombstone`/`defer` + `text_id`
+    寻址）与 `/v1/cache_edits` 410 端点桩**干净退役**——携带不再分流、
+    不再报错（实测 pydantic `extra='allow'`：验证通过、语义忽略）；
+  - **materialize v2 单路径重写**（纯 OpenAI 输入，内部 Claude 块
+    形态移除）——新旧对拍 `deploy/test_materialize_parity.py`
+    **40/40 渲染字节逐项一致**（前缀对齐红线），并抓出 pos 键坐标系
+    bug（system 剥离后 enumerate 偏移）；
+  - **引擎侧机器全清**：marker 墓碑 / 洞块 mini-prefill / skip_blocks
+    W 窗口 / delete_span 单段 op（`cache_edit_ops.py`/`worker.py`
+    **零改动**；NZ 疑似索引 bug 另立 change）；
+  - **删除量正确性验收**（新要求）：冒烟 S2b + 回放逐轮以容器内
+    tokenizer 独立编码 fresh 段对账 `cache_deleted_input_tokens`
+    （±2/段容差）；回放报表新增 del-accounting 汇总；
+  - 测试 v2 化：本地单测 **53/53**（含对拍固化）；冒烟 S4 改"旧字段
+    → 200 不分流"、S5 对象形态负例 + 额外键容忍；门禁负向 2b 组
+    （旧字段 → 200 原生）；
+  - 双树同步 overlay-026/ + patch 重导出（`tools/export_patches.py`：
+    vllm 13 文件 -106/+1932 patch 口径；ascend 2 文件与改前同内容）
+- [ ] **Phase 8b** 契约 v2 远端验证（10007 卡 0-3）✓（2026-10-30）：
+  - **契约冒烟 45/45**（含 S2b 删除 token 数对账：回执 == 被删段
+    tokenizer 独立编码，总量+逐段）；
+  - **门禁负向 16/16**（旧字段 → 200 原生不分流；`/v1/cache_edits`
+    恒 404；session_id/标记 → 400）；
+  - **A/B 双臂回放 91 轮 ×3（A / B-age3 / B-age4）零协议错误**：
+    - **跨契约回归对拍**：B 臂累计删 **52,430 与 v1 一字不差**；
+      A/B 臂 prompt 处理总量 3,483,394 / 3,025,276 与 v1 **逐位一致**
+      （降幅 -458,118 = -13.2% 同值）；A 臂 names 53/83 与 v1 逐位一致；
+    - **删除量对账（新验收）**：三臂 273 轮全部 receipt==expected，
+      max_abs_diff=0（±2/段容差未触发）；
+    - 精度同形态（B 臂 56/86 vs A 臂 53/83，删除语义本身）；
+      报告增补 docs/replay-test-report.md §2026-10-30；
+  - 首轮 A 臂 3 个错误定位为 max_model_len=32768 超限（非 v2 bug），
+    131072 重启后全绿——DEPLOY.md 已补提示；
+  - 后续 change `plugin-port-v2`：按侵入式代码生成非侵入插件版，
+    同机同卡同测试对拍精度/性能（用户 2026-10-30 要求）
+- [x] **Phase 8c** 双实例 M1-M5 复跑 ✓（2026-10-30）：TP=2×2 +
+  http 共享账本，**25/25 全过**（四轮推演追平命中 / 冷实例删除无
+  404 / 零复活 / 历史改写守卫退全量 / 账本停机降级自愈）——
+  v2 契约下多实例正确性与 v1 等价
 
 ### 对拍结果（2026-10-25，镜像 nightly-releases-v0.25.1rc-openeuler / vLLM 0.25.1 / vllm-ascend 0.25.1rc2.dev2 / 910B3）
 
@@ -167,18 +220,18 @@ invasive-cache-edit/
 
 ```
 overlay/vllm/vllm/
-├── v1/core/kv_cache_editor.py            ★ 新（手术规划器 + op 分发）
+├── v1/core/kv_cache_editor.py            ★ 新（手术规划器 + op 分发；v2 纯删除）
 ├── v1/engine/core.py                     ✏ EngineCore.cache_edit + 惰性 editor
 ├── v1/engine/core_client.py              ✏ cache_edit(_async) ×4 处
 └── entrypoints/openai/
     ├── api_server.py                     ✏ 挂 cache_edit ops 路由
-    ├── chat_completion/protocol.py       ✏ 六个扩展字段
+    ├── chat_completion/protocol.py       ✏ session_id（契约 v2 唯一扩展字段）
     ├── chat_completion/api_router.py     ✏ cache-edit 分流
     └── cache_edit/                       ★ 新包
         ├── state.py                      （session_state.py 逐行移植）
-        ├── materialize.py                （materialize.py 逐行移植）
+        ├── materialize.py                （v2 重写：纯 OpenAI 单路径）
         ├── flow.py                       （serving.py 聊天路径移植）
-        └── api.py                        （ops 端点：reset/inspect/refs/verify/health + 410 桩）
+        └── api.py                        （ops 端点：reset/inspect/refs/verify/health）
 
 overlay/vllm-ascend/vllm_ascend/worker/
 ├── cache_edit_ops.py                     ★ 新（worker_ops.py 移植 + 配置推导）

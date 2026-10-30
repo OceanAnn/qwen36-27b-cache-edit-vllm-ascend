@@ -2,12 +2,14 @@
 """CACHE_EDIT_API 未开启（internal-only 关）部署的负向验收。
 
 前提：服务以 CACHE_EDIT_API=0 启动（docker exec -e CACHE_EDIT_API=0 ...
-run_vllm_serve.sh）。验收三件事：
+run_vllm_serve.sh）。验收四件事：
   1. 运维/调试端点全部不挂载（404，用各端点的正确方法探测）；
-  2. 携带扩展字段的 /v1/chat/completions 显式 400（含指引信息），
-     且流式请求同样 400——绝不静默走原生（客户端误以为删除已生效
-     是最危险状态）；
-  3. 普通请求（无扩展字段）100% 原生：200、标准 usage、响应中
+  2. 携带现行扩展（session_id / cache_control 标记）的
+     /v1/chat/completions 显式 400（含指引信息），流式同样 400——
+     绝不静默走原生（客户端误以为删除已生效是最危险状态）；
+  3. 旧扩展字段（契约 v2 退役：cache_edit_id/cache_edits/cache_labels）
+     不再分流——请求 200 原生（干净切换语义）；
+  4. 普通请求（无扩展字段）100% 原生：200、标准 usage、响应中
      无 cache-edit 扩展回执字段。
 
 运行（容器内）：
@@ -69,7 +71,7 @@ def main():
         ("GET", "/v1/cache/refs"),
         ("POST", "/v1/cache/verify"),
         ("POST", "/v1/cache/reset"),
-        ("POST", "/v1/cache_edits"),          # 410 过渡桩也一并不挂载
+        ("POST", "/v1/cache_edits"),          # 契约 v2 已删除的端点 → 恒 404
         ("POST", "/v1/cache_edits/flush"),
     ]
     for method, path in endpoints:
@@ -81,14 +83,10 @@ def main():
              "messages": [{"role": "user", "content": "你好"}],
              "max_tokens": 1, "temperature": 0}
     variants = [
-        ("cache_edit_id", {"cache_edit_id": "gate-off-probe"}),
-        ("cache_edits", {"cache_edits": [
-            {"type": "delete", "cache_reference": "nope"}]}),
         ("session_id", {"session_id": "gate-off-probe"}),
-        ("cache_labels", {"cache_labels": [
-            {"cache_reference": "nope"}]}),
         ("cache_control-mark", {"messages": [
-            {"role": "user", "content": "标记内容", "cache_control": "delete"},
+            {"role": "user", "content": "标记内容",
+             "cache_control": {"type": "delete"}},
             {"role": "user", "content": "你好"}]}),
     ]
     for field, extra in variants:
@@ -111,12 +109,34 @@ def main():
               f"(got {st}) {hint}")
 
     if args.stream:
-        body = dict(plain, cache_edit_id="gate-off-probe", stream=True)
+        body = dict(plain, session_id="gate-off-probe", stream=True)
         st, resp = call("POST", "/v1/chat/completions", body)
-        check("chat(stream) + cache_edit_id -> 400", st == 400,
+        check("chat(stream) + session_id -> 400", st == 400,
               f"(got {st})")
 
-    # ---- 3) 普通请求 100% 原生 ----
+    # ---- 2b) 旧扩展字段干净退役：不再分流 → 200 原生 ----
+    for field, extra in [
+            ("cache_edit_id", {"cache_edit_id": "gate-off-probe"}),
+            ("cache_edits", {"cache_edits": [
+                {"type": "delete", "cache_reference": "nope"}]}),
+            ("cache_labels", {"cache_labels": [
+                {"cache_reference": "nope"}]}),
+            ("window_blocks", {"window_blocks": 1}),
+    ]:
+        body = dict(plain, **extra)
+        st, resp = call("POST", "/v1/chat/completions", body)
+        ok = st == 200
+        detail = f"(got {st})"
+        if ok:
+            j = json.loads(resp)
+            u = j.get("usage") or {}
+            ok = bool(u.get("prompt_tokens")) \
+                and "cache_deleted_input_tokens" not in u
+            detail = ("(200 原生，无扩展回执)" if ok
+                      else f"(意外扩展回执: {sorted(u)})")
+        check(f"chat + 旧字段 {field} -> 200 原生（不再分流）", ok, detail)
+
+        # ---- 3) 普通请求 100% 原生 ----
     st, resp = call("POST", "/v1/chat/completions", plain)
     ok = st == 200
     detail = f"(got {st})"

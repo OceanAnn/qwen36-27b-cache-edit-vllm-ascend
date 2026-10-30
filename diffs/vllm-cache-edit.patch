@@ -81,12 +81,12 @@ index 0000000..d5877a0
 +API_ENABLED = os.environ.get("CACHE_EDIT_API", "0") == "1"
 diff --git a/vllm/entrypoints/openai/cache_edit/api.py b/vllm/entrypoints/openai/cache_edit/api.py
 new file mode 100755
-index 0000000..8a0fa54
+index 0000000..c22a2c3
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/api.py
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,161 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Cache Edit —— 运维/调试端点（multi-instance-cache-edit）。
++"""Cache Edit —— 运维/调试端点（契约 v2：purge-legacy-contract）。
 +
 +端点（internal-only，受 CACHE_EDIT_API 门禁）：
 +
@@ -97,7 +97,6 @@ index 0000000..8a0fa54
 +  GET  /v1/cache/refs?session_id=           本地记录 + 共享账本对账（debug）
 +  POST /v1/cache/verify                     自包含 A/B 命中验证（debug）
 +  GET  /v1/cache/edit/health                健康检查 + 账本后端发布
-+  POST /v1/cache_edits[/flush]              410 Gone 过渡桩（端点已移除）
 +
 +命令通道：app.state.engine_client.cache_edit_async（UTILITY）。
 +"""
@@ -123,28 +122,6 @@ index 0000000..8a0fa54
 +def _tok(request: Request):
 +    sc = getattr(request.app.state, "openai_serving_chat", None)
 +    return flow._get_tokenizer(sc)
-+
-+
-+# ---- 410 Gone 过渡桩（inline-only-cache-edits）----
-+@router.post("/v1/cache_edits")
-+async def cache_edits_gone():
-+    return JSONResponse(status_code=410, content={
-+        "error": {"type": "cache_edit_removed",
-+                  "message": "POST /v1/cache_edits has been removed; edits "
-+                             "are in-place now: mark deletable content with "
-+                             'cache_control: "delete" on the message '
-+                             "(tool result / text part / string-content "
-+                             "user message) in the /v1/chat/completions "
-+                             "request body"}})
-+
-+
-+@router.post("/v1/cache_edits/flush")
-+async def cache_edits_flush_gone():
-+    return JSONResponse(status_code=410, content={
-+        "error": {"type": "cache_edit_removed",
-+                  "message": "deferred deletes and flush are retired; "
-+                             "deletes are immediate in-place "
-+                             '(cache_control: "delete")'}})
 +
 +
 +@router.post("/v1/cache/reset")
@@ -271,16 +248,16 @@ index 0000000..8a0fa54
 +    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/cache_edit/flow.py b/vllm/entrypoints/openai/cache_edit/flow.py
 new file mode 100755
-index 0000000..da0d10d
+index 0000000..03647e0
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/flow.py
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,479 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Cache Edit —— chat 托管流程（multi-instance-cache-edit 契约）。
++"""Cache Edit —— chat 托管流程（契约 v2：purge-legacy-contract）。
 +
 +每请求管线（先答后删 + 三态分类 + 追平）：
 +
-+    1. 契约校验（退役字段 400 / 标记扫描——非法值 400）
++    1. 契约校验（标记扫描——非法值/挂法 400）
 +    2. 三态分类（本地记录 → carried-local；候选 → 查共享账本一次 →
 +       carried-locally-missing / fresh；账本不可达 → 候选当 fresh 降级）
 +    3. 追平（prefill 前）：本地态物化 → 逐 token 前缀比对守卫 →
@@ -293,7 +270,8 @@ index 0000000..da0d10d
 +    8. 回执：cache_deleted_input_tokens 仅计本轮 fresh 删除
 +
 +命令通道：EngineCoreRequestType.UTILITY（引擎主循环串行，与调度器
-+天然互斥）——引擎侧零改动，手术复用 delete_span/delete_spans 机器。
++天然互斥）——引擎侧零改动，手术复用 delete_spans 机器（纯删除语义，
++契约 v2 已移除 marker/skip_blocks 洞块补洞机器）。
 +"""
 +
 +import json
@@ -312,7 +290,6 @@ index 0000000..da0d10d
 +# ---------------- API 进程侧状态 ----------------
 +_REGISTRY = SessionRegistry()   # 实例内内存态：链 + 本地记录（追平原料）
 +_LEDGER = get_ledger()          # 共享删除账本（memory/http/redis）
-+_BLOCK_SIZE = None
 +_TOKENIZER = None
 +
 +
@@ -338,32 +315,6 @@ index 0000000..da0d10d
 +    if timeout is not None:
 +        return await asyncio.wait_for(eng.cache_edit_async(cmd), timeout)
 +    return await eng.cache_edit_async(cmd)
-+
-+
-+async def _get_bs(eng):
-+    global _BLOCK_SIZE
-+    if _BLOCK_SIZE is None:
-+        r = await _rpc_async(eng, {"op": "probe"})
-+        _BLOCK_SIZE = r.get("block_size", 1536)
-+    return _BLOCK_SIZE
-+
-+
-+async def _mini_prefill(eng, ids):
-+    async for _ in eng.generate({"prompt_token_ids": list(ids)},
-+                                SamplingParams(temperature=0, max_tokens=1),
-+                                f"ce-mini-{uuid.uuid4().hex[:8]}"):
-+        pass
-+
-+
-+async def _fill_holes(eng, compact, hole_blocks):
-+    """洞块精确重算：升序逐块，mini-prefill 终点 = 洞块边界。"""
-+    if not compact or not hole_blocks:
-+        return
-+    bs = await _get_bs(eng)
-+    for j in sorted(hole_blocks):
-+        end = min((j + 1) * bs, len(compact))
-+        if end > 0:
-+            await _mini_prefill(eng, compact[:end])
 +
 +
 +# ---------------- 标记段定位（文档序 + 内部 occurrence 消歧）----------------
@@ -440,21 +391,17 @@ index 0000000..da0d10d
 +
 +
 +def is_cache_edit_request(request) -> bool:
-+    """分流判据：cache_edit_id/session_id/cache_labels 字段存在，或消息
-+    携带 cache_control 标记 / 退役 text_id，或携带任何退役顶层字段
-+    （cache_edits/window_blocks/tombstone/defer——必须进托管路径显式
-+    400，不得静默走原生；客户端误以为删除已生效是最危险状态）。
-+    无任何扩展 → 100% 原生路径。"""
-+    if any(getattr(request, f, None)
-+           for f in ("cache_labels", "session_id", "cache_edit_id",
-+                     "cache_edits", "window_blocks", "tombstone", "defer")):
++    """分流判据（契约 v2）：顶层 session_id 存在，或消息携带 cache_control
++    标记（任意取值——非法值也要分流进托管路径，在标记扫描处得到显式
++    400，不得静默走原生）。无任何扩展 → 100% 原生路径。"""
++    if request.session_id:
 +        return True
 +    try:
 +        msgs = [m if isinstance(m, dict) else dict(m)
 +                for m in (request.messages or [])]
 +    except Exception:
 +        return False
-+    return materialize.has_marks(msgs) or materialize.has_retired_text_id(msgs)
++    return materialize.has_marks(msgs)
 +
 +
 +def _tools_to_dicts(tools):
@@ -516,11 +463,10 @@ index 0000000..da0d10d
 +    spans = _locate_segments(segs_local, catchup, text_local, tok)
 +    span_list = sorted(spans[p] for p in catchup)
 +    rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(chain),
-+                                 "spans": span_list, "skip_blocks": 0})
++                                 "spans": span_list})
 +    if rec.get("status") != "ok":
 +        raise RuntimeError(f"catchup surgery failed: {rec.get('error')}")
 +    compact = rec.get("compact_ids") or []
-+    await _fill_holes(eng, compact, rec.get("hole_blocks"))
 +    _REGISTRY.record(sid, compact, set(local) | set(catchup))
 +    _log(f"catchup session={sid}: spans={sorted(catchup)} "
 +         f"chain {len(chain)} -> {len(compact)} tokens, "
@@ -542,16 +488,14 @@ index 0000000..da0d10d
 +    span_list = sorted(fresh_spans.values())
 +    try:
 +        rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(ids),
-+                                     "spans": span_list, "skip_blocks": 0})
++                                     "spans": span_list})
 +        if rec.get("status") != "ok":
 +            raise RuntimeError(f"surgery failed: {rec.get('error')}")
 +        compact = rec.get("compact_ids") or []
-+        await _fill_holes(eng, compact, rec.get("hole_blocks"))
 +        deleted = [{"ref": refs.get(p, p),
 +                    "tokens": B - A,
 +                    "surgery_ms": rec.get("surgery_ms", 0.0),
-+                    "blocks_injected": rec.get("blocks_injected", 0),
-+                    "blocks_skipped": rec.get("blocks_skipped", 0)}
++                    "blocks_injected": rec.get("blocks_injected", 0)}
 +                   for p, (A, B) in sorted(fresh_spans.items())]
 +        return deleted, [], compact
 +    except Exception as e:
@@ -580,11 +524,8 @@ index 0000000..da0d10d
 +    if tok is None:
 +        return _err(500, "tokenizer unavailable (cache_edit init failed)")
 +
-+    sid = request.cache_edit_id or request.session_id or "default"
++    sid = request.session_id or "default"
 +    model = request.model or "default"
-+    if request.cache_labels:
-+        _log("cache_labels is deprecated and ignored (in-place "
-+             "cache_control marks are the contract now)")
 +
 +    messages = [m if isinstance(m, dict) else dict(m)
 +                for m in (request.messages or [])]
@@ -595,14 +536,7 @@ index 0000000..da0d10d
 +    temperature = float(request.temperature
 +                        if request.temperature is not None else 0.0)
 +
-+    # ---- 1) 契约校验：退役字段显式拒绝；标记扫描（非法值/挂法 400）----
-+    for f, hint in (
-+            ("cache_edits", 'in-place marks: cache_control: "delete"'),
-+            ("window_blocks", "not supported by the mark contract"),
-+            ("tombstone", "summaries are ordinary client messages now"),
-+            ("defer", "lazy deletion is retired; deletes are immediate")):
-+        if getattr(request, f, None):
-+            return _err(400, f"{f} is retired; use {hint}")
++    # ---- 1) 契约校验：标记扫描（非法值/挂法 400）----
 +    try:
 +        marks = materialize.scan_marks(messages)
 +    except ValueError as e:
@@ -1016,74 +950,92 @@ index 0000000..74877f0
 +    return _MemoryLedger()
 diff --git a/vllm/entrypoints/openai/cache_edit/materialize.py b/vllm/entrypoints/openai/cache_edit/materialize.py
 new file mode 100755
-index 0000000..e5fe074
+index 0000000..0ba184c
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/materialize.py
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,368 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""服务端托管上下文物化（multi-instance-cache-edit 契约）。
++"""服务端托管上下文物化（契约 v2：purge-legacy-contract）。
 +
-+在位删除标记 cache_control: "delete"（唯一合法取值；客户端设一次、
-+永久携带于每轮全量重发——值永不变）：
++在位删除标记 cache_control: {"type":"delete"}（唯一合法形态；客户端设
++一次、永久携带于每轮全量重发——值永不变）：
 +  - 消息级：tool 消息（整条 tool 结果为可删段）/ 字符串 content 的
 +    user 消息（整条消息为一个可删段）
 +  - 块级：user content parts 中的 text part（仅该 part 可删）
 +
++输入契约：**纯 OpenAI Chat Completions 形态**（契约 v2）——本模块不再
++接受任何 Claude 形态内容（tool_use/tool_result/thinking 块、text_id
++寻址）；托管路径遇到非 text 的 content part → ValueError（flow 转 400）。
++
 +物化职责：
-+  - OpenAI 归一化（连续 tool 消息合并、assistant tool_calls 渲染）——
-+    渲染机器与旧版逐字一致（前缀对齐红线：剥离字节不得漂移）；
-+  - 标记块 = 唯一可删段（内部合成为 tool_result 块，继承既有序列化与
-+    消息壳保留机器——标记不改变渲染字节）；
++  - OpenAI 归一化（连续 tool 消息并入后继 user 消息、assistant
++    tool_calls → hermes 工具调用文本）——渲染机器与契约 v1 逐字一致
++    （前缀对齐红线：剥离字节不得漂移，新旧实现对拍见
++    deploy/test_materialize_parity.py）；
++  - 标记 = 唯一可删段（tool 消息 / 被标记的 text part / 被标记的字符串
++    user 消息）；
 +  - strip_positions（carried 标记集合）→ 物化时剥离；整消息全删时保留
 +    空壳占位（手术保留壳语义的物化对偶）；
-+  - 未剥离的标记块 → segments（消息内偏移 + 文档序 + occurrence 内部
++  - 未剥离的标记段 → segments（消息内偏移 + 文档序 + occurrence 内部
 +    消歧），供 flow 按文档序在渲染文本中定位手术 span。
-+
-+退役（相对旧契约）：text_id 寻址、cache_labels 合并、occurrence-label
-+对外契约——寻址完全由块上标记自含（occurrence 仅保留为内部消歧机器，
-+不进 wire format）。
 +
 +结构坐标（账本/本地记录的键）：pos = "<raw_msg_idx>"（消息级）或
 +"<raw_msg_idx>.<part_idx>"（块级），相对客户端原始请求消息列表——
 +append-only 全量重发下跨轮、跨实例稳定。
++
++内部渲染细节（非输入契约）：tools 烘焙沿用历史 schema 形状转换
++（normalize_tools），保证烘焙字节与生产轨迹逐字一致。
 +"""
 +
 +import json
 +
 +
-+# ---------------- 序列化（与旧版逐字一致——渲染机器不动）----------------
-+def _serialize_tool_result(b):
-+    c = b.get("content")
++# ---------------- 序列化（渲染机器——与契约 v1 逐字一致，一个字节都不许动）----------------
++def _serialize_content(c):
++    """OpenAI 消息 content（tool 结果 / 文本）→ 纯文本。
++
++    str 直取；块数组取 text part 拼接；None → ""；其他（结构化对象）
++    JSON 序列化（ensure_ascii=False 保留原字符——字节确定性）。
++    """
++    if c is None:
++        return ""
 +    if isinstance(c, str):
 +        return c
 +    if isinstance(c, list):
 +        return "".join(x.get("text", "") for x in c
-+                       if x.get("type") == "text")
++                       if isinstance(x, dict) and x.get("type") == "text")
 +    return json.dumps(c, ensure_ascii=False)
 +
 +
-+def _serialize_assistant(msg_or_blocks):
-+    """assistant 消息/响应内容 → 录制回复文本（hermes 风格 tool_call）。"""
-+    blocks = (msg_or_blocks.get("content")
-+              if isinstance(msg_or_blocks, dict) else msg_or_blocks) or []
-+    if isinstance(blocks, str):
-+        return blocks
-+    parts = []
-+    for b in blocks:
-+        t = b.get("type")
-+        if t == "text":
-+            parts.append(b.get("text", ""))
-+        elif t == "tool_use":
-+            raw = b.get("input")
-+            try:
-+                args = json.loads(raw) if isinstance(raw, str) else raw
-+            except Exception:
-+                args = raw
-+            call = {"name": b.get("name"), "arguments": args}
-+            parts.append(f"<tool_call>\n"
-+                         f"{json.dumps(call, ensure_ascii=False)}\n"
-+                         f"</tool_call>")
-+        # thinking 块：网关未回传给下一轮，跳过（与生产一致）
++def _tc_input(raw):
++    """tool_calls[].function.arguments → 解析值（容错：解析失败保留原值）。"""
++    if isinstance(raw, str):
++        try:
++            return json.loads(raw)
++        except Exception:
++            return raw
++    return raw
++
++
++def _serialize_assistant(m):
++    """OpenAI assistant 消息（content: str|None + tool_calls）→ 录制回复
++    文本（hermes 风格 tool_call）。输出与契约 v1 的内部块形态路径逐字一致。"""
++    c = m.get("content")
++    if isinstance(c, str):
++        parts = [c] if c else []
++    elif isinstance(c, list):
++        parts = [b.get("text", "") for b in c
++                 if isinstance(b, dict) and b.get("type") == "text"]
++    else:
++        parts = []
++    for tc in m.get("tool_calls") or []:
++        if not isinstance(tc, dict) or not tc.get("id"):
++            raise ValueError("tool_calls entry missing id")
++        fn = tc.get("function") or {}
++        call = {"name": fn.get("name"), "arguments": _tc_input(fn.get("arguments"))}
++        parts.append(f"<tool_call>\n"
++                     f"{json.dumps(call, ensure_ascii=False)}\n"
++                     f"</tool_call>")
 +    return "\n".join(p for p in parts if p)
 +
 +
@@ -1091,15 +1043,36 @@ index 0000000..e5fe074
 +    return "# Tools (JSON schemas)\n" + json.dumps(tools, ensure_ascii=False)
 +
 +
++def normalize_tools(tools):
++    """OpenAI function schema → 内部烘焙形态（渲染步骤，非输入契约；烘焙
++    文本与生产轨迹逐字一致——契约 v2 起它只是渲染机器的一部分）。"""
++    out = []
++    for t in tools or []:
++        if (isinstance(t, dict) and t.get("type") == "function"
++                and isinstance(t.get("function"), dict)):
++            fn = t["function"]
++            out.append({"name": fn.get("name"),
++                        "description": fn.get("description", ""),
++                        "input_schema": fn.get("parameters", {})})
++        else:
++            out.append(t)
++    return out
++
++
 +# ---------------- 在位标记扫描（raw 消息层）----------------
 +def _mark_value(m):
-+    """读取 cache_control 值；非 "delete" → ValueError（显式 400）。"""
++    """读取 cache_control 值；非法形态 → ValueError（显式 400）。
++
++    契约 v2：值 MUST 为对象 {"type": "delete"}——type 字段必须等于
++    "delete"，额外键忽略（控制对象可携带元数据）；其余一切取值（含
++    契约 v1 的裸常量 "delete"）显式拒绝。
++    """
 +    v = m.get("cache_control")
 +    if v is None:
 +        return None
-+    if v != "delete":
++    if not isinstance(v, dict) or v.get("type") != "delete":
 +        raise ValueError(
-+            'cache_control must be the bare constant "delete" '
++            'cache_control must be the object {"type": "delete"} '
 +            f"(got {v!r}); set it once and carry it forever")
 +    return v
 +
@@ -1108,16 +1081,12 @@ index 0000000..e5fe074
 +    """扫描原始消息，返回 {pos_key: True}。
 +
 +    pos_key = "<msg_idx>"（消息级）或 "<msg_idx>.<part_idx>"（块级）。
-+    text_id（退役字段）与非法挂法 → ValueError（flow 转 400）。
++    非法挂法 / 非法值 → ValueError（flow 转 400）。
 +    """
 +    out = {}
 +    for i, m in enumerate(messages or []):
 +        if not isinstance(m, dict):
 +            continue
-+        if m.get("text_id") is not None:
-+            raise ValueError(
-+                "text_id is retired; mark deletable content with "
-+                'cache_control: "delete" instead')
 +        role = m.get("role")
 +        if _mark_value(m) is not None:
 +            if role == "tool":
@@ -1131,9 +1100,9 @@ index 0000000..e5fe074
 +                out[str(i)] = True
 +                continue
 +            raise ValueError(
-+                'cache_control "delete" is only supported on tool messages,'
-+                f" user messages (string content) and user text parts "
-+                f"(got role {role!r})")
++                'cache_control {"type": "delete"} is only supported on tool '
++                "messages, user messages (string content) and user text "
++                f"parts (got role {role!r})")
 +        c = m.get("content")
 +        if isinstance(c, list):
 +            for j, b in enumerate(c):
@@ -1162,21 +1131,6 @@ index 0000000..e5fe074
 +    return False
 +
 +
-+def has_retired_text_id(messages):
-+    """消息是否携带退役的 text_id（分流到托管路径以显式 400）。"""
-+    for m in messages or []:
-+        if not isinstance(m, dict):
-+            continue
-+        if m.get("text_id") is not None:
-+            return True
-+        c = m.get("content")
-+        if isinstance(c, list):
-+            for b in c:
-+                if isinstance(b, dict) and b.get("text_id") is not None:
-+                    return True
-+    return False
-+
-+
 +# ---------------- 托管形态判别 ----------------
 +def is_managed(messages):
 +    """托管管线判别：content 块数组 / role:"tool" / assistant.tool_calls /
@@ -1192,190 +1146,14 @@ index 0000000..e5fe074
 +    return False
 +
 +
-+def _check_blocks(m):
-+    """未知块类型明确报错（vision 等非文本块静默丢弃是不可接受的）。"""
-+    role = m.get("role")
-+    known = (("text", "tool_use", "thinking") if role == "assistant"
-+             else ("text", "tool_result"))
-+    for b in m.get("content") or []:
-+        if isinstance(b, dict) and b.get("type") not in known:
-+            raise ValueError(
-+                f"unsupported block type {b.get('type')!r} in {role} "
-+                "message (managed path is text/tool_result/tool_use only)")
-+
-+
-+# ---------------- OpenAI 原生形态归一化 ----------------
-+def is_openai_native(messages):
-+    """OpenAI 原生托管信号：role:"tool" / assistant.tool_calls /
-+    消息级或块级 cache_control → 归一化重建（内部块形态）。"""
-+    for m in messages or []:
-+        if not isinstance(m, dict):
-+            continue
-+        if (m.get("role") == "tool" or m.get("tool_calls")
-+                or m.get("cache_control") is not None):
-+            return True
-+        c = m.get("content")
-+        if isinstance(c, list) and any(
-+                isinstance(b, dict) and b.get("cache_control") is not None
-+                for b in c):
-+            return True
-+    return False
-+
-+
-+def _tc_input(raw):
-+    """tool_calls[].function.arguments → 解析值（容错：解析失败保留原值）。"""
-+    if isinstance(raw, str):
-+        try:
-+            return json.loads(raw)
-+        except Exception:
-+            return raw
-+    return raw
-+
-+
-+def normalize_tools(tools):
-+    """OpenAI function schema → Claude 形态（烘焙文本与生产轨迹逐字一致）。"""
-+    out = []
-+    for t in tools or []:
-+        if (isinstance(t, dict) and t.get("type") == "function"
-+                and isinstance(t.get("function"), dict)):
-+            fn = t["function"]
-+            out.append({"name": fn.get("name"),
-+                        "description": fn.get("description", ""),
-+                        "input_schema": fn.get("parameters", {})})
-+        else:
-+            out.append(t)
-+    return out
-+
-+
-+def normalize_openai(messages):
-+    """OpenAI 原生消息 → 内部块形态（标记随行，位置 = 原始消息下标）。
-+
-+    映射规则（渲染与旧版逐字一致；标记只改变"可删段注册"，不改变字节）：
-+      - assistant.tool_calls → tool_use 块（id=call id，content 文本前置）；
-+      - role:"tool" → tool_result 块（tool_use_id=tool_call_id；消息携带
-+        cache_control → 块带 _mark="<msg_idx>"）；连续 tool 消息合并进其
-+        后最近的 user 消息（块序 tool_result 在前）；
-+      - cache_control（块级 parts / 消息级简写）→ 合成 tool_result 块
-+        （_mark=位置键）——结构寻址、序列化、壳保留语义全部继承
-+        tool_result（零新增渲染机器）；
-+    非信号消息（纯字符串 / 无标记块数组）原样通过（幂等）。
-+    """
-+    if not is_openai_native(messages):
-+        return messages
-+    out = []
-+    pending = []      # 连续 role:"tool" → 合并进后续 user 消息
-+
-+    def _tool_blocks():
-+        blocks = []
-+        for t in pending:
-+            b = {"type": "tool_result",
-+                 "tool_use_id": t.get("tool_call_id"),
-+                 "content": t.get("content") or ""}
-+            if t.get("cache_control") is not None:
-+                b["_mark"] = t["_mark_pos"]
-+            blocks.append(b)
-+        return blocks
-+
-+    for mi, m in enumerate(messages or []):
-+        if not isinstance(m, dict):
-+            continue
-+        role = m.get("role")
-+        if role == "tool":
-+            if not m.get("tool_call_id"):
-+                raise ValueError("role:tool message missing tool_call_id")
-+            t = dict(m)
-+            if t.get("cache_control") is not None:
-+                t["_mark_pos"] = str(mi)
-+            pending.append(t)
-+            continue
-+        if role == "assistant" and m.get("tool_calls"):
-+            blocks = []
-+            c = m.get("content")
-+            if isinstance(c, str) and c:
-+                blocks.append({"type": "text", "text": c})
-+            elif isinstance(c, list):
-+                blocks += [{"type": "text", "text": b.get("text", "")}
-+                           for b in c
-+                           if isinstance(b, dict)
-+                           and b.get("type") == "text"]
-+            for tc in m["tool_calls"]:
-+                if not isinstance(tc, dict) or not tc.get("id"):
-+                    raise ValueError("tool_calls entry missing id")
-+                fn = tc.get("function") or {}
-+                blocks.append({"type": "tool_use", "id": tc["id"],
-+                               "name": fn.get("name"),
-+                               "input": _tc_input(fn.get("arguments"))})
-+            if pending:      # 后继为 assistant：tool 消息独立成 user 消息
-+                out.append({"role": "user", "content": _tool_blocks()})
-+                pending = []
-+            out.append({"role": "assistant", "content": blocks})
-+            continue
-+        if role == "user":
-+            mark = _mark_value(m)
-+            c = m.get("content")
-+            if mark is not None:
-+                # 消息级简写（字符串 content）：整条消息为一个可删段
-+                if not isinstance(c, str):
-+                    raise ValueError(
-+                        "message-level cache_control requires string "
-+                        "content (mark individual parts for list content)")
-+                blocks = (_tool_blocks() if pending else []) + \
-+                    [{"type": "tool_result", "_mark": str(mi),
-+                      "tool_use_id": None, "content": c}]
-+                pending = []
-+                out.append({"role": "user", "content": blocks})
-+                continue
-+            has_mark_part = isinstance(c, list) and any(
-+                isinstance(b, dict) and b.get("cache_control") is not None
-+                for b in c)
-+            if has_mark_part:
-+                blocks = _tool_blocks() if pending else []
-+                pending = []
-+                for j, b in enumerate(c):
-+                    if not isinstance(b, dict) or b.get("type") != "text":
-+                        raise ValueError(
-+                            "unsupported content part in user message "
-+                            "(text only)")
-+                    if b.get("cache_control") is not None:
-+                        if b["cache_control"] != "delete":
-+                            raise ValueError(
-+                                'cache_control must be "delete"')
-+                        blocks.append({"type": "tool_result",
-+                                       "_mark": f"{mi}.{j}",
-+                                       "tool_use_id": None,
-+                                       "content": b.get("text", "")})
-+                    else:
-+                        blocks.append({"type": "text",
-+                                       "text": b.get("text", "")})
-+                out.append({"role": "user", "content": blocks})
-+                continue
-+            if pending:
-+                blocks = _tool_blocks()
-+                pending = []
-+                if isinstance(c, str):
-+                    blocks.append({"type": "text", "text": c})
-+                elif isinstance(c, list):
-+                    blocks += [b for b in c if isinstance(b, dict)]
-+                out.append({"role": "user", "content": blocks})
-+                continue
-+            out.append(m)
-+            continue
-+        if pending:          # system 等其他角色：先冲刷 tool 消息
-+            out.append({"role": "user", "content": _tool_blocks()})
-+            pending = []
-+        out.append(m)
-+    if pending:
-+        out.append({"role": "user", "content": _tool_blocks()})
-+    return out
-+
-+
 +# ---------------- 物化主入口 ----------------
 +def materialize(messages, tools=None, strip_positions=None):
-+    """结构化消息 → (序列化 messages, 标记段列表)。
++    """OpenAI 消息 → (序列化 messages, 标记段列表)。
 +
-+    messages：chat 协议形态（首条可为 system；user content 块数组或字符串；
-+    assistant 块数组或字符串）。
-+    tools：body.tools（JSON schemas）——烘焙进 system 消息文本。
++    messages：OpenAI Chat Completions 形态（首条可为 system；user content
++    为字符串或 text part 数组；assistant content 为字符串（可空）+ 可选
++    tool_calls；tool 消息带 tool_call_id）。
++    tools：body.tools（OpenAI function schemas）——烘焙进 system 消息文本。
 +    strip_positions：{pos_key}——carried 标记集合，物化时剥离
 +    （整消息全删保留空壳占位——与手术的保壳语义对偶）。
 +    返回 (out_messages, segments)；segments 按文档序：
@@ -1384,16 +1162,15 @@ index 0000000..e5fe074
 +       "text": 段文本（首尾空白对齐后）, "occurrence": 内部消歧序号}
 +    """
 +    strip = strip_positions or set()
-+    msgs = normalize_openai(
-+        [m for m in (messages or []) if isinstance(m, dict)])
 +    tools = normalize_tools(tools)
 +    out = []
 +    segments = []
++    msgs = list(messages or [])
 +
-+    # ---- system 消息 + tools 烘焙（与旧版逐字一致）----
++    # ---- system 消息 + tools 烘焙（与契约 v1 逐字一致）----
 +    rest = msgs
 +    sys_txt = None
-+    if msgs and msgs[0].get("role") == "system":
++    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
 +        c = msgs[0].get("content")
 +        sys_txt = c if isinstance(c, str) else \
 +            "\n".join(b.get("text", "") for b in c or []
@@ -1405,35 +1182,28 @@ index 0000000..e5fe074
 +    if sys_txt is not None:
 +        out.append({"role": "system", "content": sys_txt})
 +
-+    for m in rest:
-+        if m.get("role") == "assistant":
-+            out.append({"role": "assistant",
-+                        "content": _serialize_assistant(m)})
-+            continue
-+        c = m.get("content")
-+        if isinstance(c, str):
-+            out.append({"role": m.get("role") or "user", "content": c + "\n"})
-+            continue
-+        _check_blocks(m)
-+        segs, dropped_here = [], False     # [txt, pos, ref]
-+        for b in c or []:
-+            t = b.get("type")
-+            if t == "tool_result":
-+                pos = b.get("_mark")
-+                if pos is not None:
-+                    if pos in strip:
-+                        # carried 标记：物化剥离（消息壳保留——手术保壳
-+                        # 语义的对偶；不追加 \n，被删 span 含原尾随 \n）
-+                        dropped_here = True
-+                        continue
-+                    segs.append([_serialize_tool_result(b) + "\n", pos,
-+                                 b.get("tool_use_id") or pos])
++    # pending：连续 tool 消息 → 并入后继 user 侧消息（渲染序 tool 结果在前）
++    pending = []   # [(raw_msg_idx, tool_msg)]
++
++    def _tool_segs():
++        """pending 里的 tool 消息 → 段列表 + 是否发生过剥离（保壳判定）。"""
++        segs, dropped = [], False
++        for i, t in pending:
++            txt = _serialize_content(t.get("content")) + "\n"
++            if _mark_value(t) is not None:
++                pos = str(i)
++                if pos in strip:
++                    dropped = True
 +                    continue
-+                segs.append([_serialize_tool_result(b) + "\n", None, None])
-+            elif t == "text":
-+                segs.append([b.get("text", "") + "\n", None, None])
++                segs.append([txt, pos, t.get("tool_call_id") or pos])
++            else:
++                segs.append([txt, None, None])
++        return segs, dropped
++
++    def _emit_user(segs, dropped, role="user"):
++        """段列表 → 消息：首尾空白对齐 + 段注册 + 输出（或空壳）。"""
 +        # 首尾空白对齐渲染（chat template strip 整条消息 content 首尾空白——
-+        # 与旧版逐字一致，前缀对齐红线）
++        # 与契约 v1 逐字一致，前缀对齐红线）
 +        while segs and not segs[0][0].strip():
 +            segs.pop(0)
 +        if segs:
@@ -1450,15 +1220,94 @@ index 0000000..e5fe074
 +                                     "mi": len(out), "off": off,
 +                                     "text": txt})
 +                off += len(txt)
-+            out.append({"role": m.get("role") or "user",
++            out.append({"role": role,
 +                        "content": "".join(txt for txt, _, _ in segs)})
-+        elif dropped_here:
++        elif dropped:
 +            # 消息壳保留：手术只删段文本不删 <|im_start|>user…<|im_end|> 壳；
 +            # 跳过空消息会使序列分叉 → 命中崩到全重算（AMORTIZE 语义）
-+            out.append({"role": m.get("role") or "user", "content": ""})
++            out.append({"role": role, "content": ""})
++
++    for i, m in enumerate(rest, start=len(msgs) - len(rest)):
++        # ↑ pos 键 = **原始消息列表**下标（与 scan_marks 同坐标系）——
++        #   system 剥离后 enumerate 用 start 补回偏移
++        if not isinstance(m, dict):
++            continue
++        role = m.get("role")
++        if role == "tool":
++            if not m.get("tool_call_id"):
++                raise ValueError("role:tool message missing tool_call_id")
++            pending.append((i, m))
++            continue
++        if role == "assistant":
++            if pending:
++                segs, dropped = _tool_segs()
++                pending = []
++                _emit_user(segs, dropped)
++            out.append({"role": "assistant",
++                        "content": _serialize_assistant(m)})
++            continue
++        # ---- user / system（非首条）/ 其他角色 ----
++        mark = _mark_value(m)
++        c = m.get("content")
++        urole = role or "user"
++        if isinstance(c, list):
++            # parts 数组：一律走段机器（契约 v1 同款——无论有无 pending/标记）
++            if mark is not None:
++                raise ValueError(
++                    "message-level cache_control requires string "
++                    "content (mark individual parts for list content)")
++            segs, dropped = _tool_segs()
++            pending = []
++            for j, b in enumerate(c):
++                if not isinstance(b, dict) or b.get("type") != "text":
++                    raise ValueError(
++                        "unsupported content part in user message "
++                        "(text only)")
++                txt = b.get("text", "") + "\n"
++                if _mark_value(b) is not None:
++                    pos = f"{i}.{j}"
++                    if pos in strip:
++                        dropped = True
++                        continue
++                    segs.append([txt, pos, pos])
++                else:
++                    segs.append([txt, None, None])
++            _emit_user(segs, dropped, urole)
++            continue
++        if mark is not None:
++            # 消息级标记（字符串 content 简写）：整条消息为一个可删段
++            if not isinstance(c, str):
++                raise ValueError(
++                    "message-level cache_control requires string "
++                    "content (mark individual parts for list content)")
++            segs, dropped = _tool_segs()
++            pending = []
++            pos = str(i)
++            if pos in strip:
++                _emit_user(segs, True, urole)   # carried：剥离（保壳）
++            else:
++                segs.append([c + "\n", pos, pos])
++                _emit_user(segs, False, urole)
++            continue
++        if pending:
++            # 无标记字符串/空 content + 有 tool 待并：并入段机器
++            segs, dropped = _tool_segs()
++            pending = []
++            if isinstance(c, str):
++                segs.append([c + "\n", None, None])
++            _emit_user(segs, dropped, urole)
++            continue
++        if isinstance(c, str):
++            # 纯字符串快路径（契约 v1 逐字一致：无对齐，原文 + "\n"）
++            out.append({"role": urole, "content": c + "\n"})
++            continue
++        # content 为 None/其他且无 pending：消息不产出（契约 v1 同款）
++    if pending:
++        segs, dropped = _tool_segs()
++        _emit_user(segs, dropped)
 +
 +    # ---- occurrence 内部消歧：按全文实际出现序（文档序定位所需，
-+    #      不进 wire format；与旧版同口径）----
++    #      不进 wire format；与契约 v1 同口径）----
 +    SEP = "\x00"
 +    full = SEP.join(m.get("content") or "" for m in out)
 +    base, acc = [], 0
@@ -1553,13 +1402,176 @@ index 0000000..b9b872b
 +                    "deleted": sorted(v["deleted"])}
 +                for k, v in self._s.items()}
 diff --git a/vllm/entrypoints/openai/chat_completion/api_router.py b/vllm/entrypoints/openai/chat_completion/api_router.py
-index 6f3289e..6720e91 100644
+index 59f9b47..6720e91 100644
 --- a/vllm/entrypoints/openai/chat_completion/api_router.py
 +++ b/vllm/entrypoints/openai/chat_completion/api_router.py
-@@ -58,6 +58,34 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
-     if handler is None:
-         raise NotImplementedError("The model does not support Chat Completions API")
- 
+@@ -1,106 +1,134 @@
+-# SPDX-License-Identifier: Apache-2.0
+-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-
+-
+-from http import HTTPStatus
+-
+-from fastapi import APIRouter, Depends, FastAPI, Request
+-from fastapi.responses import JSONResponse, StreamingResponse
+-
+-from vllm.entrypoints.openai.chat_completion.batch_serving import OpenAIServingChatBatch
+-from vllm.entrypoints.openai.chat_completion.protocol import (
+-    BatchChatCompletionRequest,
+-    ChatCompletionRequest,
+-    ChatCompletionResponse,
+-)
+-from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+-from vllm.entrypoints.openai.engine.protocol import ErrorResponse
+-from vllm.entrypoints.serve.utils.api_utils import (
+-    load_aware_call,
+-    validate_json_request,
+-    with_cancellation,
+-)
+-from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
+-from vllm.logger import init_logger
+-
+-logger = init_logger(__name__)
+-
+-router = APIRouter()
+-ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL = "endpoint-load-metrics-format"
+-
+-
+-def chat(request: Request) -> OpenAIServingChat | None:
+-    return request.app.state.openai_serving_chat
+-
+-
+-def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
+-    return request.app.state.openai_serving_chat_batch
+-
+-
+-@router.post(
+-    "/v1/chat/completions",
+-    dependencies=[Depends(validate_json_request)],
+-    responses={
+-        HTTPStatus.OK.value: {"content": {"text/event-stream": {}}},
+-        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
+-        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
+-        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+-        HTTPStatus.NOT_IMPLEMENTED.value: {"model": ErrorResponse},
+-    },
+-)
+-@with_cancellation
+-@load_aware_call
+-async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
+-    metrics_header_format = raw_request.headers.get(
+-        ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, ""
+-    )
+-    handler = chat(raw_request)
+-    if handler is None:
+-        raise NotImplementedError("The model does not support Chat Completions API")
+-
+-    generator = await handler.create_chat_completion(request, raw_request)
+-
+-    if isinstance(generator, ErrorResponse):
+-        return JSONResponse(
+-            content=generator.model_dump(), status_code=generator.error.code
+-        )
+-
+-    elif isinstance(generator, ChatCompletionResponse):
+-        return JSONResponse(
+-            content=generator.model_dump(),
+-            headers=metrics_header(metrics_header_format),
+-        )
+-
+-    return StreamingResponse(content=generator, media_type="text/event-stream")
+-
+-
+-@router.post(
+-    "/v1/chat/completions/batch",
+-    dependencies=[Depends(validate_json_request)],
+-    responses={
+-        HTTPStatus.OK.value: {},
+-        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
+-        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
+-        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+-        HTTPStatus.NOT_IMPLEMENTED.value: {"model": ErrorResponse},
+-    },
+-)
+-@with_cancellation
+-@load_aware_call
+-async def create_batch_chat_completion(
+-    request: BatchChatCompletionRequest, raw_request: Request
+-):
+-    handler = batch_chat(raw_request)
+-    if handler is None:
+-        raise NotImplementedError("The model does not support Chat Completions API")
+-
+-    result = await handler.create_batch_chat_completion(request, raw_request)
+-
+-    if isinstance(result, ErrorResponse):
+-        return JSONResponse(content=result.model_dump(), status_code=result.error.code)
+-
+-    return JSONResponse(content=result.model_dump())
+-
+-
+-def attach_router(app: FastAPI):
+-    app.include_router(router)
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++
++from http import HTTPStatus
++
++from fastapi import APIRouter, Depends, FastAPI, Request
++from fastapi.responses import JSONResponse, StreamingResponse
++
++from vllm.entrypoints.openai.chat_completion.batch_serving import OpenAIServingChatBatch
++from vllm.entrypoints.openai.chat_completion.protocol import (
++    BatchChatCompletionRequest,
++    ChatCompletionRequest,
++    ChatCompletionResponse,
++)
++from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
++from vllm.entrypoints.openai.engine.protocol import ErrorResponse
++from vllm.entrypoints.serve.utils.api_utils import (
++    load_aware_call,
++    validate_json_request,
++    with_cancellation,
++)
++from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++router = APIRouter()
++ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL = "endpoint-load-metrics-format"
++
++
++def chat(request: Request) -> OpenAIServingChat | None:
++    return request.app.state.openai_serving_chat
++
++
++def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
++    return request.app.state.openai_serving_chat_batch
++
++
++@router.post(
++    "/v1/chat/completions",
++    dependencies=[Depends(validate_json_request)],
++    responses={
++        HTTPStatus.OK.value: {"content": {"text/event-stream": {}}},
++        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
++        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
++        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
++        HTTPStatus.NOT_IMPLEMENTED.value: {"model": ErrorResponse},
++    },
++)
++@with_cancellation
++@load_aware_call
++async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
++    metrics_header_format = raw_request.headers.get(
++        ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, ""
++    )
++    handler = chat(raw_request)
++    if handler is None:
++        raise NotImplementedError("The model does not support Chat Completions API")
++
 +    # ---- Cache Edit 扩展字段分流（cache-edit-invasive）----
 +    # 带扩展字段的请求走 cache_edit 流程（渲染/打标/内联删除/手术回执），
 +    # 其余请求 100% 原生路径。返回值三态与 flow 契约对齐：
@@ -1588,31 +1600,68 @@ index 6f3289e..6720e91 100644
 +                                    "code", 500))
 +        return JSONResponse(content={"error": repr(result)}, status_code=500)
 +
-     generator = await handler.create_chat_completion(request, raw_request)
- 
-     if isinstance(generator, ErrorResponse):
++    generator = await handler.create_chat_completion(request, raw_request)
++
++    if isinstance(generator, ErrorResponse):
++        return JSONResponse(
++            content=generator.model_dump(), status_code=generator.error.code
++        )
++
++    elif isinstance(generator, ChatCompletionResponse):
++        return JSONResponse(
++            content=generator.model_dump(),
++            headers=metrics_header(metrics_header_format),
++        )
++
++    return StreamingResponse(content=generator, media_type="text/event-stream")
++
++
++@router.post(
++    "/v1/chat/completions/batch",
++    dependencies=[Depends(validate_json_request)],
++    responses={
++        HTTPStatus.OK.value: {},
++        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
++        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
++        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
++        HTTPStatus.NOT_IMPLEMENTED.value: {"model": ErrorResponse},
++    },
++)
++@with_cancellation
++@load_aware_call
++async def create_batch_chat_completion(
++    request: BatchChatCompletionRequest, raw_request: Request
++):
++    handler = batch_chat(raw_request)
++    if handler is None:
++        raise NotImplementedError("The model does not support Chat Completions API")
++
++    result = await handler.create_batch_chat_completion(request, raw_request)
++
++    if isinstance(result, ErrorResponse):
++        return JSONResponse(content=result.model_dump(), status_code=result.error.code)
++
++    return JSONResponse(content=result.model_dump())
++
++
++def attach_router(app: FastAPI):
++    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
-index cce5115..fc4f923 100644
+index cce5115..5e58cd3 100644
 --- a/vllm/entrypoints/openai/chat_completion/protocol.py
 +++ b/vllm/entrypoints/openai/chat_completion/protocol.py
-@@ -271,6 +271,22 @@ class ChatCompletionRequest(OpenAIBaseModel):
+@@ -271,6 +271,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
      bad_words: list[str] = Field(default_factory=list)
      # --8<-- [end:chat-completion-sampling-params]
  
 +    # --8<-- [start:cache-edit-params]
-+    # Cache Edit 扩展字段（multi-instance-cache-edit 契约）。无这些字段
-+    # 的请求 100% 原生路径。协议与语义见 vllm/entrypoints/openai/cache_edit/。
-+    # 删除指令 = 消息上的在位标记 cache_control: "delete"（裸常量、设一次、
-+    # 永久携带）——不再经由下列任何顶层字段。
-+    # 下列字段均已【退役】：字段声明保留仅为了显式拒绝（非默认值 → 400
-+    # 附迁移指引），不得静默忽略。
-+    cache_labels: list[dict] | None = None          # deprecated：接受并忽略（告警）
-+    cache_edits: list[dict] | None = None           # retired：非 None → 400
-+    session_id: str | None = None                   # 保留（会话标识，低优先级）
-+    cache_edit_id: str | None = None                # 保留（会话标识，优先）
-+    window_blocks: int | None = 0                   # retired：非 0 → 400
-+    tombstone: bool | None = False                  # retired：非 False → 400
-+    defer: bool | None = None                       # retired：非 None → 400
++    # Cache Edit 扩展字段（契约 v2：purge-legacy-contract）。无此字段的请求
++    # 100% 原生路径。删除指令 = 消息上的在位标记
++    # cache_control: {"type": "delete"}（对象形态、设一次、永久携带）。
++    # 历史扩展字段（cache_labels/cache_edits/cache_edit_id/window_blocks/
++    # tombstone/defer）已整体退役：不再声明、不再识别，携带旧字段不构成
++    # 托管路径信号（干净切换——按上游未知字段行为处理：验证通过、语义忽略）。
++    session_id: str | None = None                   # 唯一扩展字段（会话标识）
 +    # --8<-- [end:cache-edit-params]
 +
      # --8<-- [start:chat-completion-extra-params]
@@ -1620,14 +1669,16 @@ index cce5115..fc4f923 100644
          default=False,
 diff --git a/vllm/v1/core/kv_cache_editor.py b/vllm/v1/core/kv_cache_editor.py
 new file mode 100755
-index 0000000..e402f88
+index 0000000..e212f60
 --- /dev/null
 +++ b/vllm/v1/core/kv_cache_editor.py
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,370 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""In-place prefix-cache surgery for hybrid models (cache edit).
 +
-+对一个已完成（KV 已入前缀缓存）的会话执行 AMORTIZE 删除：
++对一个已完成（KV 已入前缀缓存）的会话执行 AMORTIZE 删除（纯删除语义，
++契约 v2：purge-legacy-contract 已移除 marker 墓碑 / skip_blocks W 窗口 /
++洞块补洞机器——现行协议只有 delete_spans 多段纯删除）：
 +  1. 复算原链 / 压缩链的块哈希（复用引擎的 request_block_hasher 闭包）
 +  2. full-attn 组：为压缩链的每个"可整块溯源"的块分配新物理块，
 +     构造行级拷贝计划（接缝块拆 前缀行/后缀行，后缀行 R(-Δ) 旋转）
@@ -1660,41 +1711,38 @@ index 0000000..e402f88
 +from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 +
 +
-+def _compact_map(orig_len, edits):
-+    """非重叠 edits [(A, B, marker_ids)] → (src_of[p], delta_of[p])，p ∈ 替换流 C'。
++def _compact_map(orig_len, spans):
++    """非重叠 spans [(A, B)] → (src_of[p], delta_of[p])，p ∈ 压缩流 C'。
 +
-+    marker_ids 为空/None 即纯删除（与旧实现逐位一致）。src_of[p] = C'
-+    第 p 个 token 在原流的位置（marker 位置 = None）；delta_of[p] = 该行
-+    需旋转的净平移量 = 源位置前的累计删除 − 累计插入（前缀行 0，marker
-+    行 0 且永不注入）。旋转闭包 R(−(Δ−L)) 与多 span 复合同理（数学
-+    文档 §1 推论：群元素乘法可交换，插入只改变每行的净平移量）。
++    src_of[p] = C' 第 p 个 token 在原流的位置；delta_of[p] = 该行需旋转
++    的净平移量 = 源位置前的累计删除（前缀行 0）。旋转闭包 R(−Δ) 与多
++    span 复合可加（数学文档 §1 推论：2D 旋转群交换，Δ 逐行累加）。
++    （契约 v1 的 marker 插入维度已随墓碑机器移除——纯删除下与旧实现
++    逐位一致。）
 +    """
-+    edits = sorted((a, b, tuple(m or ())) for a, b, m in edits)
++    spans = sorted(spans)
 +    src_of, delta_of = [], []
-+    i, cumdel, cumins = 0, 0, 0
-+    for A, B, marker in edits:
++    i, cumdel = 0, 0
++    for A, B in spans:
 +        while i < A:                      # 保留区 [i, A)：源行 + 净平移
 +            src_of.append(i)
-+            delta_of.append(cumdel - cumins)
++            delta_of.append(cumdel)
 +            i += 1
-+        cumdel += B - i                   # [A, B) 全部删除
++        cumdel += B - A                   # [A, B) 全部删除
 +        i = B
-+        src_of.extend([None] * len(marker))   # marker 行：无源、不旋转
-+        delta_of.extend([0] * len(marker))
-+        cumins += len(marker)
 +    while i < orig_len:
 +        src_of.append(i)
-+        delta_of.append(cumdel - cumins)
++        delta_of.append(cumdel)
 +        i += 1
 +    return src_of, delta_of
 +
 +
-+def _build_compact(orig_ids, edits):
-+    """edits [(A, B, marker_ids)] → 替换流 C'（与 _compact_map 的游走一致）。"""
++def _build_compact(orig_ids, spans):
++    """spans [(A, B)] → 压缩流 C'（与 _compact_map 的游走一致）。"""
++    spans = sorted(spans)
 +    out, pos = [], 0
-+    for A, B, marker in edits:
++    for A, B in spans:
 +        out.extend(orig_ids[pos:A])
-+        out.extend(marker or ())
 +        pos = B
 +    out.extend(orig_ids[pos:])
 +    return out
@@ -1742,48 +1790,28 @@ index 0000000..e402f88
 +        return blk[0] if blk else None
 +
 +    # ---------------- 手术 ----------------
-+    def delete_span(self, orig_ids, A, B, skip_blocks=0, marker_ids=None):
-+        """删除 orig_ids[A:B]（单段）；marker_ids 非空时原位替换为墓碑
-+        标记 token（替换语义，净平移旋转）。返回回执。兼容入口。"""
-+        return self._do_surgery(orig_ids, [(A, B)], skip_blocks,
-+                                [marker_ids] if marker_ids is not None
-+                                else None)
++    def delete_spans(self, orig_ids, spans):
++        """一次手术删除多个不重叠 span（[(A,B),...]）。
 +
-+    def delete_spans(self, orig_ids, spans, skip_blocks=0, markers=None):
-+        """一次手术删除多个不重叠 span（[(A,B),...]），接缝注入数收窄为 1。
-+        markers 与 spans 一一对应（None = 该段纯删除）。
-+
-+        旋转按每行净平移 R(−(Δ−L)) 分解（前缀行 0 恒等，marker 行不注入），
-+        与逐段手术数学等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))；插入只改净平移量）。
-+        返回回执（含 compact_ids + spans + hole_blocks）。
++        旋转按每行净平移 R(−Δ) 分解（前缀行 0 恒等），与逐段手术数学
++        等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))）。
++        返回回执（含 compact_ids + spans）。
 +        """
-+        return self._do_surgery(
-+            orig_ids, [tuple(s) for s in spans], skip_blocks, markers)
++        return self._do_surgery(orig_ids, [tuple(s) for s in spans])
 +
-+    def _do_surgery(self, orig_ids, spans, skip_blocks=0, markers=None):
-+        """核心手术：删除/替换 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
++    def _do_surgery(self, orig_ids, spans):
++        """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
 +
-+        orig_ids 须已完整入前缀缓存。skip_blocks=k（W 窗口旋钮）：跳过注入
-+        接缝后的前 k 个块（后续请求自然重算）；k=0 纯 AMORTIZE。
-+        markers：每段的墓碑 token 序列（None=纯删除）。含 marker 的块为
-+        **洞块**（新内容无源可拷）——跳过注入，回执 hole_blocks 交由
-+        API 侧 mini-prefill 精确重算（复用 W 窗口机制）。
++        orig_ids 须已完整入前缀缓存。
 +        """
 +        bs = self.bs
 +        spans = sorted(spans)
 +        for A, B in spans:
 +            assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
-+        markers = list(markers) if markers else [None] * len(spans)
-+        if len(markers) != len(spans):
-+            raise ValueError("markers/spans length mismatch")
-+        edits = []
-+        for (A, B), m in sorted(zip(spans, markers), key=lambda p: p[0]):
-+            edits.append((A, B, [int(x) for x in m] if m else []))
-+        src_of, delta_of = _compact_map(len(orig_ids), edits)
-+        C = _build_compact(orig_ids, edits)
++        src_of, delta_of = _compact_map(len(orig_ids), spans)
++        C = _build_compact(orig_ids, spans)
 +        assert len(C) == len(src_of)
-+        deleted_tokens = sum(B - A for A, B, _ in edits)
-+        marker_tokens = sum(len(mk) for _, _, mk in edits)
++        deleted_tokens = sum(B - A for A, B in spans)
 +        h_orig = self.chain_hashes(orig_ids)
 +        h_C = self.chain_hashes(C)
 +        F_orig, F_C = len(h_orig), len(h_C)
@@ -1791,13 +1819,6 @@ index 0000000..e402f88
 +        def _blk_cached(j):
 +            return self.bp.cached_block_hash_to_block.get_one_block(
 +                self._mkkey(h_C[j], self.fa_group_id)) is not None
-+
-+        # 洞块：块内含 marker token（新内容）→ 不可行级注入，需 mini-prefill
-+        hole_js = set()
-+        for j in range(F_C):
-+            lo, hi = j * bs, min((j + 1) * bs, len(C))
-+            if any(src_of[p] is None for p in range(lo, hi)):
-+                hole_js.add(j)
 +
 +        # 源块定位（full-attn 组）：止于连续可用前缀。缺失的块（录制回复
 +        # 尾区未入缓存 / LRU 逐出）不硬性报错——手术注入深度自动受限
@@ -1819,12 +1840,10 @@ index 0000000..e402f88
 +        # 缺失块，既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
 +        copies, reg, new_blocks = [], [], []
 +        injected_j = []
-+        start_j = edits[0][0] // bs
-+        for j in range(start_j + skip_blocks, F_C):
++        start_j = spans[0][0] // bs
++        for j in range(start_j, F_C):
 +            if _blk_cached(j):
-+                continue  # 已缓存 → 复用（含幂等墓碑的洞块），无需注入
-+            if j in hole_js:
-+                continue  # 洞块 → 跳过注入，继续评估更深块（mini-prefill 重算）
++                continue  # 已缓存 → 复用（幂等重复删除），无需注入
 +            src_abs, dst_rows, deltas = [], [], []
 +            ok = True
 +            for p in range(j * bs, (j + 1) * bs):
@@ -1847,23 +1866,16 @@ index 0000000..e402f88
 +                        (j + 1) * bs))
 +            injected_j.append(j)
 +
-+        # 待补洞块（未缓存的洞；W 窗口内的洞由 W mini-prefill 顺带覆盖）
-+        pending_holes = sorted(
-+            j for j in hole_js
-+            if j >= start_j + skip_blocks and not _blk_cached(j))
-+
 +        # ---- mamba 状态注入（残影：复用最深可用快照）----
 +        # hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一请求
 +        # 零命中。已缓存快照复用，这里只注入缺失的。
 +        if injected_j:
-+            j_deep = max(injected_j)      # C' 侧最深注入块（必非洞块）
-+        elif skip_blocks == 0 and F_C > 0:
-+            # 纯前缀兜底：C' 链最深整块；墓碑场景避开洞块（洞块将由
-+            # mini-prefill 的请求结束注册自行落快照，预注册会同键冲突）
-+            j_deep = next((j for j in range(F_C - 1, -1, -1)
-+                           if j not in hole_js), None)
++            j_deep = max(injected_j)      # C' 侧最深注入块
++        elif F_C > 0:
++            # 纯前缀兜底：C' 链最深整块
++            j_deep = F_C - 1
 +        else:
-+            j_deep = None                 # W 窗口：mini-prefill 重算并自行注册
++            j_deep = None
 +        mamba_specs = []
 +        if j_deep is not None:
 +            for gid, layer_idxs in self.mamba_groups:
@@ -1898,16 +1910,13 @@ index 0000000..e402f88
 +                "compact_len": len(C),
 +                "src_blocks_available": avail,
 +                "blocks_injected": 0,
-+                "blocks_skipped": skip_blocks,
 +                "mamba_groups_injected": 0,
 +                "verify": None,
 +                "compact_ids": C,
 +                "spans": spans,
-+                "already_cached": not pending_holes,
++                "already_cached": True,
 +                "compact_full_blocks": F_C,
 +                "cached_full_blocks": depth,
-+                "hole_blocks": pending_holes,
-+                "marker_tokens": marker_tokens,
 +            }
 +
 +        # ---- worker 张量手术（各 TP rank）----
@@ -1938,8 +1947,7 @@ index 0000000..e402f88
 +
 +        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
 +        # 手术只能从源链完整块取行，压缩链末块若需源链部分块区域则放弃注入
-+        # （深度 < F_C）。洞块尚未 mini-prefill 时深度止于首个洞块——
-+        # API 侧补洞后此值自然恢复（repair_tail 判定按补洞后口径）。
++        # （深度 < F_C）。
 +        depth = self._chain_depth(h_C, F_C)
 +
 +        return {
@@ -1948,15 +1956,12 @@ index 0000000..e402f88
 +            "compact_len": len(C),
 +            "src_blocks_available": avail,
 +            "blocks_injected": len(copies),
-+            "blocks_skipped": skip_blocks,
 +            "mamba_groups_injected": len(mamba_specs),
 +            "verify": verify,
 +            "compact_ids": C,
 +            "spans": spans,
 +            "compact_full_blocks": F_C,
 +            "cached_full_blocks": depth,
-+            "hole_blocks": pending_holes,
-+            "marker_tokens": marker_tokens,
 +        }
 +
 +    def _chain_depth(self, h_C, F_C):
@@ -2000,8 +2005,8 @@ index 0000000..e402f88
 +    def handle(self, msg: dict) -> dict:
 +        """API 侧 engine_client.cache_edit(payload) 的引擎侧实现。
 +
-+        ops：probe / delete_span / delete_spans / inspect / uncache /
-+        reset_cache（与插件时代 ZMQ 协议同构，多一层 status 包装）。
++        ops：probe / delete_spans / inspect / uncache / reset_cache
++        （契约 v2：delete_span 单段 op 已随纯删除收敛移除）。
 +        """
 +        op = msg.get("op")
 +        if op == "probe":
@@ -2014,20 +2019,9 @@ index 0000000..e402f88
 +            out["workers"] = [json.loads(r) for r in
 +                              (wr if isinstance(wr, list) else [wr])]
 +            return out
-+        if op == "delete_span":
-+            t0 = time.time()
-+            r = self.delete_span(msg["ids"], msg["A"], msg["B"],
-+                                 skip_blocks=int(msg.get("skip_blocks") or 0),
-+                                 marker_ids=msg.get("marker"))
-+            r.pop("verify", None)
-+            r["status"] = "ok"
-+            r["surgery_ms"] = round((time.time() - t0) * 1000, 1)
-+            return r
 +        if op == "delete_spans":
 +            t0 = time.time()
-+            r = self.delete_spans(msg["ids"], msg["spans"],
-+                                  skip_blocks=int(msg.get("skip_blocks") or 0),
-+                                  markers=msg.get("markers"))
++            r = self.delete_spans(msg["ids"], msg["spans"])
 +            r.pop("verify", None)
 +            r["status"] = "ok"
 +            r["surgery_ms"] = round((time.time() - t0) * 1000, 1)
@@ -2069,7 +2063,7 @@ index 61f0209..3f29f24 100644
          """Wait for all requests to be drained."""
          start_time = time.time()
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index f97f697..055ce1f 100644
+index f97f697..f6b7d7d 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -223,6 +223,10 @@ class EngineCore:
@@ -2095,8 +2089,8 @@ index f97f697..055ce1f 100644
 +    # vllm/v1/core/kv_cache_editor.py（api-optimize 插件移植）。
 +    # ------------------------------------------------------------------
 +    def cache_edit(self, payload: dict) -> dict:
-+        """Cache-edit op dispatch（probe/delete_span/delete_spans/
-+        inspect/uncache/reset_cache）。payload 为纯 dict（msgspec 直传）。"""
++        """Cache-edit op dispatch（probe/delete_spans/inspect/uncache/
++        reset_cache）。payload 为纯 dict（msgspec 直传）。"""
 +        editor = self._get_cache_editor()
 +        return editor.handle(payload)
 +
@@ -2117,7 +2111,7 @@ index f97f697..055ce1f 100644
          """Preprocess the request.
  
 diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
-index bcb441e..f182770 100644
+index bcb441e..fe4126c 100644
 --- a/vllm/v1/engine/core_client.py
 +++ b/vllm/v1/engine/core_client.py
 @@ -201,6 +201,19 @@ class EngineCoreClient(ABC):
@@ -2127,7 +2121,7 @@ index bcb441e..f182770 100644
 +    def cache_edit(self, payload: dict) -> dict:
 +        """Cache-edit surgery op（UTILITY 通道；见 EngineCore.cache_edit）。
 +
-+        payload: {"op": "probe"|"delete_span"|"delete_spans"|"inspect"|
++        payload: {"op": "probe"|"delete_spans"|"inspect"|
 +                       "uncache"|"reset_cache", ...}——协议见
 +        vllm/v1/core/kv_cache_editor.py。
 +        """

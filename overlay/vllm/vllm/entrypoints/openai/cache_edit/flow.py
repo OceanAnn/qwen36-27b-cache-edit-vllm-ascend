@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cache Edit —— chat 托管流程（multi-instance-cache-edit 契约）。
+"""Cache Edit —— chat 托管流程（契约 v2：purge-legacy-contract）。
 
 每请求管线（先答后删 + 三态分类 + 追平）：
 
-    1. 契约校验（退役字段 400 / 标记扫描——非法值 400）
+    1. 契约校验（标记扫描——非法值/挂法 400）
     2. 三态分类（本地记录 → carried-local；候选 → 查共享账本一次 →
        carried-locally-missing / fresh；账本不可达 → 候选当 fresh 降级）
     3. 追平（prefill 前）：本地态物化 → 逐 token 前缀比对守卫 →
@@ -16,7 +16,8 @@
     8. 回执：cache_deleted_input_tokens 仅计本轮 fresh 删除
 
 命令通道：EngineCoreRequestType.UTILITY（引擎主循环串行，与调度器
-天然互斥）——引擎侧零改动，手术复用 delete_span/delete_spans 机器。
+天然互斥）——引擎侧零改动，手术复用 delete_spans 机器（纯删除语义，
+契约 v2 已移除 marker/skip_blocks 洞块补洞机器）。
 """
 
 import json
@@ -35,7 +36,6 @@ from . import API_ENABLED
 # ---------------- API 进程侧状态 ----------------
 _REGISTRY = SessionRegistry()   # 实例内内存态：链 + 本地记录（追平原料）
 _LEDGER = get_ledger()          # 共享删除账本（memory/http/redis）
-_BLOCK_SIZE = None
 _TOKENIZER = None
 
 
@@ -61,32 +61,6 @@ async def _rpc_async(eng, cmd, timeout=None):
     if timeout is not None:
         return await asyncio.wait_for(eng.cache_edit_async(cmd), timeout)
     return await eng.cache_edit_async(cmd)
-
-
-async def _get_bs(eng):
-    global _BLOCK_SIZE
-    if _BLOCK_SIZE is None:
-        r = await _rpc_async(eng, {"op": "probe"})
-        _BLOCK_SIZE = r.get("block_size", 1536)
-    return _BLOCK_SIZE
-
-
-async def _mini_prefill(eng, ids):
-    async for _ in eng.generate({"prompt_token_ids": list(ids)},
-                                SamplingParams(temperature=0, max_tokens=1),
-                                f"ce-mini-{uuid.uuid4().hex[:8]}"):
-        pass
-
-
-async def _fill_holes(eng, compact, hole_blocks):
-    """洞块精确重算：升序逐块，mini-prefill 终点 = 洞块边界。"""
-    if not compact or not hole_blocks:
-        return
-    bs = await _get_bs(eng)
-    for j in sorted(hole_blocks):
-        end = min((j + 1) * bs, len(compact))
-        if end > 0:
-            await _mini_prefill(eng, compact[:end])
 
 
 # ---------------- 标记段定位（文档序 + 内部 occurrence 消歧）----------------
@@ -163,21 +137,17 @@ def _err(code, msg):
 
 
 def is_cache_edit_request(request) -> bool:
-    """分流判据：cache_edit_id/session_id/cache_labels 字段存在，或消息
-    携带 cache_control 标记 / 退役 text_id，或携带任何退役顶层字段
-    （cache_edits/window_blocks/tombstone/defer——必须进托管路径显式
-    400，不得静默走原生；客户端误以为删除已生效是最危险状态）。
-    无任何扩展 → 100% 原生路径。"""
-    if any(getattr(request, f, None)
-           for f in ("cache_labels", "session_id", "cache_edit_id",
-                     "cache_edits", "window_blocks", "tombstone", "defer")):
+    """分流判据（契约 v2）：顶层 session_id 存在，或消息携带 cache_control
+    标记（任意取值——非法值也要分流进托管路径，在标记扫描处得到显式
+    400，不得静默走原生）。无任何扩展 → 100% 原生路径。"""
+    if request.session_id:
         return True
     try:
         msgs = [m if isinstance(m, dict) else dict(m)
                 for m in (request.messages or [])]
     except Exception:
         return False
-    return materialize.has_marks(msgs) or materialize.has_retired_text_id(msgs)
+    return materialize.has_marks(msgs)
 
 
 def _tools_to_dicts(tools):
@@ -239,11 +209,10 @@ async def _catchup(eng, tok, sid, request, messages, chain, local,
     spans = _locate_segments(segs_local, catchup, text_local, tok)
     span_list = sorted(spans[p] for p in catchup)
     rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(chain),
-                                 "spans": span_list, "skip_blocks": 0})
+                                 "spans": span_list})
     if rec.get("status") != "ok":
         raise RuntimeError(f"catchup surgery failed: {rec.get('error')}")
     compact = rec.get("compact_ids") or []
-    await _fill_holes(eng, compact, rec.get("hole_blocks"))
     _REGISTRY.record(sid, compact, set(local) | set(catchup))
     _log(f"catchup session={sid}: spans={sorted(catchup)} "
          f"chain {len(chain)} -> {len(compact)} tokens, "
@@ -265,16 +234,14 @@ async def _execute_fresh(eng, ids, fresh_spans, segments):
     span_list = sorted(fresh_spans.values())
     try:
         rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(ids),
-                                     "spans": span_list, "skip_blocks": 0})
+                                     "spans": span_list})
         if rec.get("status") != "ok":
             raise RuntimeError(f"surgery failed: {rec.get('error')}")
         compact = rec.get("compact_ids") or []
-        await _fill_holes(eng, compact, rec.get("hole_blocks"))
         deleted = [{"ref": refs.get(p, p),
                     "tokens": B - A,
                     "surgery_ms": rec.get("surgery_ms", 0.0),
-                    "blocks_injected": rec.get("blocks_injected", 0),
-                    "blocks_skipped": rec.get("blocks_skipped", 0)}
+                    "blocks_injected": rec.get("blocks_injected", 0)}
                    for p, (A, B) in sorted(fresh_spans.items())]
         return deleted, [], compact
     except Exception as e:
@@ -303,11 +270,8 @@ async def handle_chat(serving_chat, request, raw_request=None):
     if tok is None:
         return _err(500, "tokenizer unavailable (cache_edit init failed)")
 
-    sid = request.cache_edit_id or request.session_id or "default"
+    sid = request.session_id or "default"
     model = request.model or "default"
-    if request.cache_labels:
-        _log("cache_labels is deprecated and ignored (in-place "
-             "cache_control marks are the contract now)")
 
     messages = [m if isinstance(m, dict) else dict(m)
                 for m in (request.messages or [])]
@@ -318,14 +282,7 @@ async def handle_chat(serving_chat, request, raw_request=None):
     temperature = float(request.temperature
                         if request.temperature is not None else 0.0)
 
-    # ---- 1) 契约校验：退役字段显式拒绝；标记扫描（非法值/挂法 400）----
-    for f, hint in (
-            ("cache_edits", 'in-place marks: cache_control: "delete"'),
-            ("window_blocks", "not supported by the mark contract"),
-            ("tombstone", "summaries are ordinary client messages now"),
-            ("defer", "lazy deletion is retired; deletes are immediate")):
-        if getattr(request, f, None):
-            return _err(400, f"{f} is retired; use {hint}")
+    # ---- 1) 契约校验：标记扫描（非法值/挂法 400）----
     try:
         marks = materialize.scan_marks(messages)
     except ValueError as e:
