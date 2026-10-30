@@ -99,6 +99,20 @@ def chat(body, timeout=300):
             return e.code, {}
 
 
+def http(method, path, timeout=60):
+    """通用运维端点探活（GET/POST，非 chat）。"""
+    req = urllib.request.Request("http://localhost:8915" + path,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+
+
 def chat_stream(body, timeout=300):
     """SSE → (拼接文本, usage 尾帧, 尾帧 cache_marks)。"""
     body = dict(body)
@@ -162,6 +176,13 @@ st, r = chat({"model": MODEL,
               "messages": [{"role": "user", "content": "say hi"}],
               "max_tokens": 8, "temperature": 0})
 check("S0 200 + choices", st == 200 and r.get("choices"),
+      f"status={st} body={str(r)[:200]}")
+
+print("== S0b 运维端点探活（inspect：200 + 会话视图 + block_size）==")
+st, r = http("GET", "/v1/cache/inspect")
+check("S0b inspect 200 + sessions 视图", st == 200
+      and isinstance(r.get("sessions"), dict)
+      and r.get("block_size") == 1536,
       f"status={st} body={str(r)[:200]}")
 
 print("== S1 在位标记托管（无删除轮：注册链 + 回执口径）==")

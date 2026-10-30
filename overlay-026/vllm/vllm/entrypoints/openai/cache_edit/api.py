@@ -75,7 +75,9 @@ async def cache_inspect(request: Request):
             except Exception as e:
                 out["engine_cached_blocks"] = f"error:{e}"
         sessions[sid] = out
-    return {"block_size": flow._BLOCK_SIZE, "engine": core,
+    return {"block_size": (core.get("block_size")
+                           if isinstance(core, dict) else None),
+            "engine": core,
             "ledger": flow._LEDGER.describe(),
             "note": "instance-local view; the deletion truth is the shared "
                     "ledger (see /v1/cache/refs)",

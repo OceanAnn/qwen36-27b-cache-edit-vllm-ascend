@@ -1,6 +1,6 @@
 {
  "model": "qwen36-27b",
- "cache_edit_id": "manual-edit-demo-s",
+ "session_id": "manual-edit-demo-s",
  "messages": [
   {
    "role": "system",

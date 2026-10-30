@@ -3,7 +3,7 @@
 
 用法：python make_edit_bodies.py  → 在本目录 edit_bodies/ 下产出：
   t0_register.json   注册轮（无标记）
-  t1_delete.json     删除轮（tool 消息[3] 打 cache_control:"delete"）
+  t1_delete.json     删除轮（tool 消息[3] 打 cache_control:{"type":"delete"}）
   t2_next.json       下一轮（标记随行 + 固定 assistant 回复 + 新问题）
   t3_resend.json     重发轮（与 t2 完全相同——验证幂等与命中恢复）
 
@@ -12,7 +12,7 @@
 要非流式：删掉这两个字段即可（usage 数字完全相同）。
 assistant 回复用固定文本（观测 KV/block 变化不需要真实生成内容）。
 sid 固定 manual-edit-demo-s：重跑整个序列前先 POST /v1/cache/reset，
-并把 4 个 json 的 cache_edit_id 换成新值（账本记得旧 sid 已删——
+并把 4 个 json 的 session_id 换成新值（账本记得旧 sid 已删——
 T1 会显示 caught_up 而非 fresh，那是多实例幂等的正确行为）。
 """
 import json
@@ -45,7 +45,7 @@ BASE_MSGS = [
 
 
 def body(msgs):
-    return {"model": MODEL, "cache_edit_id": SID, "messages": msgs,
+    return {"model": MODEL, "session_id": SID, "messages": msgs,
             "max_tokens": 8, "temperature": 0,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -54,7 +54,7 @@ def body(msgs):
 
 def marked(msgs):
     out = json.loads(json.dumps(msgs))
-    out[3]["cache_control"] = "delete"      # 位置键 = "3"（消息下标）
+    out[3]["cache_control"] = {"type": "delete"}      # 位置键 = "3"（消息下标）
     return out
 
 

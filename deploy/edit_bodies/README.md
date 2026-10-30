@@ -1,5 +1,10 @@
 # 手工验证 cache-edit（流式）：curl 四步 + KV block 观测
 
+> **契约 v2（purge-legacy-contract）**：body 已升级——会话字段用
+> `session_id`；删除标记为对象 `cache_control: {"type": "delete"}`
+> （裸常量 `"delete"` 为 v1 形态，现行服务会 400）。流程、数据规模与
+> 预期数字与旧版完全一致（渲染字节不变）。
+>
 > 前置：服务已就绪（`curl http://<host>:8915/v1/cache/edit/health` 返回
 > `{"ok":true,...}`）。以下命令在**容器内**执行（body 文件路径直接可用）；
 > 在自己电脑上执行则先 `ssh -p 10007 -L 8915:localhost:8915 root@121.37.53.41`
@@ -159,7 +164,7 @@ scratch sid，不占用你的 `manual-edit-demo-s`）并打印上述全部数字
 同样删，但 usage 口径与上表不同）。要原样复现上表数字：
 
 1. `curl -s -X POST http://localhost:8915/v1/cache/reset`；
-2. 把 4 个 json 里的 `cache_edit_id` 换成新值（如 `manual-edit-demo-s2`），
+2. 把 4 个 json 里的 `session_id` 换成新值（如 `manual-edit-demo-s2`），
    或改 `make_edit_bodies.py` 的 `SID` 后重新生成；
 3. 从第 1 步重来。
 

@@ -12,7 +12,7 @@ usage() {
   python3 - "$B/$1.json" "$SID" "$U" <<'PY'
 import json, sys, urllib.request
 body = json.load(open(sys.argv[1], encoding="utf-8"))
-body["cache_edit_id"] = sys.argv[2]
+body["session_id"] = sys.argv[2]
 req = urllib.request.Request(
     sys.argv[3] + "/v1/chat/completions",
     data=json.dumps(body).encode("utf-8"),

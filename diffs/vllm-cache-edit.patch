@@ -81,10 +81,10 @@ index 0000000..d5877a0
 +API_ENABLED = os.environ.get("CACHE_EDIT_API", "0") == "1"
 diff --git a/vllm/entrypoints/openai/cache_edit/api.py b/vllm/entrypoints/openai/cache_edit/api.py
 new file mode 100755
-index 0000000..c22a2c3
+index 0000000..c3d9eb5
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/api.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,163 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— 运维/调试端点（契约 v2：purge-legacy-contract）。
 +
@@ -163,7 +163,9 @@ index 0000000..c22a2c3
 +            except Exception as e:
 +                out["engine_cached_blocks"] = f"error:{e}"
 +        sessions[sid] = out
-+    return {"block_size": flow._BLOCK_SIZE, "engine": core,
++    return {"block_size": (core.get("block_size")
++                           if isinstance(core, dict) else None),
++            "engine": core,
 +            "ledger": flow._LEDGER.describe(),
 +            "note": "instance-local view; the deletion truth is the shared "
 +                    "ledger (see /v1/cache/refs)",
