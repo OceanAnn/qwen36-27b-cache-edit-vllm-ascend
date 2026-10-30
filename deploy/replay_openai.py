@@ -47,13 +47,10 @@ MODEL = "qwen36-27b"
 sys.path.insert(0, "/workspace/api-optimize")
 from precision_test import compare_answers       # noqa: E402  同口径比较器
 
-import importlib.util                            # noqa: E402
-_spec = importlib.util.spec_from_file_location(
-    "ce_materialize",
-    "/workspace/invasive-cache-edit/overlay/vllm/vllm/entrypoints/openai/"
-    "cache_edit/materialize.py")
-_ce_mat = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ce_mat)
+from cache_edit_plugin import materialize as _ce_mat   # noqa: E402
+# 双形态同源：直接 import 插件包（api-optimize editable 安装，上文
+# sys.path 已含 /workspace/api-optimize）——与侵入式 overlay 的
+# materialize 逐字节一致，回放对账口径恒同，两种 serve 形态共用本脚本。
 
 _TOK = None
 

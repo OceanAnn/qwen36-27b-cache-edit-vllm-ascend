@@ -41,13 +41,32 @@ BASE = "http://localhost:8915/v1/chat/completions"
 MODEL = "qwen36-27b"
 NONCE = "".join(random.choices(string.ascii_lowercase, k=10))
 
-# 删除量对账用：与服务端同一份 materialize（契约 v2 纯 OpenAI 路径）
-_spec = importlib.util.spec_from_file_location(
-    "ce_materialize",
-    "/workspace/invasive-cache-edit/overlay/vllm/vllm/entrypoints/openai/"
-    "cache_edit/materialize.py")
-_ce_mat = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ce_mat)
+# 删除量对账用：与服务端同一份 materialize（契约 v2 纯 OpenAI 路径）。
+# 双形态自识别：health 端点 mode 字段——plugin = api-optimize 插件包，
+# native = 侵入式 overlay；两份实现逐字节一致，取运行形态那份为准。
+def _load_ce_materialize():
+    _mode = "native"
+    try:
+        with urllib.request.urlopen(
+                "http://localhost:8915/v1/cache/edit/health",
+                timeout=5) as _r:
+            _mode = json.loads(_r.read()).get("mode") or "native"
+    except Exception:
+        pass
+    if _mode == "plugin":
+        sys.path.insert(0, "/workspace/api-optimize")
+        from cache_edit_plugin import materialize as _m
+        return _m
+    _spec = importlib.util.spec_from_file_location(
+        "ce_materialize",
+        "/workspace/invasive-cache-edit/overlay/vllm/vllm/entrypoints/openai/"
+        "cache_edit/materialize.py")
+    _m = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_m)
+    return _m
+
+
+_ce_mat = _load_ce_materialize()
 
 _PASSED = 0
 _FAILED = 0
