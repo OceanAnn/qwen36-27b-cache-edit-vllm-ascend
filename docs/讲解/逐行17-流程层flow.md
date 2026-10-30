@@ -754,9 +754,7 @@ L418                        "cached_tokens": cached,
 L419                        "cache_deleted_input_tokens": del_tok},
       # ← **契约回执字段**：本轮 fresh 删除的 token 数（DEPLOY.md §6
       #   客户端接入的读数点）——仅计 fresh（carried/catchup 是历史
-      #   删除，不重复计）
-L420                    "cache_deleted_input_tokens": del_tok,
-      # ← 同值顶层冗余字段（兼容旧客户端读法）
+      #   删除，不重复计）；唯一位置（顶层冗余字段已退役，2026-10-30）
 L421                    "deleted": deleted,
       # ← 每段删除明细（ref/tokens/surgery_ms/blocks_*）
 L422                    "edit_errors": edit_errors},
@@ -867,7 +865,7 @@ L494                  "recomputed_tokens": len(ids) - cached,
 L495                  "prompt_tokens_details": {
 L496                      "cached_tokens": cached,
 L497                      "cache_deleted_input_tokens": del_tok},
-L498                  "cache_deleted_input_tokens": del_tok,
+      # ← 唯一位置（顶层冗余字段已退役，2026-10-30）
 L499                  "deleted": deleted,
 L500                  "edit_errors": edit_errors},
 L501                  "cache_marks": {"fresh": sorted(fresh),

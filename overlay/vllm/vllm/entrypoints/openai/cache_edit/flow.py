@@ -376,7 +376,6 @@ async def handle_chat(serving_chat, request, raw_request=None):
                   "prompt_tokens_details": {
                       "cached_tokens": cached,
                       "cache_deleted_input_tokens": del_tok},
-                  "cache_deleted_input_tokens": del_tok,
                   "deleted": deleted,
                   "edit_errors": edit_errors},
         "cache_marks": {"fresh": sorted(fresh),
@@ -458,7 +457,6 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                 "prompt_tokens_details": {
                     "cached_tokens": cached,
                     "cache_deleted_input_tokens": del_tok},
-                "cache_deleted_input_tokens": del_tok,
                 "deleted": deleted,
                 "edit_errors": edit_errors},
                 "cache_marks": {"fresh": sorted(fresh),

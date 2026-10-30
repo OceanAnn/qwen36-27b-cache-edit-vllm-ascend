@@ -72,7 +72,7 @@ st, r2 = chat({"model": MODEL, "cache_edit_id": sid, "messages": msgs2,
 u2 = r2["usage"]
 print("S2 status=%s pt=%s cached=%s del=%s" % (
     st, u2["prompt_tokens"], u2["cached_tokens"],
-    u2.get("cache_deleted_input_tokens")))
+    (u2.get("prompt_tokens_details") or {}).get("cache_deleted_input_tokens")))
 print("S2 receipt:", json.dumps(u2.get("deleted"), ensure_ascii=False))
 print("S2 errors:", json.dumps(u2.get("edit_errors"), ensure_ascii=False))
 ans2 = r2["choices"][0]["message"]["content"]

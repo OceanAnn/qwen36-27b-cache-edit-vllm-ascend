@@ -5,7 +5,8 @@
 > 必须 = "delete"、额外键忽略；设一次、永久携带**）；
 > 顶层仅 1 个扩展字段 `session_id`
 > **响应**：`usage.prompt_tokens_details` 内 1 个回执字段
-> `cache_deleted_input_tokens`（仅计本轮 fresh 删除），同级兼容顶层字段；
+> `cache_deleted_input_tokens`（仅计本轮 fresh 删除；**唯一位置——
+> 顶层兼容字段已随本版退役**）；
 > 另有调试性 `cache_marks`（三态分类回执）
 > **消息格式**：tool 结果零改动 + 加标记；文本段在 user parts 上加标记
 > **多实例**：网关任意路由正确——共享删除账本 + 追平手术，零路由约束
@@ -133,9 +134,8 @@
     "cached_tokens": 2440,
     "prompt_tokens_details": {
       "cached_tokens": 2440,
-      "cache_deleted_input_tokens": 1988   // 本轮 fresh 删除的 token 总数
+      "cache_deleted_input_tokens": 1988   // 本轮 fresh 删除的 token 总数（唯一位置）
     },
-    "cache_deleted_input_tokens": 1988,    // 兼容顶层（== 嵌套值）
     "deleted": [                          // fresh 删除明细（调试性）
       {"ref": "call_001", "tokens": 1900, "surgery_ms": 12.4,
        "blocks_injected": 8}

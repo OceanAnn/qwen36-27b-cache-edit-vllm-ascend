@@ -1106,7 +1106,6 @@ async def _execute_fresh(eng, ids, fresh_spans, segments):
     return { ... "usage": {..., "prompt_tokens_details": {
                         "cached_tokens": cached,
                         "cache_deleted_input_tokens": del_tok},
-                  "cache_deleted_input_tokens": del_tok,
                   "deleted": deleted, "edit_errors": edit_errors},
             "cache_marks": {"fresh": sorted(fresh),
                             "carried_local": sorted(carried_local),

@@ -26,7 +26,8 @@ def seg(tag, n):
 def report(name, st, r):
     u = r.get("usage", {})
     d = (u.get("deleted") or [{}])[0]
-    print(f"{name}: st={st} deleted_tok={u.get('cache_deleted_input_tokens')} "
+    pd = u.get("prompt_tokens_details") or {}
+    print(f"{name}: st={st} deleted_tok={pd.get('cache_deleted_input_tokens')} "
           f"injected={d.get('blocks_injected')} err={r.get('message', '')[:150]}")
 
 # ---- 路径1：纯删（单段 delete_span） ----

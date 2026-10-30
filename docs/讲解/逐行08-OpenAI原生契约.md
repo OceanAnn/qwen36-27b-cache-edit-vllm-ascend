@@ -519,11 +519,10 @@ api-optimize/cache_edit_plugin/materialize.py——§1 的行号引用插件版
 ...
 646     # 契约字段（docs/cache-delete-api.md）：嵌套于
 647     # prompt_tokens_details（OpenAI/vLLM 官方既有结构）；
-648     # 顶层 cache_deleted_input_tokens 为兼容旧测试保留
+648     # 顶层冗余字段已于 2026-10-30 退役（嵌套为唯一位置）
 650                   "prompt_tokens_details": {
 651                       "cached_tokens": cached,
 652                       "cache_deleted_input_tokens": del_tok},
-653                   "cache_deleted_input_tokens": del_tok,
 ```
 
 - 636：回执数字 = 各段删除 token 数之和。
@@ -568,7 +567,7 @@ api-optimize/cache_edit_plugin/materialize.py——§1 的行号引用插件版
 745             del_tok = sum(d["tokens"] for d in deleted)
 746             # 终帧：finish_reason
 747             yield sse({...finish...})
-748             # usage 尾帧（始终下发；契约字段嵌套 + 兼容字段并存）
+748             # usage 尾帧（始终下发；契约字段嵌套于 prompt_tokens_details）
 749             yield sse({**base, "choices": [], "usage": {
 750                 ...
 757                 "prompt_tokens_details": {

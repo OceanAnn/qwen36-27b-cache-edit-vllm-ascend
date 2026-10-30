@@ -1062,8 +1062,7 @@ async def handle_chat(serving_chat, request, raw_request=None):
                       "cached_tokens": cached,
                       "cache_deleted_input_tokens": del_tok},
                       # ← 嵌套字段挂在 OpenAI 官方既有容器里=零新增顶层键
-                  "cache_deleted_input_tokens": del_tok,
-                      # ← 兼容顶层（与嵌套值恒等）
+                      #   （顶层冗余字段已退役，2026-10-30）
                   "deleted": deleted,                   # ← 逐段回执（ref/tokens/surgery_ms/...）
                   "edit_errors": edit_errors},          # ← 运行期失败（200+回执，不 5xx）
         "cache_marks": {"fresh": sorted(fresh),

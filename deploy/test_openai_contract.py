@@ -219,8 +219,8 @@ check("S2 200 + 有回答（先答）", st == 200
       and (r2.get("choices") or [{}])[0].get("message", {}).get("content"),
       f"status={st} {str(r2)[:200]}")
 check("S2 删除回执 > 0（嵌套字段）", (d2 or 0) > 0, str(u2)[:300])
-check("S2 兼容顶层字段 == 嵌套字段",
-      u2.get("cache_deleted_input_tokens") == d2, str(u2)[:300])
+check("S2 顶层字段已退役（仅 prompt_tokens_details 内）",
+      "cache_deleted_input_tokens" not in u2, str(u2)[:300])
 check("S2 fresh = ['3', '4.0']（消息下标/块下标）",
       mk2.get("fresh") == ["3", "4.0"], str(mk2))
 check("S2 deleted[].ref = tool_call_id（tool 块身份）",
