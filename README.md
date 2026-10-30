@@ -11,6 +11,35 @@
 > 唯一运行形态：**标准 `vllm serve` + 插件**（lmcache 风格）。原 standalone
 > 内嵌服务（vllm_service.py）已移除，历史数据见 git 记录。
 
+---
+> ## ⚠️ 契约 v2（plugin-port-v2，2026-10-30）——当前生效形态
+>
+> 本仓库已从 v1 契约（`cache_labels`/`cache_edits` + tombstone/defer/
+> 替换机器）**整体移植为契约 v2**，与侵入式实现（invasive-cache-edit
+> overlay）逐字节对齐、同机同卡同测试全绿：
+>
+> - **请求**：唯一扩展字段 `session_id` + 在位标记
+>   `cache_control: {"type": "delete"}`（tool 消息 / user text part /
+>   字符串 content user 消息三挂法；值永不变、每轮全量重发）；
+>   旧字段（cache_labels/cache_edits/tombstone/defer/window_blocks/
+>   cache_edit_id）不再识别、不再分流（干净切换，携带 → 原生 200）。
+> - **管线**：三态分类（fresh / carried-local / carried-missing→追平）
+>   + 共享删除账本（memory/http/redis）+ 先答后删 + 纯删除手术
+>   （delete_spans；delete_span/markers/skip_blocks/洞块机器已移除）。
+> - **门禁**：`CACHE_EDIT_PLUGIN=1` + `CACHE_EDIT_API=0` → 携带扩展
+>   显式 400、`/v1/cache/*` 404、普通请求 100% 原生（16 项负向验收）。
+> - **worker_ops 已换侵入式多布局版**：910 多 KV 头（TP=2 双实例）+
+>   310P NZ 分块 + rope 配置推导——v1 文件不具备 310P/TP=2 能力。
+> - **本文以下 v1 章节**（cache_labels/cache_edits/tombstone/WAL/
+>   lazy-delete/摘要墓碑）**按已退役读**；历史设计文档同。
+>
+> 验证与部署：`invasive-cache-edit/DEPLOY.md`（同一套测试自识别
+> `health.mode`）+ 对比报告
+> `invasive-cache-edit/docs/plugin-vs-invasive-report.md`
+> （冒烟 45/45 / 门禁 16/16 / 回放 91×2 轮删除量 52,430 与侵入式
+> 一字不差 / M1-M5 25/25）。本地测试：
+> `python test_materialize_v2_parity.py`（80/80）+
+> `python test_local_units_v2.py`（31/31）。
 设计文档见 [docs/DESIGN.md](docs/DESIGN.md)，位置校准数学见
 [docs/position-calibration-math.md](docs/position-calibration-math.md)，
 agent 流测试计划见 [docs/AGENT-TEST.md](docs/AGENT-TEST.md)。
