@@ -1,3 +1,5 @@
+# [RETIRED 2026-10-30] 直调 planner.delete_span（单段 op 已随契约 v2 纯删除收敛移除）——已退役；delete_spans 等价性由冒烟 S10 + 回放对账覆盖。
+# ——以下原内容保留作历史参考，勿在 v2 部署上运行。
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """AMORTIZE cache edit on vLLM-Ascend —— e2e v3（含非确定性基线）。

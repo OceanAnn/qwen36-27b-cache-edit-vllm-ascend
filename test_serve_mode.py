@@ -1,3 +1,6 @@
+# [RETIRED 2026-10-30] v1 契约（cache_labels/cache_edits/tombstone/defer）冒烟——契约 v2（plugin-port-v2）下已退役。
+替换：/workspace/invasive-cache-edit/deploy/test_openai_contract.py（45 项，双形态自识别）。
+# ——以下原内容保留作历史参考，勿在 v2 部署上运行。
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """serve 模式冒烟测试：验证 vllm serve + 插件的 cache edit 全链路。

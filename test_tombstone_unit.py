@@ -1,3 +1,5 @@
+# [RETIRED 2026-10-30] v1 墓碑/替换/WAL/pending 机器测试——契约 v2（plugin-port-v2）下机器整体移除，本文件仅作历史参考。
+# ——以下原内容保留作历史参考，勿在 v2 部署上运行。
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """cache-edit-tombstone 本地单元测试（无 NPU / 无 serve 依赖）。

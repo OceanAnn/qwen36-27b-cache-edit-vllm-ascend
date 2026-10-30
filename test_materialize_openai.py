@@ -1,3 +1,6 @@
+# [RETIRED 2026-10-30] v1 契约（cache_labels/自动标签/内部块形态）测试——契约 v2（plugin-port-v2）下已退役。
+替换：test_materialize_v2_parity.py（v2 vs 侵入式 + v1 git 基线对拍）。
+# ——以下原内容保留作历史参考，勿在 v2 部署上运行。
 # SPDX-License-Identifier: Apache-2.0
 """materialize OpenAI 原生分支对拍单测（cache-edit-openai-native）。
 
