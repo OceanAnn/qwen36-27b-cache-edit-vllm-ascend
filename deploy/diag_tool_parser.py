@@ -4,13 +4,13 @@
 QWEN36_TOOL_PARSER=qwen3_xml 启动）。
 
 对照问题：tool_parser 只在【输出侧】解析模型生成的文本；物化只在
-【输入侧】渲染历史。开了 qwen3_xml 后——
+【输入侧】渲染历史。qwen3_xml 迁移（2026-10-31）后两条管线同方言：
   ① 原生管线（无 session_id）：历史被模板渲染成 XML 方言 + tools
      区块自带 XML 输出教程 → 模型输出 XML → parser 解析成功？
-  ② 托管管线（带 session_id）：历史被物化渲染成 hermes JSON 方言 +
-     tools 烘焙无格式指示 → 模型输出什么形态？响应里有没有 tool_calls？
-     （注：托管路径的响应组装不经过 vLLM 的输出 parser——content 恒为
-      原始生成文本，finish_reason 恒为 stop。）
+  ② 托管管线（带 session_id）：历史被物化渲染成同一 XML 方言（与
+     模板逐字节一致，见 deploy/test_render_parity_local.py）→ 模型
+     输出 XML → 输出侧 parser（flow.py 接入）解析出 tool_calls、
+     finish_reason="tool_calls"？
 
 用法（容器内，serve 已就绪）：
   python3 diag_tool_parser.py [--base-url http://localhost:8915]
@@ -81,6 +81,12 @@ def main():
     print("== ② 托管管线（session_id=xml-managed）× qwen3_xml ==")
     r = post(dict(base, session_id="xml-managed"))
     show("托管", r)
+    _ch = (r.get("choices") or [{}])[0]
+    _tc = ((_ch.get("message") or {}).get("tool_calls")) or []
+    print(f"  托管线验收：tool_calls={'YES' if _tc else 'NO'} "
+          f"finish={_ch.get('finish_reason')} → "
+          f"{'PASS' if _tc and _ch.get('finish_reason') == 'tool_calls'
+            else 'FAIL'}\n")
 
     print("== ②b 托管管线重发（第二轮，历史同上） ==")
     show("托管2", post(dict(base, session_id="xml-managed")))

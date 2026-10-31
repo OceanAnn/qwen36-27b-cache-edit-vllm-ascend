@@ -1,13 +1,24 @@
 # 逐行 16：物化层 `materialize.py`（逐行注释版，453 行全）
 
+> **⚠️ qwen3_xml 方言注记（2026-10-31）**：渲染机器已从 hermes
+> JSON 方言**整体切换为 qwen3_xml 方言**（与原生 chat_template.jinja
+> 逐字节一致）：assistant tool_calls → XML 形态（`_fmt_arg` +
+> `_serialize_assistant`）；tool 消息 → 独立 `role:"tool"`（模板负责
+> wrapper 包装与连续合并，pending 并入机器退役）；tools → 原生
+> preamble（`_tools_text`，`normalize_tools` 退役），system 组装改为
+> **preamble 在前、文本在后**。验收从"对旧实现对拍"升级为"对
+> **原生模板**对拍"：deploy/test_render_parity_local.py（本地 jinja
+> 快照逐字节）+ deploy/diag_render_diff.py（容器真实 tokenizer）。
+> 本文的段机器/occurrence 消歧/保壳讲解仍然有效；渲染字节示例
+> （hermes 工具调用文本、合并式 tool 渲染）按"已过时"读。
+
 > **⚠️ 契约 v2 注记（purge-legacy-contract，2026-10-30）**：本文
 > 讲解的 materialize.py 已**整体重写为纯 OpenAI 单路径**：内部
 > Claude 块形态（tool_use/tool_result/thinking、text_id 寻址、
 > normalize_openai/is_openai_native/has_retired_text_id）全部
 > 移除；`_mark_value` 只接受对象 `{"type": "delete"}`（type
 > 必须等于 "delete"，额外键忽略；裸常量 "delete"（契约 v1
-> 形态）→ ValueError → 400）。**渲染机器逐字不变**（新旧对拍
-> deploy/test_materialize_parity.py 40/40 渲染字节逐项一致）
+> 形态）→ ValueError → 400）。
 > ——本文的渲染/段机器/occurrence 消歧讲解仍然有效，Claude
 > 形态相关小节按"已删除"读。
 

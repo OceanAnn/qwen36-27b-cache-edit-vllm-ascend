@@ -200,8 +200,8 @@ def c2_same_session_reads():
           str([x[0] if x else "?" for x in rs]))
     st, insp = call("/v1/cache/inspect", timeout=30)
     s = (insp.get("sessions") or {}).get(sid) or {}
-    check("C2 注册表一致（chain=7014）",
-          s.get("chain_tokens") == 7014, str(s)[:160])
+    check("C2 注册表一致（chain=7026）",
+          s.get("chain_tokens") == 7026, str(s)[:160])
 
 
 def c3_concurrent_deletes():
@@ -231,8 +231,8 @@ def c3_concurrent_deletes():
           all(not errs(x[1]) for x in rs if x and x[0] == 200))
     rs2 = run_parallel([lambda s=s: dele(s) for s in sids])
     pts = [ptok(x[1]) for x in rs2 if x and x[0] == 200]
-    check("C3 下轮全 200 且压缩（prompt ≈ 2580，不复活）",
-          len(pts) == 4 and all(abs(p - 2580) <= 16 for p in pts), str(pts))
+    check("C3 下轮全 200 且压缩（prompt ≈ 2606，不复活）",
+          len(pts) == 4 and all(abs(p - 2606) <= 16 for p in pts), str(pts))
 
 
 def c4_same_ref_concurrent():
@@ -253,8 +253,8 @@ def c4_same_ref_concurrent():
     check("C4 无 edit_errors",
           all(not errs(x[1]) for x in rs if x and x[0] == 200))
     st, r = chat(b)
-    check("C4 收尾不复活（prompt ≈ 2580）",
-          st == 200 and abs(ptok(r) - 2580) <= 16, f"prompt={ptok(r)}")
+    check("C4 收尾不复活（prompt ≈ 2606）",
+          st == 200 and abs(ptok(r) - 2606) <= 16, f"prompt={ptok(r)}")
 
 
 def c5_longgen_vs_delete():

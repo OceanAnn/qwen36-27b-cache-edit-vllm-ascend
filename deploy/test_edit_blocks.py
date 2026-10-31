@@ -8,8 +8,8 @@
   engine.free_blocks                   FA 池空闲块队列长度
 
 预期：
-  edit 前（注册轮后）：链 7014 tok ≈ 4.6 块 → 引擎缓存 4 完整块
-  edit 后（删除轮后）：链 ≈2590 tok ≈ 1.7 块 → 引擎缓存 1 完整块
+  edit 前（注册轮后）：链 7026 tok ≈ 4.6 块 → 引擎缓存 4 完整块
+  edit 后（删除轮后）：链 ≈2592 tok ≈ 1.7 块 → 引擎缓存 1 完整块
   （旧链 4 块转为可逐出缓存条目，等 LRU 回收——free_blocks 短期不涨、
    npu-smi HBM 不动是正常现象：KV 池启动时已整池预分配）
 
@@ -106,15 +106,15 @@ def main():
     before = snap(base, "reset 后·干净池")
 
     print("== T0 注册轮（无标记，链入缓存）==")
-    chat(base, {"model": MODEL, "cache_edit_id": SID, "messages": msgs,
+    chat(base, {"model": MODEL, "session_id": SID, "messages": msgs,
                 "max_tokens": 8, "temperature": 0})
     t0 = snap(base, "edit 前")
 
-    print("== T1 删除轮（消息[3] 打 cache_control:\"delete\"）==")
+    print("== T1 删除轮（消息[3] 打 cache_control 对象标记）==")
     m1 = [dict(m) for m in msgs]
-    m1[3]["cache_control"] = "delete"
+    m1[3]["cache_control"] = {"type": "delete"}
     m1.append({"role": "user", "content": "总结一下"})
-    r1 = chat(base, {"model": MODEL, "cache_edit_id": SID, "messages": m1,
+    r1 = chat(base, {"model": MODEL, "session_id": SID, "messages": m1,
                      "max_tokens": 8, "temperature": 0})
     d1 = r1["usage"]["prompt_tokens_details"]["cache_deleted_input_tokens"]
     t1 = snap(base, "edit 后（手术后）")
@@ -123,7 +123,7 @@ def main():
     ans1 = r1["choices"][0]["message"]["content"]
     m2 = m1 + [{"role": "assistant", "content": ans1},
                {"role": "user", "content": "还有什么"}]
-    chat(base, {"model": MODEL, "cache_edit_id": SID, "messages": m2,
+    chat(base, {"model": MODEL, "session_id": SID, "messages": m2,
                 "max_tokens": 8, "temperature": 0})
     t2 = snap(base, "T2 后·稳态")
 

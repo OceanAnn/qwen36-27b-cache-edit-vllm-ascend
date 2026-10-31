@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""服务端托管上下文物化（契约 v2：purge-legacy-contract）。
+"""服务端托管上下文物化（契约 v2：purge-legacy-contract；qwen3_xml 方言）。
 
 在位删除标记 cache_control: {"type":"delete"}（唯一合法形态；客户端设
 一次、永久携带于每轮全量重发——值永不变）：
@@ -8,18 +8,19 @@
   - 块级：user content parts 中的 text part（仅该 part 可删）
 
 输入契约：**纯 OpenAI Chat Completions 形态**（契约 v2）——本模块不再
-接受任何 Claude 形态内容（tool_use/tool_result/thinking 块、text_id
-寻址）；托管路径遇到非 text 的 content part → ValueError（flow 转 400）。
+接受任何 Claude 形态内容；托管路径遇到非 text 的 content part →
+ValueError（flow 转 400）。
 
 物化职责：
-  - OpenAI 归一化（连续 tool 消息并入后继 user 消息、assistant
-    tool_calls → hermes 工具调用文本）——渲染机器与契约 v1 逐字一致
-    （前缀对齐红线：剥离字节不得漂移，新旧实现对拍见
-    deploy/test_materialize_parity.py）；
+  - OpenAI 归一化 + qwen3_xml 方言渲染（2026-10-31 起与原生
+    chat_template.jinja 逐字节对齐：assistant tool_calls XML 形态、
+    tool 消息独立 <tool_response> 包装、tools preamble 复刻——
+    qwen3_xml tool_parser 配套；对拍验收 deploy/diag_render_diff.py）；
   - 标记 = 唯一可删段（tool 消息 / 被标记的 text part / 被标记的字符串
     user 消息）；
-  - strip_positions（carried 标记集合）→ 物化时剥离；整消息全删时保留
-    空壳占位（手术保留壳语义的物化对偶）；
+  - strip_positions（carried 标记集合）→ 物化时剥离：user 消息保留
+    空壳、tool 消息保留空 <tool_response> 壳（手术保留壳语义的物化对偶
+    ——剥离≡手术红线）；
   - 未剥离的标记段 → segments（消息内偏移 + 文档序 + occurrence 内部
     消歧），供 flow 按文档序在渲染文本中定位手术 span。
 
@@ -27,9 +28,11 @@
 "<raw_msg_idx>.<part_idx>"（块级），相对客户端原始请求消息列表——
 append-only 全量重发下跨轮、跨实例稳定。
 
-内部渲染细节（非输入契约）：tools 烘焙沿用历史 schema 形状转换
-（normalize_tools），保证烘焙字节与生产轨迹逐字一致。
+已知差异（与原生模板的残余不对齐，均不涉及 tool_calls/tools）：
+  - user content parts 数组的段间拼接用 "\n"（原生为无分隔拼接）；
+  - assistant content parts 数组的拼接同上。
 """
+
 
 import json
 
@@ -61,46 +64,71 @@ def _tc_input(raw):
     return raw
 
 
+def _fmt_arg(v):
+    """tool_call 参数值 → 模板口径：字符串原样、非字符串 tojson。"""
+    if isinstance(v, str):
+        return v
+    return json.dumps(v, ensure_ascii=False)
+
+
 def _serialize_assistant(m):
     """OpenAI assistant 消息（content: str|None + tool_calls）→ 录制回复
-    文本（hermes 风格 tool_call）。输出与契约 v1 的内部块形态路径逐字一致。"""
+    文本（qwen3_xml 方言——chat_template.jinja L105-130 逐字节移植）。
+
+    分隔规则：content 非空白 → 首块前置 \\n\\n；后续块间 \\n；参数值：
+    字符串原样、非字符串 tojson（json.dumps 默认分隔符）；参数顺序 =
+    JSON 对象序。（content 为 parts 数组时沿用 "\\n".join——见模块头
+    已知差异注记。）"""
     c = m.get("content")
     if isinstance(c, str):
-        parts = [c] if c else []
+        text = c
     elif isinstance(c, list):
-        parts = [b.get("text", "") for b in c
-                 if isinstance(b, dict) and b.get("type") == "text"]
+        text = "\n".join(b.get("text", "") for b in c
+                         if isinstance(b, dict) and b.get("type") == "text")
     else:
-        parts = []
+        text = ""
+    blocks = []
     for tc in m.get("tool_calls") or []:
         if not isinstance(tc, dict) or not tc.get("id"):
             raise ValueError("tool_calls entry missing id")
         fn = tc.get("function") or {}
-        call = {"name": fn.get("name"), "arguments": _tc_input(fn.get("arguments"))}
-        parts.append(f"<tool_call>\n"
-                     f"{json.dumps(call, ensure_ascii=False)}\n"
-                     f"</tool_call>")
-    return "\n".join(p for p in parts if p)
+        args = _tc_input(fn.get("arguments"))
+        params = ""
+        if isinstance(args, dict):
+            for k, v in args.items():
+                params += f"<parameter={k}>\n{_fmt_arg(v)}\n</parameter>\n"
+        blocks.append(f"<tool_call>\n<function={fn.get('name')}>\n"
+                      f"{params}</function>\n</tool_call>")
+    if not blocks:
+        return text
+    joined = "\n".join(blocks)
+    return (text + "\n\n" + joined) if text.strip() else joined
+
+
+# 原生模板 tools preamble 尾段（chat_template.jinja 逐字节移植——
+# qwen3_xml 方言的输出格式指示，与 parser 配套）
+_TOOLS_PREAMBLE_TAIL = (
+    "\n\nIf you choose to call a function ONLY reply in the following "
+    "format with NO suffix:\n\n<tool_call>\n"
+    "<function=example_function_name>\n"
+    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second "
+    "parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n"
+    "</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow "
+    "the specified format: an inner <function=...></function> block must "
+    "be nested within <tool_call></tool_call> XML tags\n- Required "
+    "parameters MUST be specified\n- You may provide optional reasoning "
+    "for your function call in natural language BEFORE the function call, "
+    "but NOT after\n- If there is no function call available, answer the "
+    "question like normal with your current knowledge and do not tell the "
+    "user about function calls\n</IMPORTANT>")
 
 
 def _tools_text(tools):
-    return "# Tools (JSON schemas)\n" + json.dumps(tools, ensure_ascii=False)
-
-
-def normalize_tools(tools):
-    """OpenAI function schema → 内部烘焙形态（渲染步骤，非输入契约；烘焙
-    文本与生产轨迹逐字一致——契约 v2 起它只是渲染机器的一部分）。"""
-    out = []
-    for t in tools or []:
-        if (isinstance(t, dict) and t.get("type") == "function"
-                and isinstance(t.get("function"), dict)):
-            fn = t["function"]
-            out.append({"name": fn.get("name"),
-                        "description": fn.get("description", ""),
-                        "input_schema": fn.get("parameters", {})})
-        else:
-            out.append(t)
-    return out
+    """tools（OpenAI function schema 原生形态）→ 原生模板口径 preamble。"""
+    body = "".join("\n" + json.dumps(t, ensure_ascii=False) for t in tools)
+    return ("# Tools\n\nYou have access to the following functions:\n\n"
+            "<tools>" + body + "\n</tools>" + _TOOLS_PREAMBLE_TAIL)
 
 
 # ---------------- 在位标记扫描（raw 消息层）----------------
@@ -206,12 +234,13 @@ def materialize(messages, tools=None, strip_positions=None):
        "text": 段文本（首尾空白对齐后）, "occurrence": 内部消歧序号}
     """
     strip = strip_positions or set()
-    tools = normalize_tools(tools)
+    tools = list(tools or [])
     out = []
     segments = []
     msgs = list(messages or [])
 
-    # ---- system 消息 + tools 烘焙（与契约 v1 逐字一致）----
+    # ---- system 消息 + tools preamble（qwen3_xml：preamble 在前、
+    #      system 文本在后——与原生模板 tools 分支逐字节一致）----
     rest = msgs
     sys_txt = None
     if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
@@ -222,27 +251,32 @@ def materialize(messages, tools=None, strip_positions=None):
         rest = msgs[1:]
     if tools:
         t = _tools_text(tools)
-        sys_txt = (sys_txt + "\n\n" + t) if sys_txt else t
+        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t
     if sys_txt is not None:
         out.append({"role": "system", "content": sys_txt})
 
-    # pending：连续 tool 消息 → 并入后继 user 侧消息（渲染序 tool 结果在前）
-    pending = []   # [(raw_msg_idx, tool_msg)]
+    def _emit_tool(i, t):
+        """tool 消息 → 独立 role:"tool"（模板负责环境标签包装并
+        合并连续 tool 消息——qwen3_xml 方言）。
 
-    def _tool_segs():
-        """pending 里的 tool 消息 → 段列表 + 是否发生过剥离（保壳判定）。"""
-        segs, dropped = [], False
-        for i, t in pending:
-            txt = _serialize_content(t.get("content")) + "\n"
-            if _mark_value(t) is not None:
-                pos = str(i)
-                if pos in strip:
-                    dropped = True
-                    continue
-                segs.append([txt, pos, t.get("tool_call_id") or pos])
-            else:
-                segs.append([txt, None, None])
-        return segs, dropped
+        段文本 = 内容 strip 后原样（模板对 tool content 亦做首尾
+        trim），无 "\\n" 后缀——手术删 span 后剩空 wrapper 壳，与
+        剥离渲染（content=""）逐字节对齐（保壳语义的 wrapper 版
+        ——剥离≡手术红线）。"""
+        txt = _serialize_content(t.get("content")).strip()
+        pos = str(i)
+        if _mark_value(t) is not None:
+            if pos in strip:
+                out.append({"role": "tool",
+                            "tool_call_id": t.get("tool_call_id"),
+                            "content": ""})
+                return
+            segments.append({"pos": pos,
+                             "ref": t.get("tool_call_id") or pos,
+                             "mi": len(out), "off": 0, "text": txt})
+        out.append({"role": "tool",
+                    "tool_call_id": t.get("tool_call_id"),
+                    "content": txt})
 
     def _emit_user(segs, dropped, role="user"):
         """段列表 → 消息：首尾空白对齐 + 段注册 + 输出（或空壳）。"""
@@ -280,13 +314,9 @@ def materialize(messages, tools=None, strip_positions=None):
         if role == "tool":
             if not m.get("tool_call_id"):
                 raise ValueError("role:tool message missing tool_call_id")
-            pending.append((i, m))
+            _emit_tool(i, m)
             continue
         if role == "assistant":
-            if pending:
-                segs, dropped = _tool_segs()
-                pending = []
-                _emit_user(segs, dropped)
             out.append({"role": "assistant",
                         "content": _serialize_assistant(m)})
             continue
@@ -295,13 +325,12 @@ def materialize(messages, tools=None, strip_positions=None):
         c = m.get("content")
         urole = role or "user"
         if isinstance(c, list):
-            # parts 数组：一律走段机器（契约 v1 同款——无论有无 pending/标记）
+            # parts 数组：一律走段机器（契约 v1 同款——无论有无标记）
             if mark is not None:
                 raise ValueError(
                     "message-level cache_control requires string "
                     "content (mark individual parts for list content)")
-            segs, dropped = _tool_segs()
-            pending = []
+            segs, dropped = [], False
             for j, b in enumerate(c):
                 if not isinstance(b, dict) or b.get("type") != "text":
                     raise ValueError(
@@ -324,31 +353,17 @@ def materialize(messages, tools=None, strip_positions=None):
                 raise ValueError(
                     "message-level cache_control requires string "
                     "content (mark individual parts for list content)")
-            segs, dropped = _tool_segs()
-            pending = []
             pos = str(i)
             if pos in strip:
-                _emit_user(segs, True, urole)   # carried：剥离（保壳）
+                _emit_user([], True, urole)     # carried：剥离（保壳）
             else:
-                segs.append([c + "\n", pos, pos])
-                _emit_user(segs, False, urole)
-            continue
-        if pending:
-            # 无标记字符串/空 content + 有 tool 待并：并入段机器
-            segs, dropped = _tool_segs()
-            pending = []
-            if isinstance(c, str):
-                segs.append([c + "\n", None, None])
-            _emit_user(segs, dropped, urole)
+                _emit_user([[c + "\n", pos, pos]], False, urole)
             continue
         if isinstance(c, str):
             # 纯字符串快路径（契约 v1 逐字一致：无对齐，原文 + "\n"）
             out.append({"role": urole, "content": c + "\n"})
             continue
-        # content 为 None/其他且无 pending：消息不产出（契约 v1 同款）
-    if pending:
-        segs, dropped = _tool_segs()
-        _emit_user(segs, dropped)
+        # content 为 None/其他：消息不产出（契约 v1 同款）
 
     # ---- occurrence 内部消歧：按全文实际出现序（文档序定位所需，
     #      不进 wire format；与契约 v1 同口径）----

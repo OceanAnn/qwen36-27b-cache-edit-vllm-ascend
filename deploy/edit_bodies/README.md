@@ -48,7 +48,7 @@ curl -sN http://localhost:8915/v1/chat/completions \
 | python3 /workspace/invasive-cache-edit/deploy/edit_bodies/sse_usage.py
 ```
 
-**响应预期**：增量文本流出后 `prompt = 7014  cached = 0  deleted 0
+**响应预期**：增量文本流出后 `prompt = 7026  cached = 0  deleted 0
 marks 全空`
 
 ```bash
@@ -62,7 +62,7 @@ print('engine hash_map:',d['engine']['hash_map_size'], \
 ' free:',d['engine']['free_blocks'])"
 ```
 
-**引擎预期（edit 前）**：`chain_tokens = 7014`、`engine_cached_blocks = 4`
+**引擎预期（edit 前）**：`chain_tokens = 7026`、`engine_cached_blocks = 4`
 （4 个完整块）、`block_ids` 是 **4 个物理块号**（TP=4 单实例实测
 [1,5,9,13]，块号随环境/历史变化）——记下这串数字。
 
@@ -77,7 +77,7 @@ curl -sN http://localhost:8915/v1/chat/completions \
 
 **响应预期（删除发生的证据）**：
 ```
-prompt = 7020        ← 本轮仍含被删内容（先答后删；流式下手术在
+prompt = 7032        ← 本轮仍含被删内容（先答后删；流式下手术在
                         finish 帧与 usage 尾帧之间执行）
 cached = 6144        ← 删除指令不破坏已有缓存（= T0 链 4 完整块×1536）
 deleted = 4440       ← 本轮 fresh 删除的 token 数
@@ -90,7 +90,8 @@ curl -s http://localhost:8915/v1/cache/inspect （同上解析）
 
 **引擎预期（删除的物理证据）**：
 ```
-chain_tokens: 7014 → 2580       ← 链内容缩小 ≈ 删除量（7014−4440≈2574）
+chain_tokens: 7026 → 2592       ← 链内容缩小 ≈ 删除量（7026−4440=2586，
+                                  壳开销 +6）
 engine_cached_blocks: 4 → 1     ← 该会话占用的完整块变少
 block_ids: 4 个块号 → 1 个新块号 ← 新块号 = 手术注入的紧凑链块
 engine hash_map: 16 → 20        ← 紧凑块已注册（下轮命中的来源）
@@ -137,11 +138,11 @@ prompt = 2594        ← 不变（已删内容不复活）
 cached = 1536        ← 命中保持！1536 = 压缩链(2594 tok)的全部完整块
 ```
 
-## 判定汇总（两个问题各自的答案；实测行 = 2026-10-29 双实例 A + TP=4 单实例两拓扑验证）
+## 判定汇总（两个问题各自的答案；实测行 = 2026-10-31 qwen3_xml 方言，TP=4 单实例）
 
 | 问题 | 判定 | 实测数据 |
 |---|---|---|
-| **真的删除了吗** | T1 后 inspect：链 token 降 ≈ deleted；块数 4→1；块号换新 | T1 deleted=4440 ↔ chain 7014→2580，blocks 4→1 |
+| **真的删除了吗** | T1 后 inspect：链 token 降 ≈ deleted；块数 4→1；块号换新 | T1 deleted=4440 ↔ chain 7026→2592，blocks 4→1 |
 | **删除后还能命中吗** | T2/T3 的 cached = 1536（= 紧凑链唯一完整块），且 prompt 不回涨 | T1 cached=6144 → T2 cached=1536（紧凑块立即命中）→ T3 保持 |
 
 （自动化校验：`bash deploy/verify_edit_bodies.sh` 跑同一序列（独立

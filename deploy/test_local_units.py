@@ -8,9 +8,12 @@
   materialize.materialize    标记剥离 + 空壳保留 / 渲染字节不变式
                               （标记不改变渲染；剥离 = 段文本精确移除）
                               / 段定位产出（pos/ref/occurrence 文档序）
-  materialize 新旧对拍       materialize_corpus 语料经契约 v1 参照
-                              （legacy_materialize_v1，裸常量）与 v2 实现
-                              （对象形态）双算，渲染与段注册逐项相等
+                              / qwen3_xml 方言（tool 消息独立 role:"tool"、
+                              内容 strip、工具调用 XML 序列化）
+  渲染逐字节对拍             （qwen3_xml 验收）→ deploy/
+                              test_render_parity_local.py（对着
+                              qwen36_chat_template.jinja 快照；旧版
+                              legacy hermes 对拍已随方言迁移退役）
   ledger（memory 后端）     只增/幂等并集 / 按需读 / TTL 清扫
   state.SessionRegistry      record/get 原子性 / LRU 上限
 
@@ -190,35 +193,59 @@ check("同内容重复：occurrence 1/2 消歧",
       sorted(s["occurrence"] for s in segs_dup) == [1, 2],
       [(s["pos"], s["occurrence"]) for s in segs_dup])
 
-# ---------------- materialize 新旧对拍（契约 v1 裸常量 vs v2 对象形态）----------------
-print("== materialize 新旧对拍（渲染字节 + 段注册逐项相等）==")
+# ---------------- materialize：qwen3_xml 方言（结构钉死） ----------------
+print("== materialize（qwen3_xml 方言：tool 独立消息 + XML 工具调用）==")
 
-legacy = load_path("legacy_materialize_v1",
-                   os.path.join(HERE, "legacy_materialize_v1.py"))
-corpus = load_path("materialize_corpus",
-                   os.path.join(HERE, "materialize_corpus.py"))
-for case in corpus.CASES:
-    msgs_old, tools, strip = corpus.concretize(case, "delete")
-    msgs_new, _, _ = corpus.concretize(case, {"type": "delete"})
-    try:
-        out_old, segs_old = legacy.materialize(
-            msgs_old, tools=tools, strip_positions=strip)
-        old_err = None
-    except Exception as e:
-        out_old, segs_old, old_err = None, None, repr(e)
-    try:
-        out_new, segs_new = mat.materialize(
-            msgs_new, tools=tools, strip_positions=strip)
-        new_err = None
-    except Exception as e:
-        out_new, segs_new, new_err = None, None, repr(e)
-    if old_err or new_err:
-        check(f"对拍 {case['name']}（异常口径一致）",
-              (old_err is None) == (new_err is None),
-              f"old={old_err} new={new_err}")
-        continue
-    check(f"对拍 {case['name']}", out_new == out_old and segs_new == segs_old,
-          f"out diff={out_new != out_old}, segs diff={segs_new != segs_old}")
+xml_msgs = [
+    {"role": "system", "content": "sys"},
+    {"role": "user", "content": "Q"},
+    {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function",
+         "function": {"name": "query",
+                      "arguments": '{"k": "v", "n": 4}'}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "B"},
+    {"role": "user", "content": "总结"},
+]
+XML_TOOLS = [{"type": "function", "function": {
+    "name": "query", "description": "查询",
+    "parameters": {"type": "object",
+                   "properties": {"k": {"type": "string"}}}}}]
+out_x, segs_x = mat.materialize(xml_msgs, tools=XML_TOOLS)
+sys_x = out_x[0]
+check("system 组装：tools preamble 在前、文本在后",
+      sys_x["content"].startswith("# Tools")
+      and sys_x["content"].endswith("\n\nsys")
+      and '{"type": "function"' in sys_x["content"]
+      and '"查询"' in sys_x["content"], sys_x["content"][:60])
+asst_x = next(m for m in out_x if m["role"] == "assistant")
+check("assistant tool_calls → XML（参数字符串原样、非字符串 tojson）",
+      asst_x["content"].startswith("<")
+      and "<function=query>" in asst_x["content"]
+      and "<parameter=k>\nv\n</parameter>" in asst_x["content"]
+      and "<parameter=n>\n4\n</parameter>" in asst_x["content"],
+      asst_x["content"])
+tool_x = [m for m in out_x if m["role"] == "tool"]
+check("tool 消息独立 role:tool + tool_call_id 透传",
+      len(tool_x) == 1 and tool_x[0]["tool_call_id"] == "c1",
+      [m.get("role") for m in out_x])
+no_sys, _ = mat.materialize(xml_msgs[1:], tools=XML_TOOLS)
+check("无 system 文本：preamble 独立成块",
+      no_sys[0]["role"] == "system" and no_sys[0]["content"].startswith(
+          "# Tools") and no_sys[0]["content"].endswith("</IMPORTANT>"),
+      no_sys[0]["content"][:40])
+sp_x, _ = mat.materialize([
+    {"role": "user", "content": "Q"},
+    {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function",
+         "function": {"name": "query", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "  R  ",
+     "cache_control": MARK}],
+    strip_positions={"2"})
+ts_x = [m for m in sp_x if m["role"] == "tool"]
+check("tool 内容 strip（段可定位）+ 剥离保壳",
+      ts_x and ts_x[0]["content"] == ""
+      and any(isinstance(m.get("content"), str) and "R" not in m["content"]
+              for m in sp_x if m["role"] == "tool"), "")
 
 # ---------------- ledger（memory 后端）----------------
 print("== ledger memory 后端（只增/幂等/读/TTL）==")

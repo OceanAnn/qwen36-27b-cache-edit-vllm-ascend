@@ -33,7 +33,8 @@ invasive-cache-edit/
 │                            #   test_openai_contract.py 契约冒烟（含 S2b 删除量对账）/
 │                            #   test_multi_instance.py 多实例用例 / replay_openai.py
 │                            #   三臂回放（含删除量对账）/ test_local_units.py +
-│                            #   test_materialize_parity.py 本地套件）
+│                            #   test_render_parity_local.py 本地套件（qwen3_xml
+│                            #   方言逐字节对拍，对 qwen36_chat_template.jinja 快照）
 ├── docs/
 │   ├── cache-delete-api.md  # ★ 接口契约（在位标记 + 多实例行为表）
 │   ├── replay-test-report.md  # 真实轨迹回放报告（精度 + 性能）
@@ -224,6 +225,57 @@ invasive-cache-edit/
     `docs/plugin-vs-invasive-report.md`
   - 过程修复：插件 `worker_ops.py` 移植侵入式多布局版（v1 硬编码
     单 KV 头 → TP=2 双实例崩；同时获得 310P NZ 兼容）
+- [x] **Phase 10** qwen3_xml 方言迁移（渲染侧逐字节对齐原生模板 +
+  输出侧 tool parser 接入托管路径）✓（2026-10-31，10007 卡 0-3
+  910B3 TP=4 实测；20002 前四卡被同事占用且宿主级 pkill 三杀 serve
+  后转场）：
+  - **materialize.py 渲染机器整体切换**（5 处，双树同步）：
+    `_serialize_assistant` → XML 工具调用形态（chat_template.jinja
+    L105-130 逐字节移植：首块 content 非空白前置 `\n\n`、块间 `\n`、
+    `<parameter=k>\nvalue\n</parameter>`、参数值字符串原样/非字符串
+    tojson）+ `_fmt_arg` 新增；`_tools_text` → 原生 preamble 复刻
+    （`# Tools\n\n<tools>` + 逐工具 tojson + 输出教程 IMPORTANT 段），
+    `normalize_tools` 退役；system 组装顺序翻转（preamble 在前、
+    文本在后 `\n\n` 分隔）；tool 消息 → 独立 `role:"tool"`（模板负责
+    wrapper 包装与连续合并），pending 并入机器退役；段文本 = 内容
+    strip（模板对 tool content 亦 trim），剥离保壳（content=""）≡
+    手术删 span 留空 wrapper 壳
+  - **flow.py 输出侧 parser 接入**（qwen3_xml 等方言，与原生同款
+    机器/门控）：`_tool_parser_ctx`（parser_cls 构造 + tools/
+    tool_choice 门控）/`_tool_calls_wire`/`_dm_tool_calls_wire`；非流式
+    `parse(text, request, enable_auto_tools=, model_output_token_ids=)`
+    → message.tool_calls + finish_reason="tool_calls"；流式增量
+    `parse_delta(delta_text=, delta_token_ids=, request=,
+    prompt_token_ids=, finished=)` → delta.tool_calls 下发、工具文本
+    抑制；**过程修复**：嵌套生成器闭包陷阱（降级赋值使 `tparser`
+    变 gen() 局部变量 → 全部流式请求 UnboundLocalError 中途夭折，
+    S7/C5/C7 8 项连坐）——进 gen() 先做 `tp = tparser` 局部快照
+  - **验收体系升级**：旧"对旧实现对拍"（test_materialize_parity.py /
+    legacy_materialize_v1.py / materialize_corpus.py 三件套退役删除）
+    → 新"对原生模板对拍"：`deploy/test_render_parity_local.py`（本地
+    jinja 复刻 transformers 环境，13 项：完整链/压缩保壳/剥离≡手术/
+    无 system+tools/双 tool_call+连续 tool/双 tool 剥离其一/user 消息
+    与块级保壳/真实语料 t1，**逐字节一致**）+ `deploy/
+    qwen36_chat_template.jinja` 权威快照入库（base64 传输防显示层吞
+    标签）+ diag_render_diff.py 升级保壳口径（[3] 保壳必须逐字节
+    一致 + [3b] 整删参考分叉）
+  - **10007 实测全绿**（QWEN36_TOOL_PARSER=qwen3_xml）：diag_\
+    tool_parser 托管线 **tool_calls=YES finish=tool_calls → PASS**
+    （历史对照：旧 hermes 方言下托管线 finish=stop + 原始 JSON 文本，
+    qwen3_xml 认不出）；冒烟 **46/46**（含 S2b 删除量对账 4439）；
+    verify_plain_hit 场景 1 保壳口径**渲染逐字节一致 12952 chars**
+    （旧 hermes 方言 0 块可命中——跨管线命中性兑现）+ 场景 2 hash_map
+    铁证命中；并发 **24/24**；test_edit_blocks v2 化（cache_edit_id→
+    session_id、裸常量→对象标记）后 **5/5**；CPU diag 双场景
+    压缩链≡原生保壳 PASS（语料 7032/2592）
+  - **数字校准**（XML 渲染整体 +12~22 tok）：t0 7026（旧 7014）/t1
+    7032（旧 7020）→压缩 2592（旧 2580）/t2/t3 7046→压缩 2606（旧
+    2584）；edit_bodies README + test_concurrency（C2/C3/C4）+
+    test_edit_blocks 同步
+  - **已知差异（记录不修）**：user/assistant content parts 数组段间
+    拼接 `"\n"` vs 原生模板无分隔拼接（遗留内部口径，非 tool 相关）；
+    对话以 tool 消息结尾时尾随 assistant 消息 thinking 格式跨轮翻转
+    （模板 multi_step_tool 逻辑，预存在；追平守卫安全降级全量 prefill）
 
 ### 对拍结果（2026-10-25，镜像 nightly-releases-v0.25.1rc-openeuler / vLLM 0.25.1 / vllm-ascend 0.25.1rc2.dev2 / 910B3）
 

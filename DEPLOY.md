@@ -128,8 +128,9 @@ ssh -p 10007 root@121.37.53.41 docker exec cache-edit-dev \
 不足 2 块会得到假故障）。
 
 本地无依赖单测（任意机器可跑）：`python deploy/test_local_units.py`
-（53 项，含 materialize 新旧对拍固化）+
-`python deploy/test_materialize_parity.py`（40 项对拍）。
+（38 项，含 qwen3_xml 方言结构钉死）+
+`python deploy/test_render_parity_local.py`（13 项渲染逐字节对拍，
+对着 `deploy/qwen36_chat_template.jinja` 权威快照；需 jinja2）。
 
 ## 5b. 多实例验证（双实例 + 共享账本）
 

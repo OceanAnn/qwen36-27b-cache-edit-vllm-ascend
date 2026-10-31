@@ -77,11 +77,22 @@ def main():
     text_comp = tok.apply_chat_template(eff_comp, **kw)
     ids_comp = enc(text_comp)
 
-    # [3] 原生模板（同逻辑 ACD：去掉 B 消息）
-    plain_msgs = [m for i, m in enumerate(SMALL) if i != TOOL_MSG_IDX]
+    # [3] 原生模板（同逻辑 ACD：B 保壳——保留空 content 的 tool 消息；
+    #     手术后的 KV 链与普通请求渲染必须逐字节一致——qwen3_xml 验收）
+    plain_msgs = [dict(m) for m in SMALL]
+    plain_msgs[TOOL_MSG_IDX] = {
+        "role": "tool", "tool_call_id": SMALL[TOOL_MSG_IDX]["tool_call_id"],
+        "content": ""}
     text_native = tok.apply_chat_template(
         norm_for_template(plain_msgs), tools=TOOLS, **kw)
     ids_native = enc(text_native)
+
+    # [3b] 原生模板（B 整条丢弃——客户端若直接删消息会渲染成什么样；
+    #      与压缩链差一个空壳块，仅参考）
+    plain_drop = [m for i, m in enumerate(SMALL) if i != TOOL_MSG_IDX]
+    text_drop = tok.apply_chat_template(
+        norm_for_template(plain_drop), tools=TOOLS, **kw)
+    ids_drop = enc(text_drop)
 
     # B 段独立编码（被删内容的 token）
     b_text = SMALL[TOOL_MSG_IDX]["content"]
@@ -116,10 +127,11 @@ def main():
           f"中间被移除 {len(ids_full) - len(ids_comp)} tok ≈ B 段"
           f"（{len(ids_b)}）——删除保真：仅 B 的内容消失，其余逐字节不动")
 
-    # 对照 2：[2] vs [3]
+    # 对照 2：[2] vs [3] —— 压缩链与原生渲染逐 token 分歧在哪（跨管线命中性）。
+    # 验收口径：保壳语义下 [2] ≡ [3]（逐字节一致）；[3b] 整条丢弃仅参考。
     print()
     print("=" * 70)
-    print("对照 2：[2] 压缩链 vs [3] 原生渲染 —— 跨管线命中性")
+    print("对照 2：[2] 压缩链 vs [3] 原生渲染（B 保壳）—— 跨管线命中性")
     n2 = min(len(ids_comp), len(ids_native))
     d = next((i for i in range(n2) if ids_comp[i] != ids_native[i]), n2)
     print(f"  共同前缀：{d} token；分歧点后首个 8 token 对照：")
@@ -128,8 +140,12 @@ def main():
     for i in range(max(0, d - 2), min(n2, d + 8)):
         same = "✓" if i < d else ("✗" if i == d else "")
         print(f"  {i:>4}  {t_c[i]:<26}  {t_n[i]:<26}  {same}")
-    print(f"  共同前缀 {d} token {'<' if d < 1536 else '≥'} 1 块（1536）"
-          f" → 可命中完整块数 = {d // 1536}")
+    ok = (ids_comp == ids_native)
+    print(f"  验收：压缩链 ≡ 原生保壳渲染 → "
+          f"{'PASS（逐字节一致）' if ok else 'FAIL（见上方分歧点）'}")
+    nd = min(len(ids_comp), len(ids_drop))
+    dd = next((i for i in range(nd) if ids_comp[i] != ids_drop[i]), nd)
+    print(f"  参考：[3b] B 整条丢弃 → 共同前缀 {dd} token（差一个空壳）")
 
     # ---------------- 真实语料（数字版） ----------------
     print()
@@ -146,16 +162,23 @@ def main():
         t1["messages"], tools=None, strip_positions={"3"})
     t_c2 = tok.apply_chat_template(eff_c, **kw)
     i_c2 = enc(t_c2)
-    msgs_plain = [m for i, m in enumerate(t1["messages"]) if i != 3]
-    t_n2 = tok.apply_chat_template(norm_for_template(msgs_plain), **kw)
+    # 原生·保壳（空 content 的 tool 消息——验收必须与压缩链逐字节一致）
+    msgs_shell = [dict(m) for m in t1["messages"]]
+    msgs_shell[3] = {"role": "tool",
+                     "tool_call_id": t1["messages"][3]["tool_call_id"],
+                     "content": ""}
+    t_n2 = tok.apply_chat_template(norm_for_template(msgs_shell), **kw)
     i_n2 = enc(t_n2)
     n3 = min(len(i_c2), len(i_n2))
     d3 = next((i for i in range(n3) if i_c2[i] != i_n2[i]), n3)
     print(f"  物化·完整 ABCD : {len(i_f)} tokens")
     print(f"  物化·压缩链 ACD: {len(i_c2)} tokens（删除 {len(i_f)-len(i_c2)}）")
     print(f"  原生·渲染 ACD  : {len(i_n2)} tokens")
+    ok3 = (i_c2 == i_n2)
     print(f"  [2]vs[3] 共同前缀 {d3} token → 可命中完整块 {d3 // 1536}"
           f"（{d3 % 1536} token 不足一块）")
+    print(f"  验收：压缩链 ≡ 原生保壳渲染 → "
+          f"{'PASS（逐字节一致）' if ok3 else 'FAIL'}")
 
 
 if __name__ == "__main__":

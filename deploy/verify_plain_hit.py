@@ -11,11 +11,12 @@
   KV 前缀缓存按内容寻址、与请求形态无关——命中的唯一条件是：
   普通请求的原生模板渲染字节 == 托管压缩链字节。两个场景：
 
-  场景 1（tool 形态，edit_bodies 语料）：B 是 tool 结果。实测分叉——
-    vLLM 原生模板把 assistant tool_calls 渲染为 XML 形态
-    （<function=query><parameter=k>…），托管物化层渲染为 hermes JSON
-    形态（{"name": …, "arguments": …}）→ token 流自 tool_call 处分叉，
-    共同前缀 < 1 块 → 0 命中。该分歧与删除无关（不删也一样）。
+  场景 1（tool 形态，edit_bodies 语料）：B 是 tool 结果。qwen3_xml 方言
+    （2026-10-31 迁移）起托管物化与原生模板逐字节一致：
+    - 普通请求保留空 content 的 tool 消息（保壳——与手术后链同构）→
+      渲染逐字节一致 → 命中压缩链全部完整块；
+    - 普通请求整条丢弃 B 消息 → 差一个空 wrapper 壳 → 分叉于壳所在块
+      （参考口径，不作为验收）。
 
   场景 2（纯文本形态，无 tool_calls）：B 是 user 消息 content parts 中
     的一个 text part（块级标记）。托管剥离该 part 后消息内容 = 其余
@@ -141,19 +142,34 @@ def scene1_tool(tok):
     print(f"      回执（嵌套）= {ptd.get('cache_deleted_input_tokens')} "
           f"顶层 = {u.get('cache_deleted_input_tokens')}（应为 None）")
 
-    plain_msgs = [m for i, m in enumerate(t1b["messages"]) if i != 3]
-    plain = {"model": MODEL, "messages": plain_msgs,
+    # 保壳口径（主验收）：普通请求保留空 content 的 tool 消息——
+    # 与手术后链同构，渲染应逐字节一致
+    shell_msgs = [dict(m) for m in t1b["messages"]]
+    shell_msgs[3] = {"role": "tool",
+                     "tool_call_id": t1b["messages"][3]["tool_call_id"],
+                     "content": ""}
+    plain = {"model": MODEL, "messages": shell_msgs,
              "max_tokens": 8, "temperature": 0,
              "chat_template_kwargs": {"enable_thinking": False}}
     st, r = chat(plain)
-    mrep("1c 普通 ACD 第1次", st, r)
+    mrep("1c 普通 ACD·保壳 第1次", st, r)
     st, r = chat(plain)
-    mrep("1c 普通 ACD 第2次", st, r)
+    mrep("1c 普通 ACD·保壳 第2次", st, r)
     print("      （原生 usage 不报 cached_tokens——命中性见下方对账）")
 
-    tn, tm = render_pair(tok, plain_msgs, t1b["messages"], {"3"})
+    tn, tm = render_pair(tok, shell_msgs, t1b["messages"], {"3"})
     print(f"      原生 {len(tn)} chars vs 托管压缩链 {len(tm)} chars")
-    diff_report("tool 形态", tn, tm)
+    diff_report("tool 形态·保壳", tn, tm)
+
+    # 参考口径：整条丢弃 B（客户端直接删消息）→ 差一个空 wrapper 壳
+    drop_msgs = [m for i, m in enumerate(t1b["messages"]) if i != 3]
+    plain_d = {"model": MODEL, "messages": drop_msgs,
+               "max_tokens": 8, "temperature": 0,
+               "chat_template_kwargs": {"enable_thinking": False}}
+    st, r = chat(plain_d)
+    mrep("1d 普通 ACD·整删（参考）", st, r)
+    tn2, tm2 = render_pair(tok, drop_msgs, t1b["messages"], {"3"})
+    diff_report("tool 形态·整删（参考，分叉于空壳所在块）", tn2, tm2)
 
 
 def scene2_plain_parts(tok):

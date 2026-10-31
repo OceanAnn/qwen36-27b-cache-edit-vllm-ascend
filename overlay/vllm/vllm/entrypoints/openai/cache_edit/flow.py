@@ -250,6 +250,58 @@ async def _execute_fresh(eng, ids, fresh_spans, segments):
         return [], [{"error": str(e)}], None
 
 
+# ---------------- 输出侧 tool parser（qwen3_xml 等方言） ----------------
+def _tool_parser_ctx(serving_chat, request, tok, ctk):
+    """构造输出侧 parser（与原生 chat serving 同款机器/门控）。
+
+    未配置 parser / 不带 tools / tool_choice=none → None（原始文本路径）。
+    parser.init 失败 → None + 日志（降级不报错）。
+    """
+    pc = getattr(serving_chat, "parser_cls", None)
+    auto = getattr(serving_chat, "enable_auto_tools", False)
+    if pc is None or not auto or not request.tools:
+        return None
+    if request.tool_choice == "none":
+        return None
+    try:
+        return pc(tok, request.tools,
+                  chat_template_kwargs=dict(ctk or {}),
+                  model_config=getattr(serving_chat, "model_config", None))
+    except Exception as e:
+        _log(f"tool parser init failed ({e!r}); raw content path")
+        return None
+
+
+def _tool_calls_wire(calls):
+    """parser.parse 的 ToolFunction 列表 → OpenAI wire 形态 tool_calls。"""
+    out = []
+    for tc in calls or []:
+        fn = getattr(tc, "function", None) or tc
+        out.append({
+            "id": getattr(tc, "id", None)
+                  or f"chatcmpl-tool-{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {"name": getattr(fn, "name", "") or "",
+                         "arguments": getattr(fn, "arguments", "") or ""},
+        })
+    return out
+
+
+def _dm_tool_calls_wire(tcs):
+    """parse_delta 的 ChoiceDeltaToolCall 列表 → 可 JSON 化 dict 列表。"""
+    out = []
+    for tc in tcs or []:
+        if hasattr(tc, "model_dump"):
+            try:
+                out.append(tc.model_dump(exclude_unset=True,
+                                         exclude_none=True))
+                continue
+            except Exception:
+                pass
+        out.append(tc if isinstance(tc, dict) else dict(tc))
+    return out
+
+
 # ---------------- chat 托管主入口 ----------------
 async def handle_chat(serving_chat, request, raw_request=None):
     """带在位删除标记的 /v1/chat/completions 处理（先答后删 + 多实例）。
@@ -340,17 +392,38 @@ async def handle_chat(serving_chat, request, raw_request=None):
     rid = f"chatce-{uuid.uuid4().hex[:12]}"
     sampling = SamplingParams(temperature=temperature, max_tokens=max_tokens)
 
+    # ---- 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款
+    #      机器/门控——带 tools 且 serve 配了 parser 时解析 tool_calls）----
+    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
+
     if request.stream:
         return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
                                      sid, model, sampling, strip_all,
-                                     sorted(fresh), carried_local, catchup)
+                                     sorted(fresh), carried_local, catchup,
+                                     tparser, request)
 
-    out_text, cached, n_gen = "", 0, 0
+    out_text, cached, n_gen, gen_ids = "", 0, 0, []
     async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
         if out.outputs:
             out_text = out.outputs[0].text
             n_gen = len(out.outputs[0].token_ids)
+            gen_ids = list(out.outputs[0].token_ids)
         cached = max(cached, _read_cached(out))
+
+    tool_calls, content_out, finish = None, out_text, "stop"
+    if tparser is not None:
+        try:
+            _reasoning, c_parsed, calls = tparser.parse(
+                out_text, request,
+                enable_auto_tools=getattr(serving_chat,
+                                           "enable_auto_tools", False),
+                model_output_token_ids=gen_ids)
+            if calls:
+                tool_calls = _tool_calls_wire(calls)
+                content_out = c_parsed or ""
+                finish = "tool_calls"
+        except Exception as e:
+            _log(f"tool parse failed ({e!r}); raw content fallback")
 
     # ---- 7) 术后 fresh 手术 + 注册 + 账本写透 ----
     deleted, edit_errors, compact = await _execute_fresh(
@@ -362,12 +435,14 @@ async def handle_chat(serving_chat, request, raw_request=None):
         await _LEDGER.append(sid, set(fresh))   # 响应前写透（claim 语义）
 
     del_tok = sum(d["tokens"] for d in deleted)
+    message = {"role": "assistant", "content": content_out}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
     return {
         "id": rid, "object": "chat.completion",
         "created": int(time.time()), "model": model,
-        "choices": [{"index": 0, "finish_reason": "stop",
-                     "message": {"role": "assistant",
-                                 "content": out_text}}],
+        "choices": [{"index": 0, "finish_reason": finish,
+                     "message": message}],
         "usage": {"prompt_tokens": len(ids),
                   "completion_tokens": n_gen,
                   "total_tokens": len(ids) + n_gen,
@@ -386,7 +461,8 @@ async def handle_chat(serving_chat, request, raw_request=None):
 
 # ---------------- 流式路径 ----------------
 def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
-                          sampling, strip_all, fresh, carried_local, catchup):
+                          sampling, strip_all, fresh, carried_local, catchup,
+                          tparser=None, request=None):
     """流式 chat.completion.chunk（SSE）——先答后删 + 追平/回执契约。
 
     进入本函数时分类/追平/有效 prompt 已完成；流中仅生成增量。正常完成
@@ -397,6 +473,10 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
     尾帧 cache_marks 与非流式对齐：fresh / carried_local / caught_up
     三态齐全（catchup 轮不再显示为空 marks——2026-10-30 事故的
     可观测性修复）。
+
+    输出侧 tool parser（qwen3_xml 等）：parse_delta 增量驱动（与原生
+    同款）——content 照常流式，工具调用文本被抑制并以 delta.tool_calls
+    增量下发；解析失败降级回原始文本流。
     """
     from starlette.responses import StreamingResponse
 
@@ -414,6 +494,13 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                    "delta": {"role": "assistant", "content": ""},
                    "finish_reason": None}]})
         try:
+            # 闭包陷阱规避：tparser 在本生成器内会被降级赋值（parse_delta
+            # 失败 → None），先绑定局部快照——否则 Python 作用域把它当
+            # gen() 局部变量，首轮读取即 UnboundLocalError（2026-10-31
+            # 10007 实测事故：全部流式请求中途夭折）
+            tp = tparser
+            prev_ntok = 0
+            tools_seen = False
             async for out in eng.generate({"prompt_token_ids": ids},
                                            sampling, rid):
                 cached = max(cached, _read_cached(out))
@@ -425,7 +512,38 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                     delta = o.text[len(out_text):]
                 else:
                     delta = o.text
+                dtok = list(o.token_ids)[prev_ntok:]
+                prev_ntok = len(o.token_ids)
                 out_text = o.text
+                if tp is not None:
+                    # parse_delta 增量驱动：content 照常流出；工具调用
+                    # 文本被抑制、以 delta.tool_calls 增量下发
+                    dm = None
+                    try:
+                        dm = tp.parse_delta(
+                            delta_text=delta, delta_token_ids=dtok,
+                            request=request, prompt_token_ids=list(ids),
+                            finished=o.finish_reason is not None)
+                    except Exception as e:
+                        _log(f"parse_delta failed ({e!r}); raw stream")
+                        tp = None
+                    if dm is not None:
+                        c = getattr(dm, "content", None)
+                        if c:
+                            yield sse({**base, "choices": [{"index": 0,
+                                       "delta": {"content": c},
+                                       "finish_reason": None}]})
+                        tcs = getattr(dm, "tool_calls", None)
+                        if tcs:
+                            tools_seen = True
+                            yield sse({**base, "choices": [{"index": 0,
+                                       "delta": {"tool_calls":
+                                                 _dm_tool_calls_wire(tcs)},
+                                       "finish_reason": None}]})
+                    if o.finish_reason:
+                        finish = o.finish_reason
+                        break
+                    continue
                 if delta:
                     yield sse({**base, "choices": [{"index": 0,
                                "delta": {"content": delta},
@@ -435,6 +553,8 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                     break
             if finish is None:
                 finish = "stop"
+            if tools_seen and finish == "stop":
+                finish = "tool_calls"
             # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
             deleted, edit_errors, compact = await _execute_fresh(
                 eng, ids, fresh_spans, segments)
