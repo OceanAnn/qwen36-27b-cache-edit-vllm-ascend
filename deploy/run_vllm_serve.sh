@@ -86,6 +86,14 @@ if [ -n "${QWEN36_QUANT:-}" ]; then QUANT_FLAG="--quantization ${QWEN36_QUANT}";
 LM_ONLY_FLAG=""
 if [ "${QWEN36_LM_ONLY:-0}" = "1" ]; then LM_ONLY_FLAG="--language-model-only"; fi
 
+# tool parser（可选）：QWEN36_TOOL_PARSER=qwen3_xml 时开自动工具调用
+# 解析（输出侧 parser；对 cache-edit 输入侧物化无影响——见
+# deploy/diag_tool_parser.py 的管线对照实验）
+TOOL_FLAGS=""
+if [ -n "${QWEN36_TOOL_PARSER:-}" ]; then
+  TOOL_FLAGS="--enable-auto-tool-choice --tool-call-parser ${QWEN36_TOOL_PARSER}"
+fi
+
 nohup vllm serve "$MODEL" \
   --served-model-name qwen36-27b \
   --tensor-parallel-size "$TP" \
@@ -97,6 +105,7 @@ nohup vllm serve "$MODEL" \
   $DTYPE_FLAG \
   $QUANT_FLAG \
   $LM_ONLY_FLAG \
+  $TOOL_FLAGS \
   --port "$PORT" \
   > /tmp/vllm_serve.log 2>&1 &
 
