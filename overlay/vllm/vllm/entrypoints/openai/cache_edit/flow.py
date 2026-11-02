@@ -129,6 +129,81 @@ def _locate_segments(segments, wanted, text, tok):
     return out
 
 
+def _recompact(ids, spans, tok):
+    """删除 spans 后重 tokenize 边界，返回 (compact_ids, src_of, delta_of)。
+
+    引擎侧 _build_compact 是纯 token 列表拼接：删 span 后，边界两侧相邻
+    token（如 '<tool_response>' 空壳的 '\\n' + '\\n'）在全新 tokenize 下会
+    被 BPE 合并成一个 token（'\\n\\n'）。若 compact 链沿用拼接结果，块哈希
+    与下一轮物化剥离（content=""）的 fresh tokenization 不一致 → t2 首块
+    miss（cached=0，hermes 无壳故无此问题）。
+
+    这里对拼接结果 decode→encode 一次，得到对齐新 tokenization 的
+    compact_ids；并按 C_un→C_retok 的合并关系重建 src_of/delta_of（合并会
+    令后续位置的源映射与旋转量顺延 +(k-m)）。
+    """
+    spans = sorted(spans)
+    # 1) 纯拼接 compact + 删除型映射（与引擎 _compact_map/_build_compact 一致）
+    src_un, delta_un = [], []
+    i, cumdel = 0, 0
+    for A, B in spans:
+        while i < A:
+            src_un.append(i)
+            delta_un.append(cumdel)
+            i += 1
+        cumdel += B - A
+        i = B
+    while i < len(ids):
+        src_un.append(i)
+        delta_un.append(cumdel)
+        i += 1
+    C_un, pos = [], 0
+    for A, B in spans:
+        C_un.extend(ids[pos:A])
+        pos = B
+    C_un.extend(ids[pos:])
+
+    # 2) 重 tokenize 修边界合并
+    compact_ids = tok.encode(tok.decode(C_un), add_special_tokens=False)
+
+    # 3) C_un → compact_ids 对齐，重建 src_of/delta_of
+    src_of, delta_of = [], []
+    i = j = 0
+    extra = 0
+    n_un = len(C_un)
+    n_ret = len(compact_ids)
+    while i < n_un:
+        if j < n_ret and C_un[i] == compact_ids[j]:
+            src_of.append(src_un[i])
+            delta_of.append(delta_un[i] + extra)
+            i += 1
+            j += 1
+            continue
+        merged_at = False
+        for k in range(2, 6):
+            if i + k > n_un:
+                break
+            merged = tok.encode(tok.decode(C_un[i:i + k]),
+                                add_special_tokens=False)
+            if j + len(merged) <= n_ret and merged == compact_ids[j:j + len(merged)]:
+                m = len(merged)
+                for _ in range(m):
+                    src_of.append(src_un[i])
+                    delta_of.append(delta_un[i] + extra)
+                extra += k - m
+                i += k
+                j += m
+                merged_at = True
+                break
+        if not merged_at:
+            # 理论不可达（重 tokenize 只合并不拆分）；防御性退化
+            src_of.append(src_un[i])
+            delta_of.append(delta_un[i] + extra)
+            i += 1
+            j += 1
+    return compact_ids, src_of, delta_of
+
+
 # ---------------- 错误与分流 ----------------
 def _err(code, msg):
     return {"error": {"message": msg, "type": "cache_edit_error",
@@ -208,8 +283,12 @@ async def _catchup(eng, tok, sid, request, messages, chain, local,
         return False
     spans = _locate_segments(segs_local, catchup, text_local, tok)
     span_list = sorted(spans[p] for p in catchup)
+    compact_ids, src_of, delta_of = _recompact(list(chain), span_list, tok)
     rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(chain),
-                                 "spans": span_list})
+                                 "spans": span_list,
+                                 "compact_ids": compact_ids,
+                                 "src_of": src_of,
+                                 "delta_of": delta_of})
     if rec.get("status") != "ok":
         raise RuntimeError(f"catchup surgery failed: {rec.get('error')}")
     compact = rec.get("compact_ids") or []
@@ -233,8 +312,13 @@ async def _execute_fresh(eng, ids, fresh_spans, segments):
     refs = {s["pos"]: s["ref"] for s in segments}
     span_list = sorted(fresh_spans.values())
     try:
+        tok = _get_tokenizer()
+        compact_ids, src_of, delta_of = _recompact(list(ids), span_list, tok)
         rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(ids),
-                                     "spans": span_list})
+                                     "spans": span_list,
+                                     "compact_ids": compact_ids,
+                                     "src_of": src_of,
+                                     "delta_of": delta_of})
         if rec.get("status") != "ok":
             raise RuntimeError(f"surgery failed: {rec.get('error')}")
         compact = rec.get("compact_ids") or []

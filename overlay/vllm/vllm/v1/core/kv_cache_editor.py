@@ -115,16 +115,21 @@ class KVCacheEditor:
         return blk[0] if blk else None
 
     # ---------------- 手术 ----------------
-    def delete_spans(self, orig_ids, spans):
+    def delete_spans(self, orig_ids, spans, compact_ids=None, src_of=None,
+                     delta_of=None):
         """一次手术删除多个不重叠 span（[(A,B),...]）。
 
         旋转按每行净平移 R(−Δ) 分解（前缀行 0 恒等），与逐段手术数学
         等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))）。
+        compact_ids/src_of/delta_of：API 侧重 tokenize 后的对齐结果（修
+        边界 BPE 合并），缺省时退化为引擎内纯拼接（旧行为）。
         返回回执（含 compact_ids + spans）。
         """
-        return self._do_surgery(orig_ids, [tuple(s) for s in spans])
+        return self._do_surgery(orig_ids, [tuple(s) for s in spans],
+                                compact_ids, src_of, delta_of)
 
-    def _do_surgery(self, orig_ids, spans):
+    def _do_surgery(self, orig_ids, spans, compact_ids=None, src_of=None,
+                    delta_of=None):
         """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
 
         orig_ids 须已完整入前缀缓存。
@@ -133,8 +138,10 @@ class KVCacheEditor:
         spans = sorted(spans)
         for A, B in spans:
             assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
-        src_of, delta_of = _compact_map(len(orig_ids), spans)
-        C = _build_compact(orig_ids, spans)
+        if src_of is None or delta_of is None:
+            src_of, delta_of = _compact_map(len(orig_ids), spans)
+        C = compact_ids if compact_ids is not None else \
+            _build_compact(orig_ids, spans)
         assert len(C) == len(src_of)
         deleted_tokens = sum(B - A for A, B in spans)
         h_orig = self.chain_hashes(orig_ids)
@@ -346,7 +353,10 @@ class KVCacheEditor:
             return out
         if op == "delete_spans":
             t0 = time.time()
-            r = self.delete_spans(msg["ids"], msg["spans"])
+            r = self.delete_spans(msg["ids"], msg["spans"],
+                                  msg.get("compact_ids"),
+                                  msg.get("src_of"),
+                                  msg.get("delta_of"))
             r.pop("verify", None)
             r["status"] = "ok"
             r["surgery_ms"] = round((time.time() - t0) * 1000, 1)
