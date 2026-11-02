@@ -270,10 +270,9 @@ else:
               f"receipt={_d.get('tokens')} expected={_exp_span} "
               f"text_head={_seg['text'][:60]!r}")
 
-print("== S3 下一轮生效（压缩 + 一次性摊销重算 + 恢复命中）==")
-# 摊销语义（与旧系统对拍一致）：术后紧凑链首次 prefill 必然重算
-#（cached 低是预期——引擎 prefix cache 此前持有的是全量链的块）；
-# S3 自身 prefill 后紧凑块入缓存，S3b（重发）恢复命中。本轮不断言 cached。
+print("== S3 下一轮生效（压缩 + 立即命中）==")
+# 手术对 compact 链重 tokenize 后，删除轮注入的紧凑块首轮即可命中
+#（cached > 0）；S3b（重发）应保持命中。下方断言 cached > 0 锁定修复。
 msgs3 = msgs2 + [{"role": "assistant", "content": ans2},
                  {"role": "user", "content": "what else"}]
 st, r3 = chat({"model": MODEL, "session_id": sid, "messages": msgs3,
@@ -291,6 +290,8 @@ check("S3 嵌套回执为 0（追平/剥离不计）",
 check("S3 标记转 carried_local = ['3', '4.0']",
       mk3.get("carried_local") == ["3", "4.0"] and mk3.get("fresh") == [],
       str(mk3))
+check("S3 恢复前缀命中（cached > 0，紧凑块首轮命中）",
+      (u3.get("cached_tokens") or 0) > 0, str(u3)[:300])
 
 print("== S3b 重发恢复命中（重算后的稳定态）==")
 st, r3b = chat({"model": MODEL, "session_id": sid, "messages": msgs3,

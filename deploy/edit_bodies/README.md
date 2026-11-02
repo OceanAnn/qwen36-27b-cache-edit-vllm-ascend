@@ -117,10 +117,11 @@ marks.carried_local = ["3"]
 cached = 1536        ← 删除轮注入的紧凑块【立即命中】（本 demo 链短，
                         紧凑链唯一的完整块当轮就注入了）
 ```
-> 尾部 ~1058 token（2594−1536）是**不足一块的部分块**——vLLM 只给
-> 完整块建哈希，任何 prompt 的尾块都永远现算，与删除无关。长链场景
-> 若注入深度没盖住全部完整块，T2 才会出现"低 cached + 一次性摊销
-> 重算"（回放报告里的现象）；本 demo 链短，直接顶格命中。
+> 尾部 ~1070 token（2606−1536）是**不足一块的部分块**——vLLM 只给
+> 完整块建哈希，任何 prompt 的尾块都永远现算，与删除无关。注：qwen3_xml
+> 壳（`<tool_response>`）较 hermes 多 ~12 token，故 t2/t3 prompt = 2606；
+> 手术对 compact 链做重 tokenize 已修 shell 边界 BPE 合并（'\n'+'\n'→'\n\n'），
+> 否则 T2 首块会全量重算（历史 cached=0 现象）。本 demo 链短，直接顶格命中。
 
 inspect（T3 后看也一样）：`chain_tokens = 2594`、
 `engine_cached_blocks = 1`、`block_ids` **与 T1 注入的紧凑块同号**
