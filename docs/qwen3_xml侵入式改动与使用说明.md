@@ -20,6 +20,8 @@
 | 9 | flow._stream_chat_response 签名 | 透传 tparser/request |
 | 10 | flow 流式循环 | 增量 parse_delta + 闭包陷阱修复 |
 
+每处改动按「修改前 / 修改后」成对展示；**修改点以行尾 `# ←` 标记**，新增能力（无修改前）单独注明。
+
 ## 一、materialize.py——输入侧：历史怎么渲染进 prompt
 
 > **为什么改**：渲染方言决定模型看到什么、以及输出什么形态。qwen3_xml parser 的输入侧配套 = 历史里的工具调用/工具结果必须与原生模板渲染的字节完全一致，模型才会延续输出 XML 工具调用（否则被历史带偏回 JSON）。
@@ -204,21 +206,50 @@ You have access to the following functions:
 
 ### 改动 4：system 组装顺序——前言在前
 
-**修改前（system 文本在前、tools 附后）**
+**修改前**
 
 ```python
+    tools = normalize_tools(tools)   # ← 内部形态转换（本次退役）
+    out = []
+    segments = []
+    msgs = list(messages or [])
+
+    # ---- system 消息 + tools 烘焙（与契约 v1 逐字一致）----
+    rest = msgs
+    sys_txt = None
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+        c = msgs[0].get("content")
+        sys_txt = c if isinstance(c, str) else \
+            "\n".join(b.get("text", "") for b in c or []
+                      if isinstance(b, dict))
+        rest = msgs[1:]
     if tools:
         t = _tools_text(tools)
-        sys_txt = (sys_txt + "\n\n" + t) if sys_txt else t
+        sys_txt = (sys_txt + "\n\n" + t) if sys_txt else t   # ← 文本在前、tools 附后
     if sys_txt is not None:
 ```
 
-**修改后（前言在前、文本在后）**
+**修改后**
 
 ```python
+    tools = list(tools or [])   # ← 仅浅拷贝（转换层退役）
+    out = []
+    segments = []
+    msgs = list(messages or [])
+
+    # ---- system 消息 + tools preamble（qwen3_xml：preamble 在前、
+    #      system 文本在后——与原生模板 tools 分支逐字节一致）----
+    rest = msgs
+    sys_txt = None
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+        c = msgs[0].get("content")
+        sys_txt = c if isinstance(c, str) else \
+            "\n".join(b.get("text", "") for b in c or []
+                      if isinstance(b, dict))
+        rest = msgs[1:]
     if tools:
         t = _tools_text(tools)
-        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t
+        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t   # ← 前言在前、文本在后（顺序翻转）
     if sys_txt is not None:
 ```
 
@@ -230,13 +261,13 @@ You have access to the following functions:
 
 ```python
     # pending：连续 tool 消息 → 并入后继 user 侧消息（渲染序 tool 结果在前）
-    pending = []   # [(raw_msg_idx, tool_msg)]
+    pending = []   # [(raw_msg_idx, tool_msg)]   # ← 收集容器（整体退役）
 
     def _tool_segs():
         """pending 里的 tool 消息 → 段列表 + 是否发生过剥离（保壳判定）。"""
         segs, dropped = [], False
         for i, t in pending:
-            txt = _serialize_content(t.get("content")) + "\n"
+            txt = _serialize_content(t.get("content")) + "\n"   # ← 带换行后缀（为并入 user 消息而设）
             if _mark_value(t) is not None:
                 pos = str(i)
                 if pos in strip:
@@ -261,13 +292,13 @@ You have access to the following functions:
         trim），无 "\\n" 后缀——手术删 span 后剩空 wrapper 壳，与
         剥离渲染（content=""）逐字节对齐（保壳语义的 wrapper 版
         ——剥离≡手术红线）。"""
-        txt = _serialize_content(t.get("content")).strip()
+        txt = _serialize_content(t.get("content")).strip()   # ← strip 后原样，无换行后缀（模板对 tool content 亦做首尾 trim）
         pos = str(i)
         if _mark_value(t) is not None:
             if pos in strip:
                 out.append({"role": "tool",
                             "tool_call_id": t.get("tool_call_id"),
-                            "content": ""})
+                            "content": ""})   # ← 剥离保壳：空壳消息保留（= 手术后剩的形态）
                 return
             segments.append({"pos": pos,
                              "ref": t.get("tool_call_id") or pos,
@@ -294,11 +325,11 @@ You have access to the following functions:
         if role == "tool":
             if not m.get("tool_call_id"):
                 raise ValueError("role:tool message missing tool_call_id")
-            pending.append((i, m))
+            pending.append((i, m))   # ← 收集（退役）
             continue
         if role == "assistant":
             if pending:
-                segs, dropped = _tool_segs()
+                segs, dropped = _tool_segs()   # ← pending 并入点（整体退役）
                 pending = []
                 _emit_user(segs, dropped)
             out.append({"role": "assistant",
@@ -314,7 +345,7 @@ You have access to the following functions:
                 raise ValueError(
                     "message-level cache_control requires string "
                     "content (mark individual parts for list content)")
-            segs, dropped = _tool_segs()
+            segs, dropped = _tool_segs()   # ← pending 并入点（整体退役）
             pending = []
             for j, b in enumerate(c):
                 if not isinstance(b, dict) or b.get("type") != "text":
@@ -338,7 +369,7 @@ You have access to the following functions:
                 raise ValueError(
                     "message-level cache_control requires string "
                     "content (mark individual parts for list content)")
-            segs, dropped = _tool_segs()
+            segs, dropped = _tool_segs()   # ← pending 并入点（整体退役）
             pending = []
             pos = str(i)
             if pos in strip:
@@ -349,7 +380,7 @@ You have access to the following functions:
             continue
         if pending:
             # 无标记字符串/空 content + 有 tool 待并：并入段机器
-            segs, dropped = _tool_segs()
+            segs, dropped = _tool_segs()   # ← pending 并入点（整体退役）
             pending = []
             if isinstance(c, str):
                 segs.append([c + "\n", None, None])
@@ -361,7 +392,7 @@ You have access to the following functions:
             continue
         # content 为 None/其他且无 pending：消息不产出（契约 v1 同款）
     if pending:
-        segs, dropped = _tool_segs()
+        segs, dropped = _tool_segs()   # ← pending 并入点（整体退役）
         _emit_user(segs, dropped)
 
 ```
@@ -378,10 +409,10 @@ You have access to the following functions:
         if role == "tool":
             if not m.get("tool_call_id"):
                 raise ValueError("role:tool message missing tool_call_id")
-            _emit_tool(i, m)
+            _emit_tool(i, m)   # ← tool 消息即时发射
             continue
         if role == "assistant":
-            out.append({"role": "assistant",
+            out.append({"role": "assistant",   # ← flush 前置块已删
                         "content": _serialize_assistant(m)})
             continue
         # ---- user / system（非首条）/ 其他角色 ----
@@ -394,7 +425,7 @@ You have access to the following functions:
                 raise ValueError(
                     "message-level cache_control requires string "
                     "content (mark individual parts for list content)")
-            segs, dropped = [], False
+            segs, dropped = [], False   # ← 不再吸收 pending
             for j, b in enumerate(c):
                 if not isinstance(b, dict) or b.get("type") != "text":
                     raise ValueError(
@@ -524,26 +555,26 @@ def _dm_tool_calls_wire(tcs):
 ```python
     # ---- 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款
     #      机器/门控——带 tools 且 serve 配了 parser 时解析 tool_calls）----
-    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
+    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)   # ← 输出侧 parser 构造
 
     if request.stream:
         return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
                                      sid, model, sampling, strip_all,
                                      sorted(fresh), carried_local, catchup,
-                                     tparser, request)
+                                     tparser, request)   # ← 透传给流式分支
 
     out_text, cached, n_gen, gen_ids = "", 0, 0, []
     async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
         if out.outputs:
             out_text = out.outputs[0].text
             n_gen = len(out.outputs[0].token_ids)
-            gen_ids = list(out.outputs[0].token_ids)
+            gen_ids = list(out.outputs[0].token_ids)   # ← 捕获生成 token ids
         cached = max(cached, _read_cached(out))
 
     tool_calls, content_out, finish = None, out_text, "stop"
     if tparser is not None:
         try:
-            _reasoning, c_parsed, calls = tparser.parse(
+            _reasoning, c_parsed, calls = tparser.parse(   # ← 与原生 serving 同参解析
                 out_text, request,
                 enable_auto_tools=getattr(serving_chat,
                                            "enable_auto_tools", False),
@@ -551,18 +582,18 @@ def _dm_tool_calls_wire(tcs):
             if calls:
                 tool_calls = _tool_calls_wire(calls)
                 content_out = c_parsed or ""
-                finish = "tool_calls"
+                finish = "tool_calls"   # ← 有工具调用 → finish 切换
         except Exception as e:
             _log(f"tool parse failed ({e!r}); raw content fallback")
 
     del_tok = sum(d["tokens"] for d in deleted)
-    message = {"role": "assistant", "content": content_out}
+    message = {"role": "assistant", "content": content_out}   # ← content = 解析余量
     if tool_calls:
-        message["tool_calls"] = tool_calls
+        message["tool_calls"] = tool_calls   # ← 条件挂载 tool_calls
     return {
         "id": rid, "object": "chat.completion",
         "created": int(time.time()), "model": model,
-        "choices": [{"index": 0, "finish_reason": finish,
+        "choices": [{"index": 0, "finish_reason": finish,   # ← 三态（stop / tool_calls）
                      "message": message}],
 ```
 
@@ -604,7 +635,7 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                 else:
                     delta = o.text
                 out_text = o.text
-                if delta:
+                if delta:   # ← 原始文本直出（无解析）
                     yield sse({**base, "choices": [{"index": 0,
                                "delta": {"content": delta},
                                "finish_reason": None}]})
@@ -618,8 +649,8 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
 **修改后**
 
 ```python
-            tp = tparser
-            prev_ntok = 0
+            tp = tparser   # ← 闭包陷阱修复：局部快照（见下方要点 1）
+            prev_ntok = 0   # ← token 指针初始化
             tools_seen = False
             async for out in eng.generate({"prompt_token_ids": ids},
                                            sampling, rid):
@@ -632,7 +663,7 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                     delta = o.text[len(out_text):]
                 else:
                     delta = o.text
-                dtok = list(o.token_ids)[prev_ntok:]
+                dtok = list(o.token_ids)[prev_ntok:]   # ← token 增量切片（引擎输出为累计制）
                 prev_ntok = len(o.token_ids)
                 out_text = o.text
                 if tp is not None:
@@ -640,13 +671,13 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                     # 文本被抑制、以 delta.tool_calls 增量下发
                     dm = None
                     try:
-                        dm = tp.parse_delta(
+                        dm = tp.parse_delta(   # ← 增量解析（与原生 streaming 同参）
                             delta_text=delta, delta_token_ids=dtok,
                             request=request, prompt_token_ids=list(ids),
                             finished=o.finish_reason is not None)
                     except Exception as e:
                         _log(f"parse_delta failed ({e!r}); raw stream")
-                        tp = None
+                        tp = None   # ← 降级置局部快照（不碰外层变量——修复核心）
                     if dm is not None:
                         c = getattr(dm, "content", None)
                         if c:
@@ -655,16 +686,16 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                                        "finish_reason": None}]})
                         tcs = getattr(dm, "tool_calls", None)
                         if tcs:
-                            tools_seen = True
+                            tools_seen = True   # ← 尾帧 finish 映射依据
                             yield sse({**base, "choices": [{"index": 0,
-                                       "delta": {"tool_calls":
+                                       "delta": {"tool_calls":   # ← 工具调用文本抑制 → 结构化增量下发
                                                  _dm_tool_calls_wire(tcs)},
                                        "finish_reason": None}]})
                     if o.finish_reason:
                         finish = o.finish_reason
                         break
                     continue
-                if delta:
+                if delta:   # ← 原始文本路径原样保留
                     yield sse({**base, "choices": [{"index": 0,
                                "delta": {"content": delta},
                                "finish_reason": None}]})
@@ -673,7 +704,7 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                     break
             if finish is None:
                 finish = "stop"
-            if tools_seen and finish == "stop":
+            if tools_seen and finish == "stop":   # ← 尾帧映射 finish_reason = tool_calls
                 finish = "tool_calls"
 ```
 

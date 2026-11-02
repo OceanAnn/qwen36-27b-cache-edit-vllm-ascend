@@ -44,6 +44,21 @@ def py(code, title=""):
     return f"{head}```python\n" + "\n".join(code) + "\n```\n"
 
 
+def pya(code, anns, title="", ann_all=()):
+    """带行内改动点标记的代码块：anns = [(无标签子串, 注记)]——首个命中行
+    追加「# ← 注记」；ann_all 同构但标注全部命中行（多处同型改动）。"""
+    lines = [l.rstrip() for l in code]
+    for key, note in anns:
+        for i, l in enumerate(lines):
+            if key in l and "←" not in l:
+                lines[i] = f"{l}   # ← {note}"
+                break
+    for key, note in ann_all:
+        lines = [f"{l}   # ← {note}" if key in l and "←" not in l else l
+                 for l in lines]
+    return py(lines, title)
+
+
 def sh(code, title=""):
     head = f"**{title}**\n\n" if title else ""
     return f"{head}```bash\n" + "\n".join(code) + "\n```\n"
@@ -113,6 +128,9 @@ A("| 8 | flow.handle_chat 非流式 | 生成后 parse → tool_calls 装配 |")
 A("| 9 | flow._stream_chat_response 签名 | 透传 tparser/request |")
 A("| 10 | flow 流式循环 | 增量 parse_delta + 闭包陷阱修复 |")
 A("")
+A("每处改动按「修改前 / 修改后」成对展示；**修改点以行尾 `# ←` 标记**，"
+  "新增能力（无修改前）单独注明。")
+A("")
 
 # ================= materialize.py =================
 A("## 一、materialize.py——输入侧：历史怎么渲染进 prompt")
@@ -164,19 +182,32 @@ A("修改后的前言 = 原生模板的标题头 + tools 区块 + 逐工具一�
 A("")
 A("### 改动 4：system 组装顺序——前言在前")
 A("")
-A(py(between(mo, "    if tools:", "    if sys_txt is not None:")
-    + ["    if sys_txt is not None:"], "修改前（system 文本在前、tools 附后）"))
-A(py(between(mn, "    if tools:", "    if sys_txt is not None:")
-    + ["    if sys_txt is not None:"], "修改后（前言在前、文本在后）"))
+A(pya(between(mo, "    tools = normalize_tools(tools)",
+             "    if sys_txt is not None:")
+    + ["    if sys_txt is not None:"],
+    [("tools = normalize_tools(tools)", "内部形态转换（本次退役）"),
+     ("sys_txt = (sys_txt + ", "文本在前、tools 附后")],
+    "修改前"))
+A(pya(between(mn, "    tools = list(tools or [])",
+             "    if sys_txt is not None:")
+    + ["    if sys_txt is not None:"],
+    [("tools = list(tools or [])", "仅浅拷贝（转换层退役）"),
+     ("sys_txt = (t + ", "前言在前、文本在后（顺序翻转）")],
+    "修改后"))
 A("顺序与原生模板的 tools 分支输出序一致——这是跨管线（托管/原生请求互"
   "相命中缓存）的必要条件。")
 A("")
 A("### 改动 5：`_emit_tool`（新增）——tool 消息独立发射")
 A("")
-A(py(window(mo, "    # pending：连续 tool 消息", 18)
+A(pya(window(mo, "    # pending：连续 tool 消息", 18)
     + ["    ...（略：_tool_segs 把 pending 里的 tool 变成段列表）"],
+    [("pending = []", "收集容器（整体退役）"),
+     ("txt = _serialize_content", "带换行后缀（为并入 user 消息而设）")],
     "修改前（pending 收集，合并进后继 user 消息渲染）"))
-A(py(between(mn, "    def _emit_tool(i, t):", "    def _emit_user"),
+A(pya(between(mn, "    def _emit_tool(i, t):", "    def _emit_user"),
+    [("txt = _serialize_content(t.get(\"content\")).strip()",
+      "strip 后原样，无换行后缀（模板对 tool content 亦做首尾 trim）"),
+     ('"content": ""', "剥离保壳：空壳消息保留（= 手术后剩的形态）")],
     "修改后（独立 role:tool 消息；包装与连续合并交还模板）"))
 A("要点：段文本 = 内容 strip 后原样（**无换行后缀**）；剥离（carried）时 "
   "content 置空但消息壳保留——手术删段文本后剩下的正是这个空壳形态，"
@@ -184,10 +215,17 @@ A("要点：段文本 = 内容 strip 后原样（**无换行后缀**）；剥离
 A("")
 A("### 改动 6：主循环——pending 机器整体退役")
 A("")
-A(py(between(mo, "    for i, m in enumerate(rest",
-             "    # ---- occurrence 内部消歧"), "修改前"))
-A(py(between(mn, "    for i, m in enumerate(rest",
-             "    # ---- occurrence 内部消歧"), "修改后"))
+A(pya(between(mo, "    for i, m in enumerate(rest",
+             "    # ---- occurrence 内部消歧"),
+    [("pending.append((i, m))", "收集（退役）")],
+    "修改前",
+    ann_all=[("_tool_segs()", "pending 并入点（整体退役）")]))
+A(pya(between(mn, "    for i, m in enumerate(rest",
+             "    # ---- occurrence 内部消歧"),
+    [("_emit_tool(i, m)", "tool 消息即时发射"),
+     ("segs, dropped = [], False", "不再吸收 pending"),
+     ("out.append({\"role\": \"assistant\",", "flush 前置块已删")],
+    "修改后"))
 A("净效果：消息序列与原生形态一一对应（system/user/assistant/tool 各自"
   "独立），旧实现里三处 pending 并入点与函数末尾的 flush 块全部删除——"
   "环境标签对包装、连续合并、thinking 格式全部交还模板处理。")
@@ -214,9 +252,18 @@ A("")
 A(py(between(fo, "    out_text, cached, n_gen = ", "    # ---- 7) 术后")
     + between(fo, "    del_tok = sum", "        \"usage\": {"),
     "修改前（content 恒原始文本、finish 恒 stop）"))
-A(py(between(fn, "    # ---- 输出侧 tool parser（qwen3_xml 等",
+A(pya(between(fn, "    # ---- 输出侧 tool parser（qwen3_xml 等",
              "    # ---- 7) 术后")
     + between(fn, "    del_tok = sum", "        \"usage\": {"),
+    [("tparser = _tool_parser_ctx", "输出侧 parser 构造"),
+     ("tparser, request)", "透传给流式分支"),
+     ("gen_ids = list(out.outputs[0].token_ids)", "捕获生成 token ids"),
+     ("tparser.parse(", "与原生 serving 同参解析"),
+     ('finish = "tool_calls"', "有工具调用 → finish 切换"),
+     ("message = {\"role\": \"assistant\", \"content\": content_out}",
+      "content = 解析余量"),
+     ("message[\"tool_calls\"] = tool_calls", "条件挂载 tool_calls"),
+     ('"finish_reason": finish,', "三态（stop / tool_calls）")],
     "修改后（tparser 构造 → 透传 → 生成捕获 gen_ids → parse → 装配）"))
 A("要点：解析失败降级回原始文本（仅日志，不影响删除契约）；无工具调用时"
   "响应与从前逐字节相同。")
@@ -233,11 +280,23 @@ A("两个带默认值的新参数——不传时行为与从前完全一致。")
 A("")
 A("### 改动 10：流式循环——增量解析 + 闭包陷阱修复")
 A("")
-A(py(between(fo, "            async for out in eng.generate",
+A(pya(between(fo, "            async for out in eng.generate",
              "            # 先答后删：正常完成后执行"),
+    [("if delta:", "原始文本直出（无解析）")],
     "修改前"))
-A(py(between(fn, "            tp = tparser",
+A(pya(between(fn, "            tp = tparser",
              "            # 先答后删：正常完成后执行"),
+    [("tp = tparser", "闭包陷阱修复：局部快照（见下方要点 1）"),
+     ("prev_ntok = 0", "token 指针初始化"),
+     ("dtok = list(o.token_ids)[prev_ntok:]",
+      "token 增量切片（引擎输出为累计制）"),
+     ("dm = tp.parse_delta(", "增量解析（与原生 streaming 同参）"),
+     ("tp = None", "降级置局部快照（不碰外层变量——修复核心）"),
+     ('"delta": {"tool_calls":', "工具调用文本抑制 → 结构化增量下发"),
+     ("tools_seen = True", "尾帧 finish 映射依据"),
+     ("if delta:", "原始文本路径原样保留"),
+     ('if tools_seen and finish == "stop":',
+      "尾帧映射 finish_reason = tool_calls")],
     "修改后"))
 A("要点：")
 A("")
