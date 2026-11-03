@@ -155,13 +155,10 @@ class KVCacheEditor:
         return self._do_surgery(orig_ids, spans, compact_ids, src_of,
                                 delta_of)
 
-    def _do_surgery(self, orig_ids, spans, compact_ids=None, src_of=None,
-                    delta_of=None):
-        """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
-
-        orig_ids 须已完整入前缀缓存；span 契约由 _validate_spans 前置
-        校验，释放由 finally 兜底（异常路径不泄漏）。
-        """
+    def _surgery_ctx(self, orig_ids, spans, compact_ids, src_of, delta_of):
+        """手术前置：span 契约校验 + 压缩流 C' 与映射 + 链哈希 + 源块定位。
+        返回 (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C,
+        F_orig, F_C, src_block_ids, avail)；违例 ValueError/RuntimeError。"""
         spans = _validate_spans(spans, len(orig_ids))
         if src_of is None or delta_of is None:
             src_of, delta_of = _compact_map(len(orig_ids), spans)
@@ -174,18 +171,33 @@ class KVCacheEditor:
         deleted_tokens = sum(B - A for A, B in spans)
         h_orig, h_C = self.chain_hashes(orig_ids), self.chain_hashes(C)
         F_orig, F_C = len(h_orig), len(h_C)
-
         src_block_ids, avail = self._locate_src_blocks(h_orig, F_orig)
-        copies, reg, new_blocks, injected_j = self._plan_fa_injection(
-            h_C, F_C, spans, src_of, delta_of, avail)
+        return (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C,
+                F_orig, F_C, src_block_ids, avail)
+
+    def _do_surgery(self, orig_ids, spans, compact_ids=None, src_of=None,
+                    delta_of=None):
+        """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
+
+        orig_ids 须已完整入前缀缓存；span 契约由 _validate_spans 前置
+        校验。分配全程置于 try/finally 内：两个规划器只向本函数持有的
+        累加器（copies/reg/new_blocks/mamba_specs）追加而不自持返回值，
+        任何一步异常已分配块均由 finally 统一释放（异常路径不泄漏）。
+        """
+        (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C, F_orig,
+         F_C, src_block_ids, avail) = self._surgery_ctx(
+            orig_ids, spans, compact_ids, src_of, delta_of)
+
+        copies, reg, new_blocks, injected_j = [], [], [], []
+        mamba_specs = []
         try:
-            m_specs, m_reg, m_new = self._plan_mamba_injection(
-                h_C, h_orig, F_orig, F_C, injected_j, copies)
-            reg += m_reg
-            new_blocks += m_new
+            self._plan_fa_injection(h_C, F_C, spans, src_of, delta_of, avail,
+                                    copies, reg, new_blocks, injected_j)
+            self._plan_mamba_injection(h_C, h_orig, F_orig, F_C, injected_j,
+                                      copies, reg, new_blocks, mamba_specs)
 
             # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
-            if not copies and not m_specs:
+            if not copies and not mamba_specs:
                 return self._receipt(orig_ids, C, spans, avail, F_C,
                                      self._chain_depth(h_C, F_C),
                                      0, 0, None, deleted_tokens,
@@ -193,17 +205,17 @@ class KVCacheEditor:
 
             # ---- worker 张量手术 → 哈希注册（释放统一走 finally）----
             verify = self._run_worker_surgery(
-                src_block_ids, copies, m_specs, len(orig_ids) - len(C))
+                src_block_ids, copies, mamba_specs, len(orig_ids) - len(C))
             self._register_blocks(reg)
         finally:
-            # 异常不泄漏：正常注册后释放为"已缓存可逐出"态，异常释放回普通
-            # free 态（already_cached 分支必空）。
+            # 异常不泄漏：正常注册后释放为"已缓存可逐出"态，异常释放回
+            # 普通 free 态（already_cached 分支必空）。
             self.bp.free_blocks(new_blocks)
 
         # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
         return self._receipt(orig_ids, C, spans, avail, F_C,
                              self._chain_depth(h_C, F_C),
-                             len(copies), len(m_specs), verify,
+                             len(copies), len(mamba_specs), verify,
                              deleted_tokens)
 
     def _blk_cached(self, h_C, j):
@@ -231,15 +243,17 @@ class KVCacheEditor:
                 "original chain fully evicted; nothing to operate on")
         return src_block_ids, avail
 
-    def _plan_fa_injection(self, h_C, F_C, spans, src_of, delta_of, avail):
+    def _plan_fa_injection(self, h_C, F_C, spans, src_of, delta_of, avail,
+                           copies, reg, new_blocks, injected_j):
         """C' 的注入块规划（full-attn）——只注入缺失的块。
 
         已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复
         用：既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
-        返回 (copies, reg, new_blocks, injected_j)。
+        结果追加进调用方持有的累加器 copies/reg/new_blocks/injected_j
+        （不在本函数内 try/finally——异常时已分配块由 _do_surgery 的
+        finally 统一释放）。
         """
         bs = self.bs
-        copies, reg, new_blocks, injected_j = [], [], [], []
         start_j = spans[0][0] // bs
         for j in range(start_j, F_C):
             if self._blk_cached(h_C, j):
@@ -265,15 +279,14 @@ class KVCacheEditor:
             reg.append((self._mkkey(h_C[j], self.fa_group_id), blk,
                         (j + 1) * bs))
             injected_j.append(j)
-        return copies, reg, new_blocks, injected_j
 
     def _plan_mamba_injection(self, h_C, h_orig, F_orig, F_C, injected_j,
-                              fa_copies):
+                              fa_copies, reg, new_blocks, mamba_specs):
         """mamba 状态注入规划（残影：复用最深可用快照）。
 
         hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一
-        请求零命中。已缓存快照复用，这里只注入缺失的。返回
-        (mamba_specs, reg, new_blocks)。
+        请求零命中。已缓存快照复用，这里只注入缺失的。结果追加进调用
+        方累加器 mamba_specs/reg/new_blocks（异常释放同 _plan_fa_injection）。
         """
         if injected_j:
             j_deep = max(injected_j)      # C' 侧最深注入块
@@ -281,9 +294,8 @@ class KVCacheEditor:
             j_deep = F_C - 1              # 纯前缀兜底：C' 链最深整块
         else:
             j_deep = None
-        mamba_specs, reg, new_blocks = [], [], []
         if j_deep is None:
-            return mamba_specs, reg, new_blocks
+            return
         bs = self.bs
         for gid, layer_idxs in self.mamba_groups:
             mkey = self._mkkey(h_C[j_deep], gid)
@@ -307,7 +319,6 @@ class KVCacheEditor:
                                 "dst_slot": dst.block_id})
             new_blocks.append(dst)
             reg.append((mkey, dst, (j_deep + 1) * bs))
-        return mamba_specs, reg, new_blocks
 
     def _run_worker_surgery(self, src_block_ids, copies, mamba_specs, delta):
         """worker 张量手术（各 TP rank）+ 回执校验，返回 verify。

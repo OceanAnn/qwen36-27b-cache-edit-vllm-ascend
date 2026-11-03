@@ -219,6 +219,157 @@ def is_managed(messages):
 
 
 # ---------------- 物化主入口 ----------------
+def _system_head(msgs, tools):
+    """首条 system 消息 + tools preamble（qwen3_xml：preamble 在前、
+    system 文本在后——与原生模板 tools 分支逐字节一致）。
+
+    返回 (system 消息文本 或 None, 其余消息列表 rest)。
+    """
+    rest = msgs
+    sys_txt = None
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+        c = msgs[0].get("content")
+        sys_txt = c if isinstance(c, str) else \
+            "\n".join(b.get("text", "") for b in c or []
+                      if isinstance(b, dict))
+        rest = msgs[1:]
+    tools = list(tools or [])
+    if tools:
+        t = _tools_text(tools)
+        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t
+    return sys_txt, rest
+
+
+def _emit_tool(i, t, out, segments, strip):
+    """tool 消息 → 独立 role:"tool"（模板负责环境标签包装并
+    合并连续 tool 消息——qwen3_xml 方言）。
+
+    段文本 = 内容 strip 后原样（模板对 tool content 亦做首尾
+    trim），无 "\\n" 后缀——手术删 span 后剩空 wrapper 壳，与
+    剥离渲染（content=""）逐字节对齐（保壳语义的 wrapper 版
+    ——剥离≡手术红线）。
+    """
+    txt = _serialize_content(t.get("content")).strip()
+    pos = str(i)
+    if _mark_value(t) is not None:
+        if pos in strip:
+            out.append({"role": "tool",
+                        "tool_call_id": t.get("tool_call_id"),
+                        "content": ""})
+            return
+        segments.append({"pos": pos,
+                         "ref": t.get("tool_call_id") or pos,
+                         "mi": len(out), "off": 0, "text": txt})
+    out.append({"role": "tool",
+                "tool_call_id": t.get("tool_call_id"),
+                "content": txt})
+
+
+def _emit_user(out, segments, segs, dropped, role):
+    """段列表 → 消息：首尾空白对齐 + 段注册 + 输出（或空壳）。
+
+    首尾空白对齐渲染（chat template strip 整条消息 content 首尾空白——
+    与契约 v1 逐字一致，前缀对齐红线）。消息壳保留：手术只删段文本
+    不删 <|im_start|>user…<|im_end|> 壳；跳过空消息会使序列分叉 →
+    命中崩到全重算（AMORTIZE 语义）。
+    """
+    while segs and not segs[0][0].strip():
+        segs.pop(0)
+    if segs:
+        segs[0][0] = segs[0][0].lstrip()
+    while segs and not segs[-1][0].strip():
+        segs.pop()
+    if segs:
+        segs[-1][0] = segs[-1][0].rstrip()
+    if segs:
+        off = 0
+        for txt, pos, ref in segs:
+            if pos is not None:
+                segments.append({"pos": pos, "ref": ref,
+                                 "mi": len(out), "off": off,
+                                 "text": txt})
+            off += len(txt)
+        out.append({"role": role,
+                    "content": "".join(txt for txt, _, _ in segs)})
+    elif dropped:
+        out.append({"role": role, "content": ""})
+
+
+def _user_part_segs(c, i, strip):
+    """user content parts 数组 → 段列表 [(txt, pos, ref)]；被剥离的
+    carried 标记段 → dropped=True（保壳）。非 text part → ValueError
+    （纯 OpenAI 输入契约 v2）。
+    """
+    segs, dropped = [], False
+    for j, b in enumerate(c):
+        if not isinstance(b, dict) or b.get("type") != "text":
+            raise ValueError(
+                "unsupported content part in user message (text only)")
+        txt = b.get("text", "") + "\n"
+        if _mark_value(b) is not None:
+            pos = f"{i}.{j}"
+            if pos in strip:
+                dropped = True
+                continue
+            segs.append([txt, pos, pos])
+        else:
+            segs.append([txt, None, None])
+    return segs, dropped
+
+
+def _emit_user_message(m, i, strip, out, segments):
+    """user 消息（及非首条 system 等其他角色）物化：parts 数组 /
+    消息级标记（字符串简写）/ 纯字符串快路径。非法挂法/形态 →
+    ValueError（flow 转 400）。
+    """
+    mark = _mark_value(m)
+    c = m.get("content")
+    urole = m.get("role") or "user"
+    if isinstance(c, list):
+        # parts 数组：一律走段机器（契约 v1 同款——无论有无标记）
+        if mark is not None:
+            raise ValueError(
+                "message-level cache_control requires string "
+                "content (mark individual parts for list content)")
+        segs, dropped = _user_part_segs(c, i, strip)
+        _emit_user(out, segments, segs, dropped, urole)
+        return
+    if mark is not None:
+        # 消息级标记（字符串 content 简写）：整条消息为一个可删段
+        if not isinstance(c, str):
+            raise ValueError(
+                "message-level cache_control requires string "
+                "content (mark individual parts for list content)")
+        pos = str(i)
+        if pos in strip:
+            _emit_user(out, segments, [], True, urole)  # carried：剥离（保壳）
+        else:
+            _emit_user(out, segments, [[c + "\n", pos, pos]], False, urole)
+        return
+    if isinstance(c, str):
+        # 纯字符串快路径（契约 v1 逐字一致：无对齐，原文 + "\n"）
+        out.append({"role": urole, "content": c + "\n"})
+    # content 为 None/其他：消息不产出（契约 v1 同款）
+
+
+def _assign_occurrences(out, segments):
+    """occurrence 内部消歧：按全文实际出现序（文档序定位所需，
+    不进 wire format；与契约 v1 同口径）。"""
+    SEP = "\x00"
+    full = SEP.join(m.get("content") or "" for m in out)
+    base, acc = [], 0
+    for m in out:
+        base.append(acc)
+        acc += len(m.get("content") or "") + len(SEP)
+    for seg in segments:
+        own = base[seg["mi"]] + seg["off"]
+        cnt, p = 0, full.find(seg["text"])
+        while 0 <= p < own:
+            cnt += 1
+            p = full.find(seg["text"], p + 1)
+        seg["occurrence"] = cnt + 1
+
+
 def materialize(messages, tools=None, strip_positions=None):
     """OpenAI 消息 → (序列化 messages, 标记段列表)。
 
@@ -234,76 +385,14 @@ def materialize(messages, tools=None, strip_positions=None):
        "text": 段文本（首尾空白对齐后）, "occurrence": 内部消歧序号}
     """
     strip = strip_positions or set()
-    tools = list(tools or [])
     out = []
     segments = []
     msgs = list(messages or [])
 
-    # ---- system 消息 + tools preamble（qwen3_xml：preamble 在前、
-    #      system 文本在后——与原生模板 tools 分支逐字节一致）----
-    rest = msgs
-    sys_txt = None
-    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
-        c = msgs[0].get("content")
-        sys_txt = c if isinstance(c, str) else \
-            "\n".join(b.get("text", "") for b in c or []
-                      if isinstance(b, dict))
-        rest = msgs[1:]
-    if tools:
-        t = _tools_text(tools)
-        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t
+    # ---- system 消息 + tools preamble ----
+    sys_txt, rest = _system_head(msgs, tools)
     if sys_txt is not None:
         out.append({"role": "system", "content": sys_txt})
-
-    def _emit_tool(i, t):
-        """tool 消息 → 独立 role:"tool"（模板负责环境标签包装并
-        合并连续 tool 消息——qwen3_xml 方言）。
-
-        段文本 = 内容 strip 后原样（模板对 tool content 亦做首尾
-        trim），无 "\\n" 后缀——手术删 span 后剩空 wrapper 壳，与
-        剥离渲染（content=""）逐字节对齐（保壳语义的 wrapper 版
-        ——剥离≡手术红线）。"""
-        txt = _serialize_content(t.get("content")).strip()
-        pos = str(i)
-        if _mark_value(t) is not None:
-            if pos in strip:
-                out.append({"role": "tool",
-                            "tool_call_id": t.get("tool_call_id"),
-                            "content": ""})
-                return
-            segments.append({"pos": pos,
-                             "ref": t.get("tool_call_id") or pos,
-                             "mi": len(out), "off": 0, "text": txt})
-        out.append({"role": "tool",
-                    "tool_call_id": t.get("tool_call_id"),
-                    "content": txt})
-
-    def _emit_user(segs, dropped, role="user"):
-        """段列表 → 消息：首尾空白对齐 + 段注册 + 输出（或空壳）。"""
-        # 首尾空白对齐渲染（chat template strip 整条消息 content 首尾空白——
-        # 与契约 v1 逐字一致，前缀对齐红线）
-        while segs and not segs[0][0].strip():
-            segs.pop(0)
-        if segs:
-            segs[0][0] = segs[0][0].lstrip()
-        while segs and not segs[-1][0].strip():
-            segs.pop()
-        if segs:
-            segs[-1][0] = segs[-1][0].rstrip()
-        if segs:
-            off = 0
-            for txt, pos, ref in segs:
-                if pos is not None:
-                    segments.append({"pos": pos, "ref": ref,
-                                     "mi": len(out), "off": off,
-                                     "text": txt})
-                off += len(txt)
-            out.append({"role": role,
-                        "content": "".join(txt for txt, _, _ in segs)})
-        elif dropped:
-            # 消息壳保留：手术只删段文本不删 <|im_start|>user…<|im_end|> 壳；
-            # 跳过空消息会使序列分叉 → 命中崩到全重算（AMORTIZE 语义）
-            out.append({"role": role, "content": ""})
 
     for i, m in enumerate(rest, start=len(msgs) - len(rest)):
         # ↑ pos 键 = **原始消息列表**下标（与 scan_marks 同坐标系）——
@@ -314,70 +403,14 @@ def materialize(messages, tools=None, strip_positions=None):
         if role == "tool":
             if not m.get("tool_call_id"):
                 raise ValueError("role:tool message missing tool_call_id")
-            _emit_tool(i, m)
+            _emit_tool(i, m, out, segments, strip)
             continue
         if role == "assistant":
             out.append({"role": "assistant",
                         "content": _serialize_assistant(m)})
             continue
         # ---- user / system（非首条）/ 其他角色 ----
-        mark = _mark_value(m)
-        c = m.get("content")
-        urole = role or "user"
-        if isinstance(c, list):
-            # parts 数组：一律走段机器（契约 v1 同款——无论有无标记）
-            if mark is not None:
-                raise ValueError(
-                    "message-level cache_control requires string "
-                    "content (mark individual parts for list content)")
-            segs, dropped = [], False
-            for j, b in enumerate(c):
-                if not isinstance(b, dict) or b.get("type") != "text":
-                    raise ValueError(
-                        "unsupported content part in user message "
-                        "(text only)")
-                txt = b.get("text", "") + "\n"
-                if _mark_value(b) is not None:
-                    pos = f"{i}.{j}"
-                    if pos in strip:
-                        dropped = True
-                        continue
-                    segs.append([txt, pos, pos])
-                else:
-                    segs.append([txt, None, None])
-            _emit_user(segs, dropped, urole)
-            continue
-        if mark is not None:
-            # 消息级标记（字符串 content 简写）：整条消息为一个可删段
-            if not isinstance(c, str):
-                raise ValueError(
-                    "message-level cache_control requires string "
-                    "content (mark individual parts for list content)")
-            pos = str(i)
-            if pos in strip:
-                _emit_user([], True, urole)     # carried：剥离（保壳）
-            else:
-                _emit_user([[c + "\n", pos, pos]], False, urole)
-            continue
-        if isinstance(c, str):
-            # 纯字符串快路径（契约 v1 逐字一致：无对齐，原文 + "\n"）
-            out.append({"role": urole, "content": c + "\n"})
-            continue
-        # content 为 None/其他：消息不产出（契约 v1 同款）
+        _emit_user_message(m, i, strip, out, segments)
 
-    # ---- occurrence 内部消歧：按全文实际出现序（文档序定位所需，
-    #      不进 wire format；与契约 v1 同口径）----
-    SEP = "\x00"
-    full = SEP.join(m.get("content") or "" for m in out)
-    base, acc = [], 0
-    for m in out:
-        base.append(acc)
-        acc += len(m.get("content") or "") + len(SEP)
-    for seg in segments:
-        own = base[seg["mi"]] + seg["off"]
-        cnt, p = 0, full.find(seg["text"])
-        while 0 <= p < own:
-            cnt += 1
-            p = full.find(seg["text"], p + 1)
-        seg["occurrence"] = cnt + 1
+    _assign_occurrences(out, segments)
     return out, segments

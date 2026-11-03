@@ -37,6 +37,41 @@ def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
     return request.app.state.openai_serving_chat_batch
 
 
+async def _cache_edit_response(handler, request, raw_request,
+                                metrics_header_format):
+    """Cache Edit 扩展字段分流（cache-edit-invasive）。
+
+    带扩展字段的请求走 cache_edit 托管流程（渲染/打标/内联删除/手术
+    回执），其余请求 100% 原生路径。返回值三态与 flow 契约对齐：
+      dict → JSONResponse（含扩展 usage 字段，wire format 与插件版一致）
+      StreamingResponse → 直通（SSE）
+      _err dict → 4xx JSONResponse
+    非托管请求返回 None（调用方走原生路径）。
+    """
+    from vllm.entrypoints.openai.cache_edit import flow as _cache_edit_flow
+
+    if not _cache_edit_flow.is_cache_edit_request(request):
+        return None
+    result = await _cache_edit_flow.handle_chat(handler, request,
+                                                raw_request)
+    if isinstance(result, dict):
+        if "status_code" in result:  # _err
+            return JSONResponse(content=result["error"],
+                                status_code=result["status_code"])
+        return JSONResponse(
+            content=result,
+            headers=metrics_header(metrics_header_format))
+    if isinstance(result, StreamingResponse):
+        return result
+    # ErrorResponse（引擎错误形态兜底）
+    if hasattr(result, "model_dump"):
+        return JSONResponse(content=result.model_dump(),
+                            status_code=getattr(
+                                getattr(result, "error", None),
+                                "code", 500))
+    return JSONResponse(content={"error": repr(result)}, status_code=500)
+
+
 @router.post(
     "/v1/chat/completions",
     dependencies=[Depends(validate_json_request)],
@@ -59,32 +94,13 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         raise NotImplementedError("The model does not support Chat Completions API")
 
     # ---- Cache Edit 扩展字段分流（cache-edit-invasive）----
-    # 带扩展字段的请求走 cache_edit 流程（渲染/打标/内联删除/手术回执），
-    # 其余请求 100% 原生路径。返回值三态与 flow 契约对齐：
-    #   dict → JSONResponse（含扩展 usage 字段，wire format 与插件版一致）
-    #   StreamingResponse → 直通（SSE）
-    #   _err dict → 4xx JSONResponse
-    from vllm.entrypoints.openai.cache_edit import flow as _cache_edit_flow
-
-    if _cache_edit_flow.is_cache_edit_request(request):
-        result = await _cache_edit_flow.handle_chat(handler, request,
-                                                    raw_request)
-        if isinstance(result, dict):
-            if "status_code" in result:  # _err
-                return JSONResponse(content=result["error"],
-                                    status_code=result["status_code"])
-            return JSONResponse(
-                content=result,
-                headers=metrics_header(metrics_header_format))
-        if isinstance(result, StreamingResponse):
-            return result
-        # ErrorResponse（引擎错误形态兜底）
-        if hasattr(result, "model_dump"):
-            return JSONResponse(content=result.model_dump(),
-                                status_code=getattr(
-                                    getattr(result, "error", None),
-                                    "code", 500))
-        return JSONResponse(content={"error": repr(result)}, status_code=500)
+    # 带扩展字段（session_id / cache_control 标记）的请求走托管流程，
+    # 其余请求 100% 原生路径（分流实现与三态返回值处理见
+    # _cache_edit_response）。
+    ce_response = await _cache_edit_response(
+        handler, request, raw_request, metrics_header_format)
+    if ce_response is not None:
+        return ce_response
 
     generator = await handler.create_chat_completion(request, raw_request)
 

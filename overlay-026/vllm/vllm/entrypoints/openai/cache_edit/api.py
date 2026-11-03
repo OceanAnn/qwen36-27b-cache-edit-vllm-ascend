@@ -51,6 +51,7 @@ async def cache_reset(request: Request):
         return JSONResponse(status_code=500, content={"error": repr(e)})
     if rec.get("status") != "ok":
         return JSONResponse(status_code=500, content=rec)
+    flow._REGISTRY.clear()
     return rec
 
 

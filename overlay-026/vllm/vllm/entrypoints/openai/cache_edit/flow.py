@@ -129,21 +129,10 @@ def _locate_segments(segments, wanted, text, tok):
     return out
 
 
-def _recompact(ids, spans, tok):
-    """删除 spans 后重 tokenize 边界，返回 (compact_ids, src_of, delta_of)。
-
-    引擎侧 _build_compact 是纯 token 列表拼接：删 span 后，边界两侧相邻
-    token（如 '<tool_response>' 空壳的 '\\n' + '\\n'）在全新 tokenize 下会
-    被 BPE 合并成一个 token（'\\n\\n'）。若 compact 链沿用拼接结果，块哈希
-    与下一轮物化剥离（content=""）的 fresh tokenization 不一致 → t2 首块
-    miss（cached=0，hermes 无壳故无此问题）。
-
-    这里对拼接结果 decode→encode 一次，得到对齐新 tokenization 的
-    compact_ids；并按 C_un→C_retok 的合并关系重建 src_of/delta_of（合并会
-    令后续位置的源映射与旋转量顺延 +(k-m)）。
-    """
+def _compact_walk(ids, spans):
+    """spans [(A, B)] → (C_un, src_un, delta_un)：纯拼接压缩流 + 删除型映射
+    （与引擎侧 _compact_map/_build_compact 同一游走语义）。"""
     spans = sorted(spans)
-    # 1) 纯拼接 compact + 删除型映射（与引擎 _compact_map/_build_compact 一致）
     src_un, delta_un = [], []
     i, cumdel = 0, 0
     for A, B in spans:
@@ -162,45 +151,75 @@ def _recompact(ids, spans, tok):
         C_un.extend(ids[pos:A])
         pos = B
     C_un.extend(ids[pos:])
+    return C_un, src_un, delta_un
 
-    # 2) 重 tokenize 修边界合并
-    compact_ids = tok.encode(tok.decode(C_un), add_special_tokens=False)
 
-    # 3) C_un → compact_ids 对齐，重建 src_of/delta_of
+def _match_merged(C_un, compact_ids, i, j, tok):
+    """在 [i, i+k) 尝试 k-token BPE 合并（k=2..5）：命中返回 (k, m)，
+    否则 None（k 超出 C_un 尾部即止）。"""
+    n_un, n_ret = len(C_un), len(compact_ids)
+    for k in range(2, 6):
+        if i + k > n_un:
+            break
+        merged = tok.encode(tok.decode(C_un[i:i + k]),
+                            add_special_tokens=False)
+        if j + len(merged) <= n_ret \
+                and merged == compact_ids[j:j + len(merged)]:
+            return k, len(merged)
+    return None
+
+
+def _remap_retok(C_un, compact_ids, src_un, delta_un, tok):
+    """C_un → compact_ids 对齐，重建 src_of/delta_of。
+
+    重 tokenize 只合并不拆分：逐位置对齐，命中合并（k 个旧 token →
+    m 个新 token）则后续位置的源映射与旋转量顺延 +(k-m)（extra 累计）；
+    对不齐时防御性退化（理论不可达）。
+    """
     src_of, delta_of = [], []
-    i = j = 0
-    extra = 0
+    i = j = extra = 0
     n_un = len(C_un)
-    n_ret = len(compact_ids)
     while i < n_un:
-        if j < n_ret and C_un[i] == compact_ids[j]:
+        if j < len(compact_ids) and C_un[i] == compact_ids[j]:
             src_of.append(src_un[i])
             delta_of.append(delta_un[i] + extra)
             i += 1
             j += 1
             continue
-        merged_at = False
-        for k in range(2, 6):
-            if i + k > n_un:
-                break
-            merged = tok.encode(tok.decode(C_un[i:i + k]),
-                                add_special_tokens=False)
-            if j + len(merged) <= n_ret and merged == compact_ids[j:j + len(merged)]:
-                m = len(merged)
-                for _ in range(m):
-                    src_of.append(src_un[i])
-                    delta_of.append(delta_un[i] + extra)
-                extra += k - m
-                i += k
-                j += m
-                merged_at = True
-                break
-        if not merged_at:
+        merged = _match_merged(C_un, compact_ids, i, j, tok)
+        if merged is None:
             # 理论不可达（重 tokenize 只合并不拆分）；防御性退化
             src_of.append(src_un[i])
             delta_of.append(delta_un[i] + extra)
             i += 1
             j += 1
+            continue
+        k, m = merged
+        for _ in range(m):
+            src_of.append(src_un[i])
+            delta_of.append(delta_un[i] + extra)
+        extra += k - m
+        i += k
+        j += m
+    return src_of, delta_of
+
+
+def _recompact(ids, spans, tok):
+    """删除 spans 后重 tokenize 边界，返回 (compact_ids, src_of, delta_of)。
+
+    引擎侧 _build_compact 是纯 token 列表拼接：删 span 后，边界两侧相邻
+    token（如空 tool 壳两侧的 '\n' + '\n'）在全新 tokenize 下会
+    被 BPE 合并成一个 token（'\n\n'）。若 compact 链沿用拼接结果，块哈希
+    与下一轮物化剥离（content=""）的 fresh tokenization 不一致 → t2 首块
+    miss（cached=0，hermes 无壳故无此问题）。
+
+    这里对拼接结果 decode→encode 一次，得到对齐新 tokenization 的
+    compact_ids；并按 C_un→C_retok 的合并关系重建 src_of/delta_of
+    （游走/合并探测/重映射分别见 _compact_walk/_match_merged/_remap_retok）。
+    """
+    C_un, src_un, delta_un = _compact_walk(ids, spans)
+    compact_ids = tok.encode(tok.decode(C_un), add_special_tokens=False)
+    src_of, delta_of = _remap_retok(C_un, compact_ids, src_un, delta_un, tok)
     return compact_ids, src_of, delta_of
 
 
@@ -387,79 +406,68 @@ def _dm_tool_calls_wire(tcs):
 
 
 # ---------------- chat 托管主入口 ----------------
-async def handle_chat(serving_chat, request, raw_request=None):
-    """带在位删除标记的 /v1/chat/completions 处理（先答后删 + 多实例）。
+def _request_max_tokens(request):
+    """采样参数解析：max_completion_tokens 优先，缺省 max_tokens；
+    空/None → None（SamplingParams 默认）。"""
+    body_max = (request.max_completion_tokens
+                if request.max_completion_tokens is not None
+                else request.max_tokens)
+    return int(body_max) if body_max else None
 
-    返回：非流式 → 完整响应 dict；流式 → StreamingResponse（SSE）；
-    错误 → _err dict（api_router 转 4xx）。
+
+def _request_temperature(request):
+    """采样参数解析：temperature 缺省 0.0。"""
+    return float(request.temperature
+                 if request.temperature is not None else 0.0)
+
+
+async def _classify_freshness(sid, marks, local):
+    """三态分类（账本读）：本地记录 → carried-local；候选标记 → 查共享
+    账本一次 → carried-locally-missing（catchup）/ fresh；账本不可达 →
+    候选当 fresh（降级自愈）。返回 (catchup, fresh)。"""
+    candidates = sorted(p for p in marks if p not in local)
+    if not candidates:
+        return [], []
+    shared = await _LEDGER.read(sid)     # None = 不可达（降级）
+    if shared is None:
+        _log(f"ledger unreachable; treating {len(candidates)} "
+             f"candidate mark(s) as fresh (degraded, self-healing)")
+        return [], candidates
+    catchup = [p for p in candidates if p in shared]
+    fresh = [p for p in candidates if p not in shared]
+    return catchup, fresh
+
+
+async def _classify_and_catchup(eng, tok, sid, request, messages, marks):
+    """阶段 2-3：三态分类 + 漏带告警 + 追平（prefill 前，作用于本地旧链）。
+
+    追平失败仅记日志退全量（注册表不动）。返回 (carried_local, catchup,
+    fresh)。
     """
-    if not API_ENABLED:
-        return _err(
-            400,
-            "cache-edit API is internal-only and disabled on this deployment "
-            "(set CACHE_EDIT_API=1 to enable); the request carried cache-edit "
-            "extension fields, so it is rejected explicitly instead of being "
-            "silently ignored")
-
-    eng = serving_chat.engine_client
-    tok = _get_tokenizer(serving_chat)
-    if tok is None:
-        return _err(500, "tokenizer unavailable (cache_edit init failed)")
-
-    sid = request.session_id or "default"
-    model = request.model or "default"
-
-    messages = [m if isinstance(m, dict) else dict(m)
-                for m in (request.messages or [])]
-    body_max_tokens = (request.max_completion_tokens
-                       if request.max_completion_tokens is not None
-                       else request.max_tokens)
-    max_tokens = int(body_max_tokens) if body_max_tokens else None
-    temperature = float(request.temperature
-                        if request.temperature is not None else 0.0)
-
-    # ---- 1) 契约校验：标记扫描（非法值/挂法 400）----
-    try:
-        marks = materialize.scan_marks(messages)
-    except ValueError as e:
-        return _err(400, str(e))
-
-    # ---- 2) 三态分类 ----
     chain, local = _REGISTRY.get(sid)
     carried_local = sorted(p for p in marks if p in local)
-    candidates = sorted(p for p in marks if p not in local)
-    catchup, fresh = [], []
-    if candidates:
-        shared = await _LEDGER.read(sid)     # None = 不可达（降级）
-        if shared is None:
-            _log(f"ledger unreachable; treating {len(candidates)} "
-                 f"candidate mark(s) as fresh (degraded, self-healing)")
-            fresh = candidates
-        else:
-            catchup = [p for p in candidates if p in shared]
-            fresh = [p for p in candidates if p not in shared]
+    catchup, fresh = await _classify_freshness(sid, marks, local)
     _warn_dropped(sid, local, marks, len(messages))
     _log(f"session={sid}: marks={sorted(marks)} "
          f"carried_local={carried_local} catchup={catchup} fresh={fresh}")
-
-    # ---- 3) 追平（prefill 前；仅当有本地旧链且存在 missing）----
     if catchup and chain:
         try:
             await _catchup(eng, tok, sid, request, messages, chain, local,
                            carried_local, catchup)
         except Exception as e:
             _log(f"catchup failed -> full prefill: {e!r}")
+    return carried_local, catchup, fresh
 
-    # ---- 4) 有效 prompt（共享态物化：carried 剥离、fresh 保留渲染）----
-    strip_all = set(carried_local) | set(catchup)
+
+def _effective_prompt(tok, request, messages, strip_all, fresh):
+    """阶段 4：有效 prompt（共享态物化：carried 剥离、fresh 保留渲染——
+    先答后删）。返回 (ids, segments, fresh_spans)；非法形态/标记段无法
+    逐字定位 → ValueError（调用方转 400）。"""
     ctk = getattr(request, "chat_template_kwargs", None) or {}
     if materialize.is_managed(messages):
-        try:
-            msgs_eff, segments = materialize.materialize(
-                messages, tools=_tools_to_dicts(request.tools),
-                strip_positions=strip_all)
-        except ValueError as e:
-            return _err(400, str(e))
+        msgs_eff, segments = materialize.materialize(
+            messages, tools=_tools_to_dicts(request.tools),
+            strip_positions=strip_all)
         text = tok.apply_chat_template(
             msgs_eff, tokenize=False, add_generation_prompt=True, **ctk)
     else:
@@ -467,25 +475,13 @@ async def handle_chat(serving_chat, request, raw_request=None):
         text = tok.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, **ctk)
     ids = tok.encode(text, add_special_tokens=False)
-    try:
-        fresh_spans = _locate_segments(segments, fresh, text, tok)
-    except ValueError as e:
-        return _err(400, str(e))
+    fresh_spans = _locate_segments(segments, fresh, text, tok)
+    return ids, segments, fresh_spans
 
-    # ---- 5/6) 生成（先答后删：fresh 内容在本轮上下文）----
-    rid = f"chatce-{uuid.uuid4().hex[:12]}"
-    sampling = SamplingParams(temperature=temperature, max_tokens=max_tokens)
 
-    # ---- 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款
-    #      机器/门控——带 tools 且 serve 配了 parser 时解析 tool_calls）----
-    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
-
-    if request.stream:
-        return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
-                                     sid, model, sampling, strip_all,
-                                     sorted(fresh), carried_local, catchup,
-                                     tparser, request)
-
+async def _generate_plain(eng, rid, ids, sampling):
+    """阶段 5（非流式）：生成——fresh 内容在本轮上下文，TTFT 与不带
+    删除的请求一致。返回 (out_text, cached, n_gen, gen_ids)。"""
     out_text, cached, n_gen, gen_ids = "", 0, 0, []
     async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
         if out.outputs:
@@ -493,32 +489,85 @@ async def handle_chat(serving_chat, request, raw_request=None):
             n_gen = len(out.outputs[0].token_ids)
             gen_ids = list(out.outputs[0].token_ids)
         cached = max(cached, _read_cached(out))
+    return out_text, cached, n_gen, gen_ids
 
-    tool_calls, content_out, finish = None, out_text, "stop"
-    if tparser is not None:
-        try:
-            _reasoning, c_parsed, calls = tparser.parse(
-                out_text, request,
-                enable_auto_tools=getattr(serving_chat,
-                                           "enable_auto_tools", False),
-                model_output_token_ids=gen_ids)
-            if calls:
-                tool_calls = _tool_calls_wire(calls)
-                content_out = c_parsed or ""
-                finish = "tool_calls"
-        except Exception as e:
-            _log(f"tool parse failed ({e!r}); raw content fallback")
 
-    # ---- 7) 术后 fresh 手术 + 注册 + 账本写透 ----
-    deleted, edit_errors, compact = await _execute_fresh(
-        eng, ids, fresh_spans, segments)
+def _parse_tool_calls(tparser, out_text, gen_ids, request, serving_chat):
+    """阶段 6（非流式）：输出侧 tool parser（qwen3_xml 等方言）。
+    解析成功且带调用 → (tool_calls wire, 解析后 content, "tool_calls")；
+    未配置/无调用/解析失败 → (None, 原始文本, "stop")（降级不报错）。"""
+    if tparser is None:
+        return None, out_text, "stop"
+    try:
+        _reasoning, c_parsed, calls = tparser.parse(
+            out_text, request,
+            enable_auto_tools=getattr(serving_chat, "enable_auto_tools",
+                                      False),
+            model_output_token_ids=gen_ids)
+        if calls:
+            return _tool_calls_wire(calls), c_parsed or "", "tool_calls"
+    except Exception as e:
+        _log(f"tool parse failed ({e!r}); raw content fallback")
+    return None, out_text, "stop"
+
+
+def _record_chain(sid, ids, fresh, strip_all, compact):
+    """轮末原子注册（链 + 本地记录）：compact 为 None（手术失败）时
+    注册全量 ids（下轮追平自愈 KV）。"""
     new_local = set(strip_all) | (set(fresh) if compact is not None else set())
     _REGISTRY.record(sid, compact if compact is not None else list(ids),
                      new_local)
+
+
+async def _settle_after_gen(eng, sid, ids, fresh_spans, segments, strip_all,
+                            fresh):
+    """阶段 7：术后收尾——fresh 手术（先答后删的第二半）+ 注册。
+    返回 (deleted 回执, edit_errors, compact_ids 或 None)。手术失败也
+    完成注册（claim 语义）；账本写透由调用方在响应前完成。"""
+    deleted, edit_errors, compact = await _execute_fresh(
+        eng, ids, fresh_spans, segments)
+    _record_chain(sid, ids, fresh, strip_all, compact)
+    return deleted, edit_errors, compact
+
+
+def _usage_body(ids, n_gen, cached, deleted, edit_errors):
+    """usage 负载（非流式 usage 字段与流式尾帧同构；删除量 = Σtokens）。"""
+    return {
+        "prompt_tokens": len(ids),
+        "completion_tokens": n_gen,
+        "total_tokens": len(ids) + n_gen,
+        "cached_tokens": cached,
+        "recomputed_tokens": len(ids) - cached,
+        "prompt_tokens_details": {
+            "cached_tokens": cached,
+            "cache_deleted_input_tokens": sum(d["tokens"] for d in deleted)},
+        "deleted": deleted,
+        "edit_errors": edit_errors,
+    }
+
+
+def _marks_body(fresh, carried_local, catchup):
+    """cache_marks 回执（三态齐全——catchup 轮不再显示为空 marks，
+    2026-10-30 事故的可观测性修复）。"""
+    return {"fresh": sorted(fresh),
+            "carried_local": sorted(carried_local),
+            "caught_up": sorted(catchup)}
+
+
+async def _plain_chat_response(eng, rid, ids, fresh_spans, segments, sid,
+                               model, sampling, strip_all, fresh,
+                               carried_local, catchup, tparser, request,
+                               serving_chat):
+    """非流式路径（阶段 5-8）：生成 → tool 解析 → fresh 手术 → 注册/
+    账本写透 → 回执。进入本函数时分类/追平/有效 prompt 已完成。"""
+    out_text, cached, n_gen, gen_ids = await _generate_plain(
+        eng, rid, ids, sampling)
+    tool_calls, content_out, finish = _parse_tool_calls(
+        tparser, out_text, gen_ids, request, serving_chat)
+    deleted, edit_errors, _compact = await _settle_after_gen(
+        eng, sid, ids, fresh_spans, segments, strip_all, fresh)
     if fresh:
         await _LEDGER.append(sid, set(fresh))   # 响应前写透（claim 语义）
-
-    del_tok = sum(d["tokens"] for d in deleted)
     message = {"role": "assistant", "content": content_out}
     if tool_calls:
         message["tool_calls"] = tool_calls
@@ -527,150 +576,234 @@ async def handle_chat(serving_chat, request, raw_request=None):
         "created": int(time.time()), "model": model,
         "choices": [{"index": 0, "finish_reason": finish,
                      "message": message}],
-        "usage": {"prompt_tokens": len(ids),
-                  "completion_tokens": n_gen,
-                  "total_tokens": len(ids) + n_gen,
-                  "cached_tokens": cached,
-                  "recomputed_tokens": len(ids) - cached,
-                  "prompt_tokens_details": {
-                      "cached_tokens": cached,
-                      "cache_deleted_input_tokens": del_tok},
-                  "deleted": deleted,
-                  "edit_errors": edit_errors},
-        "cache_marks": {"fresh": sorted(fresh),
-                        "carried_local": sorted(carried_local),
-                        "caught_up": sorted(catchup)},
+        "usage": _usage_body(ids, n_gen, cached, deleted, edit_errors),
+        "cache_marks": _marks_body(fresh, carried_local, catchup),
     }
 
 
+def _gate_error():
+    """internal-only 总开关拒绝响应（文案即契约：显式拒绝而非静默
+    忽略——客户端误以为会话/删除已生效是最危险状态）。"""
+    return _err(
+        400,
+        "cache-edit API is internal-only and disabled on this deployment "
+        "(set CACHE_EDIT_API=1 to enable); the request carried cache-edit "
+        "extension fields, so it is rejected explicitly instead of being "
+        "silently ignored")
+
+
+def _sampling_params(request):
+    """SamplingParams（cache-edit 口径：temperature / max_tokens 解析）。"""
+    return SamplingParams(temperature=_request_temperature(request),
+                          max_tokens=_request_max_tokens(request))
+
+
+async def handle_chat(serving_chat, request, raw_request=None):
+    """带在位删除标记的 /v1/chat/completions 处理（先答后删 + 多实例）。
+
+    返回：非流式 → 响应 dict；流式 → StreamingResponse（SSE）；错误 →
+    _err dict（api_router 转 4xx）。阶段实现见 _classify_and_catchup 等。
+    """
+    if not API_ENABLED:
+        return _gate_error()
+    eng = serving_chat.engine_client
+    tok = _get_tokenizer(serving_chat)
+    if tok is None:
+        return _err(500, "tokenizer unavailable (cache_edit init failed)")
+    sid = request.session_id or "default"
+    model = request.model or "default"
+    messages = [m if isinstance(m, dict) else dict(m)
+                for m in (request.messages or [])]
+
+    # ---- 1) 契约校验：标记扫描（非法值/挂法 400）----
+    try:
+        marks = materialize.scan_marks(messages)
+    except ValueError as e:
+        return _err(400, str(e))
+
+    # ---- 2) 三态分类 + 3) 追平（prefill 前）----
+    carried_local, catchup, fresh = await _classify_and_catchup(
+        eng, tok, sid, request, messages, marks)
+
+    # ---- 4) 有效 prompt（共享态物化：carried 剥离、fresh 保留渲染）----
+    strip_all = set(carried_local) | set(catchup)
+    try:
+        ids, segments, fresh_spans = _effective_prompt(
+            tok, request, messages, strip_all, fresh)
+    except ValueError as e:
+        return _err(400, str(e))
+
+    # ---- 5/6) 生成（先答后删：fresh 内容在本轮上下文）----
+    rid = f"chatce-{uuid.uuid4().hex[:12]}"
+    ctk = getattr(request, "chat_template_kwargs", None) or {}
+    sampling = _sampling_params(request)
+    # 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款机器/门控）
+    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
+    if request.stream:
+        return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
+                                     sid, model, sampling, strip_all,
+                                     sorted(fresh), carried_local, catchup,
+                                     tparser, request)
+    return await _plain_chat_response(eng, rid, ids, fresh_spans, segments,
+                                      sid, model, sampling, strip_all,
+                                      sorted(fresh), carried_local, catchup,
+                                      tparser, request, serving_chat)
+
+
 # ---------------- 流式路径 ----------------
+def _sse_frame(obj):
+    """SSE 帧（data: JSON + 空行；ensure_ascii=False 保 CJK 原字符）。"""
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def _choice_frame(base, delta, finish_reason=None):
+    """单个 choice 增量帧（delta dict + finish_reason）。"""
+    return _sse_frame({**base, "choices": [
+        {"index": 0, "delta": delta, "finish_reason": finish_reason}]})
+
+
+def _stream_delta_state(out_text, o, prev_ntok):
+    """输出增量切分：文本按前缀延续口径取差分（非延续整段重发）、token
+    序列取本步新增。返回 (delta_text, dtok, prev_ntok)。"""
+    if o.text.startswith(out_text):
+        delta = o.text[len(out_text):]
+    else:
+        delta = o.text
+    return delta, list(o.token_ids)[prev_ntok:], len(o.token_ids)
+
+
+async def _iter_stream_outputs(eng, rid, ids, sampling):
+    """引擎流归一化迭代器：yield (delta_text, dtok, o, cached, n_gen)——
+    前缀命中累计对每个引擎输出（包括无 outputs 的）都做。"""
+    out_text, prev_ntok, cached, n_gen = "", 0, 0, 0
+    async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
+        cached = max(cached, _read_cached(out))
+        if not out.outputs:
+            continue
+        o = out.outputs[0]
+        n_gen = len(o.token_ids)
+        delta, dtok, prev_ntok = _stream_delta_state(out_text, o, prev_ntok)
+        out_text = o.text
+        yield delta, dtok, o, cached, n_gen
+
+
+def _parsed_delta_frames(tp, base, delta, dtok, o, request, ids):
+    """parse_delta 增量驱动：单个输出 → SSE 帧列表。
+
+    content 照常流出；工具调用文本被抑制、以 delta.tool_calls 增量
+    下发；解析失败 → ([], False, None)——本输出增量不回放，后续输出
+    走原始文本路径（降级不报错）。返回 (frames, tools_seen, tp)。
+    """
+    try:
+        dm = tp.parse_delta(
+            delta_text=delta, delta_token_ids=dtok,
+            request=request, prompt_token_ids=list(ids),
+            finished=o.finish_reason is not None)
+    except Exception as e:
+        _log(f"parse_delta failed ({e!r}); raw stream")
+        return [], False, None
+    frames, tools_seen = [], False
+    c = getattr(dm, "content", None)
+    if c:
+        frames.append(_choice_frame(base, {"content": c}))
+    tcs = getattr(dm, "tool_calls", None)
+    if tcs:
+        tools_seen = True
+        frames.append(_choice_frame(
+            base, {"tool_calls": _dm_tool_calls_wire(tcs)}))
+    return frames, tools_seen, tp
+
+
+def _final_finish(finish, tools_seen):
+    """finish 收敛：无 finish_reason → stop；已下发 tool_calls 且 stop →
+    tool_calls。"""
+    if finish is None:
+        finish = "stop"
+    if tools_seen and finish == "stop":
+        finish = "tool_calls"
+    return finish
+
+
+def _usage_frame(base, ids, n_gen, cached, deleted, edit_errors, fresh,
+                 carried_local, catchup):
+    """usage 尾帧（choices 空 + usage + cache_marks，SSE 流收口）。"""
+    return _sse_frame({**base, "choices": [],
+                       "usage": _usage_body(ids, n_gen, cached, deleted,
+                                            edit_errors),
+                       "cache_marks": _marks_body(fresh, carried_local,
+                                                  catchup)})
+
+
+async def _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
+                            sampling, strip_all, fresh, carried_local,
+                            catchup, tparser, request):
+    """SSE 生成器（原 _stream_chat_response 内嵌 gen 提升为模块级）。
+
+    正常完成后：fresh 手术 → 注册 → 账本写透 → usage 尾帧 → [DONE]；
+    提前断开：finally 兜底注册（ids, strip_all），下轮按 fresh 重来。
+    """
+    base = {"id": rid, "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": model}
+    cached, n_gen, finish = 0, 0, None
+    registered = False
+    # 首帧：role delta（OpenAI 惯例）
+    yield _choice_frame(base, {"role": "assistant", "content": ""})
+    try:
+        # 闭包陷阱规避：tp 作循环局部变量（降级赋值致作用域误判）
+        tp = tparser
+        tools_seen = False
+        async for delta, dtok, o, cached, n_gen in _iter_stream_outputs(
+                eng, rid, ids, sampling):
+            if tp is not None:
+                # parse_delta 增量驱动：content 照常流出，工具调用文本
+                # 被抑制、以 delta.tool_calls 增量下发
+                frames, seen, tp = _parsed_delta_frames(
+                    tp, base, delta, dtok, o, request, ids)
+                tools_seen = tools_seen or seen
+                for f in frames:
+                    yield f
+            elif delta:
+                yield _choice_frame(base, {"content": delta})
+            if o.finish_reason:
+                finish = o.finish_reason
+                break
+        finish = _final_finish(finish, tools_seen)
+        # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
+        deleted, edit_errors, _compact = await _settle_after_gen(
+            eng, sid, ids, fresh_spans, segments, strip_all, fresh)
+        registered = True
+        if fresh:
+            await _LEDGER.append(sid, set(fresh))
+        yield _choice_frame(base, {}, finish)
+        yield _usage_frame(base, ids, n_gen, cached, deleted, edit_errors,
+                           fresh, carried_local, catchup)
+        yield "data: [DONE]\n\n"
+    except Exception as e:
+        _log(f"stream {rid} aborted: {e!r}")
+        # 不发 [DONE]：客户端以流异常终止感知错误
+    finally:
+        if not registered:
+            _REGISTRY.record(sid, list(ids), set(strip_all))
+
+
 def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
                           sampling, strip_all, fresh, carried_local, catchup,
                           tparser=None, request=None):
     """流式 chat.completion.chunk（SSE）——先答后删 + 追平/回执契约。
 
-    进入本函数时分类/追平/有效 prompt 已完成；流中仅生成增量。正常完成
-    后：fresh 手术 → 注册最终链 → 账本写透 → usage 尾帧 → [DONE]。
-    客户端提前断开：finally 兜底注册（ids, strip_all）——fresh 未执行
-    未记账，下轮按 fresh 重来（幂等）。
-
-    尾帧 cache_marks 与非流式对齐：fresh / carried_local / caught_up
-    三态齐全（catchup 轮不再显示为空 marks——2026-10-30 事故的
-    可观测性修复）。
-
-    输出侧 tool parser（qwen3_xml 等）：parse_delta 增量驱动（与原生
-    同款）——content 照常流式，工具调用文本被抑制并以 delta.tool_calls
-    增量下发；解析失败降级回原始文本流。
+    尾帧 cache_marks 与非流式对齐（fresh / carried_local / caught_up
+    三态齐全）。输出侧 tool parser（qwen3_xml 等）：parse_delta 增量
+    驱动（与原生同款）——content 照常流式，工具调用文本被抑制并以
+    delta.tool_calls 增量下发；解析失败降级回原始文本流。帧序/收尾
+    语义见 _stream_generator。
     """
     from starlette.responses import StreamingResponse
-
-    async def gen():
-        base = {"id": rid, "object": "chat.completion.chunk",
-                "created": int(time.time()), "model": model}
-        out_text, cached, n_gen, finish = "", 0, 0, None
-        registered = False
-
-        def sse(obj):
-            return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
-
-        # 首帧：role delta（OpenAI 惯例）
-        yield sse({**base, "choices": [{"index": 0,
-                   "delta": {"role": "assistant", "content": ""},
-                   "finish_reason": None}]})
-        try:
-            prev_ntok = 0
-            tools_seen = False
-            async for out in eng.generate({"prompt_token_ids": ids},
-                                           sampling, rid):
-                cached = max(cached, _read_cached(out))
-                if not out.outputs:
-                    continue
-                o = out.outputs[0]
-                n_gen = len(o.token_ids)
-                if o.text.startswith(out_text):
-                    delta = o.text[len(out_text):]
-                else:
-                    delta = o.text
-                dtok = list(o.token_ids)[prev_ntok:]
-                prev_ntok = len(o.token_ids)
-                out_text = o.text
-                if tparser is not None:
-                    # parse_delta 增量驱动：content 照常流出；工具调用
-                    # 文本被抑制、以 delta.tool_calls 增量下发
-                    dm = None
-                    try:
-                        dm = tparser.parse_delta(
-                            delta_text=delta, delta_token_ids=dtok,
-                            request=request, prompt_token_ids=list(ids),
-                            finished=o.finish_reason is not None)
-                    except Exception as e:
-                        _log(f"parse_delta failed ({e!r}); raw stream")
-                        tparser = None
-                    if dm is not None:
-                        c = getattr(dm, "content", None)
-                        if c:
-                            yield sse({**base, "choices": [{"index": 0,
-                                       "delta": {"content": c},
-                                       "finish_reason": None}]})
-                        tcs = getattr(dm, "tool_calls", None)
-                        if tcs:
-                            tools_seen = True
-                            yield sse({**base, "choices": [{"index": 0,
-                                       "delta": {"tool_calls":
-                                                 _dm_tool_calls_wire(tcs)},
-                                       "finish_reason": None}]})
-                    if o.finish_reason:
-                        finish = o.finish_reason
-                        break
-                    continue
-                if delta:
-                    yield sse({**base, "choices": [{"index": 0,
-                               "delta": {"content": delta},
-                               "finish_reason": None}]})
-                if o.finish_reason:
-                    finish = o.finish_reason
-                    break
-            if finish is None:
-                finish = "stop"
-            if tools_seen and finish == "stop":
-                finish = "tool_calls"
-            # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
-            deleted, edit_errors, compact = await _execute_fresh(
-                eng, ids, fresh_spans, segments)
-            new_local = set(strip_all) | \
-                (set(fresh) if compact is not None else set())
-            _REGISTRY.record(sid, compact if compact is not None else list(ids),
-                             new_local)
-            registered = True
-            if fresh:
-                await _LEDGER.append(sid, set(fresh))
-            del_tok = sum(d["tokens"] for d in deleted)
-            yield sse({**base, "choices": [{"index": 0, "delta": {},
-                       "finish_reason": finish}]})
-            yield sse({**base, "choices": [], "usage": {
-                "prompt_tokens": len(ids),
-                "completion_tokens": n_gen,
-                "total_tokens": len(ids) + n_gen,
-                "cached_tokens": cached,
-                "recomputed_tokens": len(ids) - cached,
-                "prompt_tokens_details": {
-                    "cached_tokens": cached,
-                    "cache_deleted_input_tokens": del_tok},
-                "deleted": deleted,
-                "edit_errors": edit_errors},
-                "cache_marks": {"fresh": sorted(fresh),
-                                "carried_local": sorted(carried_local),
-                                "caught_up": sorted(catchup)}})
-            yield "data: [DONE]\n\n"
-        except Exception as e:
-            _log(f"stream {rid} aborted: {e!r}")
-            # 不发 [DONE]：客户端以流异常终止感知错误
-        finally:
-            if not registered:
-                _REGISTRY.record(sid, list(ids), set(strip_all))
-
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(
+        _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
+                          sampling, strip_all, fresh, carried_local, catchup,
+                          tparser, request),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache"})
 
 
 def _read_cached(out):

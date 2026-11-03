@@ -250,10 +250,10 @@ index 0000000..c3d9eb5
 +    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/cache_edit/flow.py b/vllm/entrypoints/openai/cache_edit/flow.py
 new file mode 100755
-index 0000000..964a3db
+index 0000000..3934889
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/flow.py
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,816 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— chat 托管流程（契约 v2：purge-legacy-contract）。
 +
@@ -385,6 +385,100 @@ index 0000000..964a3db
 +    return out
 +
 +
++def _compact_walk(ids, spans):
++    """spans [(A, B)] → (C_un, src_un, delta_un)：纯拼接压缩流 + 删除型映射
++    （与引擎侧 _compact_map/_build_compact 同一游走语义）。"""
++    spans = sorted(spans)
++    src_un, delta_un = [], []
++    i, cumdel = 0, 0
++    for A, B in spans:
++        while i < A:
++            src_un.append(i)
++            delta_un.append(cumdel)
++            i += 1
++        cumdel += B - A
++        i = B
++    while i < len(ids):
++        src_un.append(i)
++        delta_un.append(cumdel)
++        i += 1
++    C_un, pos = [], 0
++    for A, B in spans:
++        C_un.extend(ids[pos:A])
++        pos = B
++    C_un.extend(ids[pos:])
++    return C_un, src_un, delta_un
++
++
++def _match_merged(C_un, compact_ids, i, j, tok):
++    """在 [i, i+k) 尝试 k-token BPE 合并（k=2..5）：命中返回 (k, m)，
++    否则 None（k 超出 C_un 尾部即止）。"""
++    n_un, n_ret = len(C_un), len(compact_ids)
++    for k in range(2, 6):
++        if i + k > n_un:
++            break
++        merged = tok.encode(tok.decode(C_un[i:i + k]),
++                            add_special_tokens=False)
++        if j + len(merged) <= n_ret \
++                and merged == compact_ids[j:j + len(merged)]:
++            return k, len(merged)
++    return None
++
++
++def _remap_retok(C_un, compact_ids, src_un, delta_un, tok):
++    """C_un → compact_ids 对齐，重建 src_of/delta_of。
++
++    重 tokenize 只合并不拆分：逐位置对齐，命中合并（k 个旧 token →
++    m 个新 token）则后续位置的源映射与旋转量顺延 +(k-m)（extra 累计）；
++    对不齐时防御性退化（理论不可达）。
++    """
++    src_of, delta_of = [], []
++    i = j = extra = 0
++    n_un = len(C_un)
++    while i < n_un:
++        if j < len(compact_ids) and C_un[i] == compact_ids[j]:
++            src_of.append(src_un[i])
++            delta_of.append(delta_un[i] + extra)
++            i += 1
++            j += 1
++            continue
++        merged = _match_merged(C_un, compact_ids, i, j, tok)
++        if merged is None:
++            # 理论不可达（重 tokenize 只合并不拆分）；防御性退化
++            src_of.append(src_un[i])
++            delta_of.append(delta_un[i] + extra)
++            i += 1
++            j += 1
++            continue
++        k, m = merged
++        for _ in range(m):
++            src_of.append(src_un[i])
++            delta_of.append(delta_un[i] + extra)
++        extra += k - m
++        i += k
++        j += m
++    return src_of, delta_of
++
++
++def _recompact(ids, spans, tok):
++    """删除 spans 后重 tokenize 边界，返回 (compact_ids, src_of, delta_of)。
++
++    引擎侧 _build_compact 是纯 token 列表拼接：删 span 后，边界两侧相邻
++    token（如空 tool 壳两侧的 '\n' + '\n'）在全新 tokenize 下会
++    被 BPE 合并成一个 token（'\n\n'）。若 compact 链沿用拼接结果，块哈希
++    与下一轮物化剥离（content=""）的 fresh tokenization 不一致 → t2 首块
++    miss（cached=0，hermes 无壳故无此问题）。
++
++    这里对拼接结果 decode→encode 一次，得到对齐新 tokenization 的
++    compact_ids；并按 C_un→C_retok 的合并关系重建 src_of/delta_of
++    （游走/合并探测/重映射分别见 _compact_walk/_match_merged/_remap_retok）。
++    """
++    C_un, src_un, delta_un = _compact_walk(ids, spans)
++    compact_ids = tok.encode(tok.decode(C_un), add_special_tokens=False)
++    src_of, delta_of = _remap_retok(C_un, compact_ids, src_un, delta_un, tok)
++    return compact_ids, src_of, delta_of
++
++
 +# ---------------- 错误与分流 ----------------
 +def _err(code, msg):
 +    return {"error": {"message": msg, "type": "cache_edit_error",
@@ -464,8 +558,12 @@ index 0000000..964a3db
 +        return False
 +    spans = _locate_segments(segs_local, catchup, text_local, tok)
 +    span_list = sorted(spans[p] for p in catchup)
++    compact_ids, src_of, delta_of = _recompact(list(chain), span_list, tok)
 +    rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(chain),
-+                                 "spans": span_list})
++                                 "spans": span_list,
++                                 "compact_ids": compact_ids,
++                                 "src_of": src_of,
++                                 "delta_of": delta_of})
 +    if rec.get("status") != "ok":
 +        raise RuntimeError(f"catchup surgery failed: {rec.get('error')}")
 +    compact = rec.get("compact_ids") or []
@@ -489,8 +587,13 @@ index 0000000..964a3db
 +    refs = {s["pos"]: s["ref"] for s in segments}
 +    span_list = sorted(fresh_spans.values())
 +    try:
++        tok = _get_tokenizer()
++        compact_ids, src_of, delta_of = _recompact(list(ids), span_list, tok)
 +        rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(ids),
-+                                     "spans": span_list})
++                                     "spans": span_list,
++                                     "compact_ids": compact_ids,
++                                     "src_of": src_of,
++                                     "delta_of": delta_of})
 +        if rec.get("status") != "ok":
 +            raise RuntimeError(f"surgery failed: {rec.get('error')}")
 +        compact = rec.get("compact_ids") or []
@@ -559,79 +662,68 @@ index 0000000..964a3db
 +
 +
 +# ---------------- chat 托管主入口 ----------------
-+async def handle_chat(serving_chat, request, raw_request=None):
-+    """带在位删除标记的 /v1/chat/completions 处理（先答后删 + 多实例）。
++def _request_max_tokens(request):
++    """采样参数解析：max_completion_tokens 优先，缺省 max_tokens；
++    空/None → None（SamplingParams 默认）。"""
++    body_max = (request.max_completion_tokens
++                if request.max_completion_tokens is not None
++                else request.max_tokens)
++    return int(body_max) if body_max else None
 +
-+    返回：非流式 → 完整响应 dict；流式 → StreamingResponse（SSE）；
-+    错误 → _err dict（api_router 转 4xx）。
++
++def _request_temperature(request):
++    """采样参数解析：temperature 缺省 0.0。"""
++    return float(request.temperature
++                 if request.temperature is not None else 0.0)
++
++
++async def _classify_freshness(sid, marks, local):
++    """三态分类（账本读）：本地记录 → carried-local；候选标记 → 查共享
++    账本一次 → carried-locally-missing（catchup）/ fresh；账本不可达 →
++    候选当 fresh（降级自愈）。返回 (catchup, fresh)。"""
++    candidates = sorted(p for p in marks if p not in local)
++    if not candidates:
++        return [], []
++    shared = await _LEDGER.read(sid)     # None = 不可达（降级）
++    if shared is None:
++        _log(f"ledger unreachable; treating {len(candidates)} "
++             f"candidate mark(s) as fresh (degraded, self-healing)")
++        return [], candidates
++    catchup = [p for p in candidates if p in shared]
++    fresh = [p for p in candidates if p not in shared]
++    return catchup, fresh
++
++
++async def _classify_and_catchup(eng, tok, sid, request, messages, marks):
++    """阶段 2-3：三态分类 + 漏带告警 + 追平（prefill 前，作用于本地旧链）。
++
++    追平失败仅记日志退全量（注册表不动）。返回 (carried_local, catchup,
++    fresh)。
 +    """
-+    if not API_ENABLED:
-+        return _err(
-+            400,
-+            "cache-edit API is internal-only and disabled on this deployment "
-+            "(set CACHE_EDIT_API=1 to enable); the request carried cache-edit "
-+            "extension fields, so it is rejected explicitly instead of being "
-+            "silently ignored")
-+
-+    eng = serving_chat.engine_client
-+    tok = _get_tokenizer(serving_chat)
-+    if tok is None:
-+        return _err(500, "tokenizer unavailable (cache_edit init failed)")
-+
-+    sid = request.session_id or "default"
-+    model = request.model or "default"
-+
-+    messages = [m if isinstance(m, dict) else dict(m)
-+                for m in (request.messages or [])]
-+    body_max_tokens = (request.max_completion_tokens
-+                       if request.max_completion_tokens is not None
-+                       else request.max_tokens)
-+    max_tokens = int(body_max_tokens) if body_max_tokens else None
-+    temperature = float(request.temperature
-+                        if request.temperature is not None else 0.0)
-+
-+    # ---- 1) 契约校验：标记扫描（非法值/挂法 400）----
-+    try:
-+        marks = materialize.scan_marks(messages)
-+    except ValueError as e:
-+        return _err(400, str(e))
-+
-+    # ---- 2) 三态分类 ----
 +    chain, local = _REGISTRY.get(sid)
 +    carried_local = sorted(p for p in marks if p in local)
-+    candidates = sorted(p for p in marks if p not in local)
-+    catchup, fresh = [], []
-+    if candidates:
-+        shared = await _LEDGER.read(sid)     # None = 不可达（降级）
-+        if shared is None:
-+            _log(f"ledger unreachable; treating {len(candidates)} "
-+                 f"candidate mark(s) as fresh (degraded, self-healing)")
-+            fresh = candidates
-+        else:
-+            catchup = [p for p in candidates if p in shared]
-+            fresh = [p for p in candidates if p not in shared]
++    catchup, fresh = await _classify_freshness(sid, marks, local)
 +    _warn_dropped(sid, local, marks, len(messages))
 +    _log(f"session={sid}: marks={sorted(marks)} "
 +         f"carried_local={carried_local} catchup={catchup} fresh={fresh}")
-+
-+    # ---- 3) 追平（prefill 前；仅当有本地旧链且存在 missing）----
 +    if catchup and chain:
 +        try:
 +            await _catchup(eng, tok, sid, request, messages, chain, local,
 +                           carried_local, catchup)
 +        except Exception as e:
 +            _log(f"catchup failed -> full prefill: {e!r}")
++    return carried_local, catchup, fresh
 +
-+    # ---- 4) 有效 prompt（共享态物化：carried 剥离、fresh 保留渲染）----
-+    strip_all = set(carried_local) | set(catchup)
++
++def _effective_prompt(tok, request, messages, strip_all, fresh):
++    """阶段 4：有效 prompt（共享态物化：carried 剥离、fresh 保留渲染——
++    先答后删）。返回 (ids, segments, fresh_spans)；非法形态/标记段无法
++    逐字定位 → ValueError（调用方转 400）。"""
 +    ctk = getattr(request, "chat_template_kwargs", None) or {}
 +    if materialize.is_managed(messages):
-+        try:
-+            msgs_eff, segments = materialize.materialize(
-+                messages, tools=_tools_to_dicts(request.tools),
-+                strip_positions=strip_all)
-+        except ValueError as e:
-+            return _err(400, str(e))
++        msgs_eff, segments = materialize.materialize(
++            messages, tools=_tools_to_dicts(request.tools),
++            strip_positions=strip_all)
 +        text = tok.apply_chat_template(
 +            msgs_eff, tokenize=False, add_generation_prompt=True, **ctk)
 +    else:
@@ -639,25 +731,13 @@ index 0000000..964a3db
 +        text = tok.apply_chat_template(
 +            messages, tokenize=False, add_generation_prompt=True, **ctk)
 +    ids = tok.encode(text, add_special_tokens=False)
-+    try:
-+        fresh_spans = _locate_segments(segments, fresh, text, tok)
-+    except ValueError as e:
-+        return _err(400, str(e))
++    fresh_spans = _locate_segments(segments, fresh, text, tok)
++    return ids, segments, fresh_spans
 +
-+    # ---- 5/6) 生成（先答后删：fresh 内容在本轮上下文）----
-+    rid = f"chatce-{uuid.uuid4().hex[:12]}"
-+    sampling = SamplingParams(temperature=temperature, max_tokens=max_tokens)
 +
-+    # ---- 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款
-+    #      机器/门控——带 tools 且 serve 配了 parser 时解析 tool_calls）----
-+    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
-+
-+    if request.stream:
-+        return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
-+                                     sid, model, sampling, strip_all,
-+                                     sorted(fresh), carried_local, catchup,
-+                                     tparser, request)
-+
++async def _generate_plain(eng, rid, ids, sampling):
++    """阶段 5（非流式）：生成——fresh 内容在本轮上下文，TTFT 与不带
++    删除的请求一致。返回 (out_text, cached, n_gen, gen_ids)。"""
 +    out_text, cached, n_gen, gen_ids = "", 0, 0, []
 +    async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
 +        if out.outputs:
@@ -665,32 +745,85 @@ index 0000000..964a3db
 +            n_gen = len(out.outputs[0].token_ids)
 +            gen_ids = list(out.outputs[0].token_ids)
 +        cached = max(cached, _read_cached(out))
++    return out_text, cached, n_gen, gen_ids
 +
-+    tool_calls, content_out, finish = None, out_text, "stop"
-+    if tparser is not None:
-+        try:
-+            _reasoning, c_parsed, calls = tparser.parse(
-+                out_text, request,
-+                enable_auto_tools=getattr(serving_chat,
-+                                           "enable_auto_tools", False),
-+                model_output_token_ids=gen_ids)
-+            if calls:
-+                tool_calls = _tool_calls_wire(calls)
-+                content_out = c_parsed or ""
-+                finish = "tool_calls"
-+        except Exception as e:
-+            _log(f"tool parse failed ({e!r}); raw content fallback")
 +
-+    # ---- 7) 术后 fresh 手术 + 注册 + 账本写透 ----
-+    deleted, edit_errors, compact = await _execute_fresh(
-+        eng, ids, fresh_spans, segments)
++def _parse_tool_calls(tparser, out_text, gen_ids, request, serving_chat):
++    """阶段 6（非流式）：输出侧 tool parser（qwen3_xml 等方言）。
++    解析成功且带调用 → (tool_calls wire, 解析后 content, "tool_calls")；
++    未配置/无调用/解析失败 → (None, 原始文本, "stop")（降级不报错）。"""
++    if tparser is None:
++        return None, out_text, "stop"
++    try:
++        _reasoning, c_parsed, calls = tparser.parse(
++            out_text, request,
++            enable_auto_tools=getattr(serving_chat, "enable_auto_tools",
++                                      False),
++            model_output_token_ids=gen_ids)
++        if calls:
++            return _tool_calls_wire(calls), c_parsed or "", "tool_calls"
++    except Exception as e:
++        _log(f"tool parse failed ({e!r}); raw content fallback")
++    return None, out_text, "stop"
++
++
++def _record_chain(sid, ids, fresh, strip_all, compact):
++    """轮末原子注册（链 + 本地记录）：compact 为 None（手术失败）时
++    注册全量 ids（下轮追平自愈 KV）。"""
 +    new_local = set(strip_all) | (set(fresh) if compact is not None else set())
 +    _REGISTRY.record(sid, compact if compact is not None else list(ids),
 +                     new_local)
++
++
++async def _settle_after_gen(eng, sid, ids, fresh_spans, segments, strip_all,
++                            fresh):
++    """阶段 7：术后收尾——fresh 手术（先答后删的第二半）+ 注册。
++    返回 (deleted 回执, edit_errors, compact_ids 或 None)。手术失败也
++    完成注册（claim 语义）；账本写透由调用方在响应前完成。"""
++    deleted, edit_errors, compact = await _execute_fresh(
++        eng, ids, fresh_spans, segments)
++    _record_chain(sid, ids, fresh, strip_all, compact)
++    return deleted, edit_errors, compact
++
++
++def _usage_body(ids, n_gen, cached, deleted, edit_errors):
++    """usage 负载（非流式 usage 字段与流式尾帧同构；删除量 = Σtokens）。"""
++    return {
++        "prompt_tokens": len(ids),
++        "completion_tokens": n_gen,
++        "total_tokens": len(ids) + n_gen,
++        "cached_tokens": cached,
++        "recomputed_tokens": len(ids) - cached,
++        "prompt_tokens_details": {
++            "cached_tokens": cached,
++            "cache_deleted_input_tokens": sum(d["tokens"] for d in deleted)},
++        "deleted": deleted,
++        "edit_errors": edit_errors,
++    }
++
++
++def _marks_body(fresh, carried_local, catchup):
++    """cache_marks 回执（三态齐全——catchup 轮不再显示为空 marks，
++    2026-10-30 事故的可观测性修复）。"""
++    return {"fresh": sorted(fresh),
++            "carried_local": sorted(carried_local),
++            "caught_up": sorted(catchup)}
++
++
++async def _plain_chat_response(eng, rid, ids, fresh_spans, segments, sid,
++                               model, sampling, strip_all, fresh,
++                               carried_local, catchup, tparser, request,
++                               serving_chat):
++    """非流式路径（阶段 5-8）：生成 → tool 解析 → fresh 手术 → 注册/
++    账本写透 → 回执。进入本函数时分类/追平/有效 prompt 已完成。"""
++    out_text, cached, n_gen, gen_ids = await _generate_plain(
++        eng, rid, ids, sampling)
++    tool_calls, content_out, finish = _parse_tool_calls(
++        tparser, out_text, gen_ids, request, serving_chat)
++    deleted, edit_errors, _compact = await _settle_after_gen(
++        eng, sid, ids, fresh_spans, segments, strip_all, fresh)
 +    if fresh:
 +        await _LEDGER.append(sid, set(fresh))   # 响应前写透（claim 语义）
-+
-+    del_tok = sum(d["tokens"] for d in deleted)
 +    message = {"role": "assistant", "content": content_out}
 +    if tool_calls:
 +        message["tool_calls"] = tool_calls
@@ -699,150 +832,234 @@ index 0000000..964a3db
 +        "created": int(time.time()), "model": model,
 +        "choices": [{"index": 0, "finish_reason": finish,
 +                     "message": message}],
-+        "usage": {"prompt_tokens": len(ids),
-+                  "completion_tokens": n_gen,
-+                  "total_tokens": len(ids) + n_gen,
-+                  "cached_tokens": cached,
-+                  "recomputed_tokens": len(ids) - cached,
-+                  "prompt_tokens_details": {
-+                      "cached_tokens": cached,
-+                      "cache_deleted_input_tokens": del_tok},
-+                  "deleted": deleted,
-+                  "edit_errors": edit_errors},
-+        "cache_marks": {"fresh": sorted(fresh),
-+                        "carried_local": sorted(carried_local),
-+                        "caught_up": sorted(catchup)},
++        "usage": _usage_body(ids, n_gen, cached, deleted, edit_errors),
++        "cache_marks": _marks_body(fresh, carried_local, catchup),
 +    }
 +
 +
++def _gate_error():
++    """internal-only 总开关拒绝响应（文案即契约：显式拒绝而非静默
++    忽略——客户端误以为会话/删除已生效是最危险状态）。"""
++    return _err(
++        400,
++        "cache-edit API is internal-only and disabled on this deployment "
++        "(set CACHE_EDIT_API=1 to enable); the request carried cache-edit "
++        "extension fields, so it is rejected explicitly instead of being "
++        "silently ignored")
++
++
++def _sampling_params(request):
++    """SamplingParams（cache-edit 口径：temperature / max_tokens 解析）。"""
++    return SamplingParams(temperature=_request_temperature(request),
++                          max_tokens=_request_max_tokens(request))
++
++
++async def handle_chat(serving_chat, request, raw_request=None):
++    """带在位删除标记的 /v1/chat/completions 处理（先答后删 + 多实例）。
++
++    返回：非流式 → 响应 dict；流式 → StreamingResponse（SSE）；错误 →
++    _err dict（api_router 转 4xx）。阶段实现见 _classify_and_catchup 等。
++    """
++    if not API_ENABLED:
++        return _gate_error()
++    eng = serving_chat.engine_client
++    tok = _get_tokenizer(serving_chat)
++    if tok is None:
++        return _err(500, "tokenizer unavailable (cache_edit init failed)")
++    sid = request.session_id or "default"
++    model = request.model or "default"
++    messages = [m if isinstance(m, dict) else dict(m)
++                for m in (request.messages or [])]
++
++    # ---- 1) 契约校验：标记扫描（非法值/挂法 400）----
++    try:
++        marks = materialize.scan_marks(messages)
++    except ValueError as e:
++        return _err(400, str(e))
++
++    # ---- 2) 三态分类 + 3) 追平（prefill 前）----
++    carried_local, catchup, fresh = await _classify_and_catchup(
++        eng, tok, sid, request, messages, marks)
++
++    # ---- 4) 有效 prompt（共享态物化：carried 剥离、fresh 保留渲染）----
++    strip_all = set(carried_local) | set(catchup)
++    try:
++        ids, segments, fresh_spans = _effective_prompt(
++            tok, request, messages, strip_all, fresh)
++    except ValueError as e:
++        return _err(400, str(e))
++
++    # ---- 5/6) 生成（先答后删：fresh 内容在本轮上下文）----
++    rid = f"chatce-{uuid.uuid4().hex[:12]}"
++    ctk = getattr(request, "chat_template_kwargs", None) or {}
++    sampling = _sampling_params(request)
++    # 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款机器/门控）
++    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
++    if request.stream:
++        return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
++                                     sid, model, sampling, strip_all,
++                                     sorted(fresh), carried_local, catchup,
++                                     tparser, request)
++    return await _plain_chat_response(eng, rid, ids, fresh_spans, segments,
++                                      sid, model, sampling, strip_all,
++                                      sorted(fresh), carried_local, catchup,
++                                      tparser, request, serving_chat)
++
++
 +# ---------------- 流式路径 ----------------
++def _sse_frame(obj):
++    """SSE 帧（data: JSON + 空行；ensure_ascii=False 保 CJK 原字符）。"""
++    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
++
++
++def _choice_frame(base, delta, finish_reason=None):
++    """单个 choice 增量帧（delta dict + finish_reason）。"""
++    return _sse_frame({**base, "choices": [
++        {"index": 0, "delta": delta, "finish_reason": finish_reason}]})
++
++
++def _stream_delta_state(out_text, o, prev_ntok):
++    """输出增量切分：文本按前缀延续口径取差分（非延续整段重发）、token
++    序列取本步新增。返回 (delta_text, dtok, prev_ntok)。"""
++    if o.text.startswith(out_text):
++        delta = o.text[len(out_text):]
++    else:
++        delta = o.text
++    return delta, list(o.token_ids)[prev_ntok:], len(o.token_ids)
++
++
++async def _iter_stream_outputs(eng, rid, ids, sampling):
++    """引擎流归一化迭代器：yield (delta_text, dtok, o, cached, n_gen)——
++    前缀命中累计对每个引擎输出（包括无 outputs 的）都做。"""
++    out_text, prev_ntok, cached, n_gen = "", 0, 0, 0
++    async for out in eng.generate({"prompt_token_ids": ids}, sampling, rid):
++        cached = max(cached, _read_cached(out))
++        if not out.outputs:
++            continue
++        o = out.outputs[0]
++        n_gen = len(o.token_ids)
++        delta, dtok, prev_ntok = _stream_delta_state(out_text, o, prev_ntok)
++        out_text = o.text
++        yield delta, dtok, o, cached, n_gen
++
++
++def _parsed_delta_frames(tp, base, delta, dtok, o, request, ids):
++    """parse_delta 增量驱动：单个输出 → SSE 帧列表。
++
++    content 照常流出；工具调用文本被抑制、以 delta.tool_calls 增量
++    下发；解析失败 → ([], False, None)——本输出增量不回放，后续输出
++    走原始文本路径（降级不报错）。返回 (frames, tools_seen, tp)。
++    """
++    try:
++        dm = tp.parse_delta(
++            delta_text=delta, delta_token_ids=dtok,
++            request=request, prompt_token_ids=list(ids),
++            finished=o.finish_reason is not None)
++    except Exception as e:
++        _log(f"parse_delta failed ({e!r}); raw stream")
++        return [], False, None
++    frames, tools_seen = [], False
++    c = getattr(dm, "content", None)
++    if c:
++        frames.append(_choice_frame(base, {"content": c}))
++    tcs = getattr(dm, "tool_calls", None)
++    if tcs:
++        tools_seen = True
++        frames.append(_choice_frame(
++            base, {"tool_calls": _dm_tool_calls_wire(tcs)}))
++    return frames, tools_seen, tp
++
++
++def _final_finish(finish, tools_seen):
++    """finish 收敛：无 finish_reason → stop；已下发 tool_calls 且 stop →
++    tool_calls。"""
++    if finish is None:
++        finish = "stop"
++    if tools_seen and finish == "stop":
++        finish = "tool_calls"
++    return finish
++
++
++def _usage_frame(base, ids, n_gen, cached, deleted, edit_errors, fresh,
++                 carried_local, catchup):
++    """usage 尾帧（choices 空 + usage + cache_marks，SSE 流收口）。"""
++    return _sse_frame({**base, "choices": [],
++                       "usage": _usage_body(ids, n_gen, cached, deleted,
++                                            edit_errors),
++                       "cache_marks": _marks_body(fresh, carried_local,
++                                                  catchup)})
++
++
++async def _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
++                            sampling, strip_all, fresh, carried_local,
++                            catchup, tparser, request):
++    """SSE 生成器（原 _stream_chat_response 内嵌 gen 提升为模块级）。
++
++    正常完成后：fresh 手术 → 注册 → 账本写透 → usage 尾帧 → [DONE]；
++    提前断开：finally 兜底注册（ids, strip_all），下轮按 fresh 重来。
++    """
++    base = {"id": rid, "object": "chat.completion.chunk",
++            "created": int(time.time()), "model": model}
++    cached, n_gen, finish = 0, 0, None
++    registered = False
++    # 首帧：role delta（OpenAI 惯例）
++    yield _choice_frame(base, {"role": "assistant", "content": ""})
++    try:
++        # 闭包陷阱规避：tp 作循环局部变量（降级赋值致作用域误判）
++        tp = tparser
++        tools_seen = False
++        async for delta, dtok, o, cached, n_gen in _iter_stream_outputs(
++                eng, rid, ids, sampling):
++            if tp is not None:
++                # parse_delta 增量驱动：content 照常流出，工具调用文本
++                # 被抑制、以 delta.tool_calls 增量下发
++                frames, seen, tp = _parsed_delta_frames(
++                    tp, base, delta, dtok, o, request, ids)
++                tools_seen = tools_seen or seen
++                for f in frames:
++                    yield f
++            elif delta:
++                yield _choice_frame(base, {"content": delta})
++            if o.finish_reason:
++                finish = o.finish_reason
++                break
++        finish = _final_finish(finish, tools_seen)
++        # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
++        deleted, edit_errors, _compact = await _settle_after_gen(
++            eng, sid, ids, fresh_spans, segments, strip_all, fresh)
++        registered = True
++        if fresh:
++            await _LEDGER.append(sid, set(fresh))
++        yield _choice_frame(base, {}, finish)
++        yield _usage_frame(base, ids, n_gen, cached, deleted, edit_errors,
++                           fresh, carried_local, catchup)
++        yield "data: [DONE]\n\n"
++    except Exception as e:
++        _log(f"stream {rid} aborted: {e!r}")
++        # 不发 [DONE]：客户端以流异常终止感知错误
++    finally:
++        if not registered:
++            _REGISTRY.record(sid, list(ids), set(strip_all))
++
++
 +def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
 +                          sampling, strip_all, fresh, carried_local, catchup,
 +                          tparser=None, request=None):
 +    """流式 chat.completion.chunk（SSE）——先答后删 + 追平/回执契约。
 +
-+    进入本函数时分类/追平/有效 prompt 已完成；流中仅生成增量。正常完成
-+    后：fresh 手术 → 注册最终链 → 账本写透 → usage 尾帧 → [DONE]。
-+    客户端提前断开：finally 兜底注册（ids, strip_all）——fresh 未执行
-+    未记账，下轮按 fresh 重来（幂等）。
-+
-+    尾帧 cache_marks 与非流式对齐：fresh / carried_local / caught_up
-+    三态齐全（catchup 轮不再显示为空 marks——2026-10-30 事故的
-+    可观测性修复）。
-+
-+    输出侧 tool parser（qwen3_xml 等）：parse_delta 增量驱动（与原生
-+    同款）——content 照常流式，工具调用文本被抑制并以 delta.tool_calls
-+    增量下发；解析失败降级回原始文本流。
++    尾帧 cache_marks 与非流式对齐（fresh / carried_local / caught_up
++    三态齐全）。输出侧 tool parser（qwen3_xml 等）：parse_delta 增量
++    驱动（与原生同款）——content 照常流式，工具调用文本被抑制并以
++    delta.tool_calls 增量下发；解析失败降级回原始文本流。帧序/收尾
++    语义见 _stream_generator。
 +    """
 +    from starlette.responses import StreamingResponse
-+
-+    async def gen():
-+        base = {"id": rid, "object": "chat.completion.chunk",
-+                "created": int(time.time()), "model": model}
-+        out_text, cached, n_gen, finish = "", 0, 0, None
-+        registered = False
-+
-+        def sse(obj):
-+            return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
-+
-+        # 首帧：role delta（OpenAI 惯例）
-+        yield sse({**base, "choices": [{"index": 0,
-+                   "delta": {"role": "assistant", "content": ""},
-+                   "finish_reason": None}]})
-+        try:
-+            prev_ntok = 0
-+            tools_seen = False
-+            async for out in eng.generate({"prompt_token_ids": ids},
-+                                           sampling, rid):
-+                cached = max(cached, _read_cached(out))
-+                if not out.outputs:
-+                    continue
-+                o = out.outputs[0]
-+                n_gen = len(o.token_ids)
-+                if o.text.startswith(out_text):
-+                    delta = o.text[len(out_text):]
-+                else:
-+                    delta = o.text
-+                dtok = list(o.token_ids)[prev_ntok:]
-+                prev_ntok = len(o.token_ids)
-+                out_text = o.text
-+                if tparser is not None:
-+                    # parse_delta 增量驱动：content 照常流出；工具调用
-+                    # 文本被抑制、以 delta.tool_calls 增量下发
-+                    dm = None
-+                    try:
-+                        dm = tparser.parse_delta(
-+                            delta_text=delta, delta_token_ids=dtok,
-+                            request=request, prompt_token_ids=list(ids),
-+                            finished=o.finish_reason is not None)
-+                    except Exception as e:
-+                        _log(f"parse_delta failed ({e!r}); raw stream")
-+                        tparser = None
-+                    if dm is not None:
-+                        c = getattr(dm, "content", None)
-+                        if c:
-+                            yield sse({**base, "choices": [{"index": 0,
-+                                       "delta": {"content": c},
-+                                       "finish_reason": None}]})
-+                        tcs = getattr(dm, "tool_calls", None)
-+                        if tcs:
-+                            tools_seen = True
-+                            yield sse({**base, "choices": [{"index": 0,
-+                                       "delta": {"tool_calls":
-+                                                 _dm_tool_calls_wire(tcs)},
-+                                       "finish_reason": None}]})
-+                    if o.finish_reason:
-+                        finish = o.finish_reason
-+                        break
-+                    continue
-+                if delta:
-+                    yield sse({**base, "choices": [{"index": 0,
-+                               "delta": {"content": delta},
-+                               "finish_reason": None}]})
-+                if o.finish_reason:
-+                    finish = o.finish_reason
-+                    break
-+            if finish is None:
-+                finish = "stop"
-+            if tools_seen and finish == "stop":
-+                finish = "tool_calls"
-+            # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
-+            deleted, edit_errors, compact = await _execute_fresh(
-+                eng, ids, fresh_spans, segments)
-+            new_local = set(strip_all) | \
-+                (set(fresh) if compact is not None else set())
-+            _REGISTRY.record(sid, compact if compact is not None else list(ids),
-+                             new_local)
-+            registered = True
-+            if fresh:
-+                await _LEDGER.append(sid, set(fresh))
-+            del_tok = sum(d["tokens"] for d in deleted)
-+            yield sse({**base, "choices": [{"index": 0, "delta": {},
-+                       "finish_reason": finish}]})
-+            yield sse({**base, "choices": [], "usage": {
-+                "prompt_tokens": len(ids),
-+                "completion_tokens": n_gen,
-+                "total_tokens": len(ids) + n_gen,
-+                "cached_tokens": cached,
-+                "recomputed_tokens": len(ids) - cached,
-+                "prompt_tokens_details": {
-+                    "cached_tokens": cached,
-+                    "cache_deleted_input_tokens": del_tok},
-+                "deleted": deleted,
-+                "edit_errors": edit_errors},
-+                "cache_marks": {"fresh": sorted(fresh),
-+                                "carried_local": sorted(carried_local),
-+                                "caught_up": sorted(catchup)}})
-+            yield "data: [DONE]\n\n"
-+        except Exception as e:
-+            _log(f"stream {rid} aborted: {e!r}")
-+            # 不发 [DONE]：客户端以流异常终止感知错误
-+        finally:
-+            if not registered:
-+                _REGISTRY.record(sid, list(ids), set(strip_all))
-+
-+    return StreamingResponse(gen(), media_type="text/event-stream",
-+                             headers={"Cache-Control": "no-cache"})
++    return StreamingResponse(
++        _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
++                          sampling, strip_all, fresh, carried_local, catchup,
++                          tparser, request),
++        media_type="text/event-stream",
++        headers={"Cache-Control": "no-cache"})
 +
 +
 +def _read_cached(out):
@@ -1072,10 +1289,10 @@ index 0000000..74877f0
 +    return _MemoryLedger()
 diff --git a/vllm/entrypoints/openai/cache_edit/materialize.py b/vllm/entrypoints/openai/cache_edit/materialize.py
 new file mode 100755
-index 0000000..83f454d
+index 0000000..5b701cc
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/materialize.py
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,416 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""服务端托管上下文物化（契约 v2：purge-legacy-contract；qwen3_xml 方言）。
 +
@@ -1297,6 +1514,157 @@ index 0000000..83f454d
 +
 +
 +# ---------------- 物化主入口 ----------------
++def _system_head(msgs, tools):
++    """首条 system 消息 + tools preamble（qwen3_xml：preamble 在前、
++    system 文本在后——与原生模板 tools 分支逐字节一致）。
++
++    返回 (system 消息文本 或 None, 其余消息列表 rest)。
++    """
++    rest = msgs
++    sys_txt = None
++    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
++        c = msgs[0].get("content")
++        sys_txt = c if isinstance(c, str) else \
++            "\n".join(b.get("text", "") for b in c or []
++                      if isinstance(b, dict))
++        rest = msgs[1:]
++    tools = list(tools or [])
++    if tools:
++        t = _tools_text(tools)
++        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t
++    return sys_txt, rest
++
++
++def _emit_tool(i, t, out, segments, strip):
++    """tool 消息 → 独立 role:"tool"（模板负责环境标签包装并
++    合并连续 tool 消息——qwen3_xml 方言）。
++
++    段文本 = 内容 strip 后原样（模板对 tool content 亦做首尾
++    trim），无 "\\n" 后缀——手术删 span 后剩空 wrapper 壳，与
++    剥离渲染（content=""）逐字节对齐（保壳语义的 wrapper 版
++    ——剥离≡手术红线）。
++    """
++    txt = _serialize_content(t.get("content")).strip()
++    pos = str(i)
++    if _mark_value(t) is not None:
++        if pos in strip:
++            out.append({"role": "tool",
++                        "tool_call_id": t.get("tool_call_id"),
++                        "content": ""})
++            return
++        segments.append({"pos": pos,
++                         "ref": t.get("tool_call_id") or pos,
++                         "mi": len(out), "off": 0, "text": txt})
++    out.append({"role": "tool",
++                "tool_call_id": t.get("tool_call_id"),
++                "content": txt})
++
++
++def _emit_user(out, segments, segs, dropped, role):
++    """段列表 → 消息：首尾空白对齐 + 段注册 + 输出（或空壳）。
++
++    首尾空白对齐渲染（chat template strip 整条消息 content 首尾空白——
++    与契约 v1 逐字一致，前缀对齐红线）。消息壳保留：手术只删段文本
++    不删 <|im_start|>user…<|im_end|> 壳；跳过空消息会使序列分叉 →
++    命中崩到全重算（AMORTIZE 语义）。
++    """
++    while segs and not segs[0][0].strip():
++        segs.pop(0)
++    if segs:
++        segs[0][0] = segs[0][0].lstrip()
++    while segs and not segs[-1][0].strip():
++        segs.pop()
++    if segs:
++        segs[-1][0] = segs[-1][0].rstrip()
++    if segs:
++        off = 0
++        for txt, pos, ref in segs:
++            if pos is not None:
++                segments.append({"pos": pos, "ref": ref,
++                                 "mi": len(out), "off": off,
++                                 "text": txt})
++            off += len(txt)
++        out.append({"role": role,
++                    "content": "".join(txt for txt, _, _ in segs)})
++    elif dropped:
++        out.append({"role": role, "content": ""})
++
++
++def _user_part_segs(c, i, strip):
++    """user content parts 数组 → 段列表 [(txt, pos, ref)]；被剥离的
++    carried 标记段 → dropped=True（保壳）。非 text part → ValueError
++    （纯 OpenAI 输入契约 v2）。
++    """
++    segs, dropped = [], False
++    for j, b in enumerate(c):
++        if not isinstance(b, dict) or b.get("type") != "text":
++            raise ValueError(
++                "unsupported content part in user message (text only)")
++        txt = b.get("text", "") + "\n"
++        if _mark_value(b) is not None:
++            pos = f"{i}.{j}"
++            if pos in strip:
++                dropped = True
++                continue
++            segs.append([txt, pos, pos])
++        else:
++            segs.append([txt, None, None])
++    return segs, dropped
++
++
++def _emit_user_message(m, i, strip, out, segments):
++    """user 消息（及非首条 system 等其他角色）物化：parts 数组 /
++    消息级标记（字符串简写）/ 纯字符串快路径。非法挂法/形态 →
++    ValueError（flow 转 400）。
++    """
++    mark = _mark_value(m)
++    c = m.get("content")
++    urole = m.get("role") or "user"
++    if isinstance(c, list):
++        # parts 数组：一律走段机器（契约 v1 同款——无论有无标记）
++        if mark is not None:
++            raise ValueError(
++                "message-level cache_control requires string "
++                "content (mark individual parts for list content)")
++        segs, dropped = _user_part_segs(c, i, strip)
++        _emit_user(out, segments, segs, dropped, urole)
++        return
++    if mark is not None:
++        # 消息级标记（字符串 content 简写）：整条消息为一个可删段
++        if not isinstance(c, str):
++            raise ValueError(
++                "message-level cache_control requires string "
++                "content (mark individual parts for list content)")
++        pos = str(i)
++        if pos in strip:
++            _emit_user(out, segments, [], True, urole)  # carried：剥离（保壳）
++        else:
++            _emit_user(out, segments, [[c + "\n", pos, pos]], False, urole)
++        return
++    if isinstance(c, str):
++        # 纯字符串快路径（契约 v1 逐字一致：无对齐，原文 + "\n"）
++        out.append({"role": urole, "content": c + "\n"})
++    # content 为 None/其他：消息不产出（契约 v1 同款）
++
++
++def _assign_occurrences(out, segments):
++    """occurrence 内部消歧：按全文实际出现序（文档序定位所需，
++    不进 wire format；与契约 v1 同口径）。"""
++    SEP = "\x00"
++    full = SEP.join(m.get("content") or "" for m in out)
++    base, acc = [], 0
++    for m in out:
++        base.append(acc)
++        acc += len(m.get("content") or "") + len(SEP)
++    for seg in segments:
++        own = base[seg["mi"]] + seg["off"]
++        cnt, p = 0, full.find(seg["text"])
++        while 0 <= p < own:
++            cnt += 1
++            p = full.find(seg["text"], p + 1)
++        seg["occurrence"] = cnt + 1
++
++
 +def materialize(messages, tools=None, strip_positions=None):
 +    """OpenAI 消息 → (序列化 messages, 标记段列表)。
 +
@@ -1312,76 +1680,14 @@ index 0000000..83f454d
 +       "text": 段文本（首尾空白对齐后）, "occurrence": 内部消歧序号}
 +    """
 +    strip = strip_positions or set()
-+    tools = list(tools or [])
 +    out = []
 +    segments = []
 +    msgs = list(messages or [])
 +
-+    # ---- system 消息 + tools preamble（qwen3_xml：preamble 在前、
-+    #      system 文本在后——与原生模板 tools 分支逐字节一致）----
-+    rest = msgs
-+    sys_txt = None
-+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
-+        c = msgs[0].get("content")
-+        sys_txt = c if isinstance(c, str) else \
-+            "\n".join(b.get("text", "") for b in c or []
-+                      if isinstance(b, dict))
-+        rest = msgs[1:]
-+    if tools:
-+        t = _tools_text(tools)
-+        sys_txt = (t + "\n\n" + sys_txt) if sys_txt else t
++    # ---- system 消息 + tools preamble ----
++    sys_txt, rest = _system_head(msgs, tools)
 +    if sys_txt is not None:
 +        out.append({"role": "system", "content": sys_txt})
-+
-+    def _emit_tool(i, t):
-+        """tool 消息 → 独立 role:"tool"（模板负责环境标签包装并
-+        合并连续 tool 消息——qwen3_xml 方言）。
-+
-+        段文本 = 内容 strip 后原样（模板对 tool content 亦做首尾
-+        trim），无 "\\n" 后缀——手术删 span 后剩空 wrapper 壳，与
-+        剥离渲染（content=""）逐字节对齐（保壳语义的 wrapper 版
-+        ——剥离≡手术红线）。"""
-+        txt = _serialize_content(t.get("content")).strip()
-+        pos = str(i)
-+        if _mark_value(t) is not None:
-+            if pos in strip:
-+                out.append({"role": "tool",
-+                            "tool_call_id": t.get("tool_call_id"),
-+                            "content": ""})
-+                return
-+            segments.append({"pos": pos,
-+                             "ref": t.get("tool_call_id") or pos,
-+                             "mi": len(out), "off": 0, "text": txt})
-+        out.append({"role": "tool",
-+                    "tool_call_id": t.get("tool_call_id"),
-+                    "content": txt})
-+
-+    def _emit_user(segs, dropped, role="user"):
-+        """段列表 → 消息：首尾空白对齐 + 段注册 + 输出（或空壳）。"""
-+        # 首尾空白对齐渲染（chat template strip 整条消息 content 首尾空白——
-+        # 与契约 v1 逐字一致，前缀对齐红线）
-+        while segs and not segs[0][0].strip():
-+            segs.pop(0)
-+        if segs:
-+            segs[0][0] = segs[0][0].lstrip()
-+        while segs and not segs[-1][0].strip():
-+            segs.pop()
-+        if segs:
-+            segs[-1][0] = segs[-1][0].rstrip()
-+        if segs:
-+            off = 0
-+            for txt, pos, ref in segs:
-+                if pos is not None:
-+                    segments.append({"pos": pos, "ref": ref,
-+                                     "mi": len(out), "off": off,
-+                                     "text": txt})
-+                off += len(txt)
-+            out.append({"role": role,
-+                        "content": "".join(txt for txt, _, _ in segs)})
-+        elif dropped:
-+            # 消息壳保留：手术只删段文本不删 <|im_start|>user…<|im_end|> 壳；
-+            # 跳过空消息会使序列分叉 → 命中崩到全重算（AMORTIZE 语义）
-+            out.append({"role": role, "content": ""})
 +
 +    for i, m in enumerate(rest, start=len(msgs) - len(rest)):
 +        # ↑ pos 键 = **原始消息列表**下标（与 scan_marks 同坐标系）——
@@ -1392,72 +1698,16 @@ index 0000000..83f454d
 +        if role == "tool":
 +            if not m.get("tool_call_id"):
 +                raise ValueError("role:tool message missing tool_call_id")
-+            _emit_tool(i, m)
++            _emit_tool(i, m, out, segments, strip)
 +            continue
 +        if role == "assistant":
 +            out.append({"role": "assistant",
 +                        "content": _serialize_assistant(m)})
 +            continue
 +        # ---- user / system（非首条）/ 其他角色 ----
-+        mark = _mark_value(m)
-+        c = m.get("content")
-+        urole = role or "user"
-+        if isinstance(c, list):
-+            # parts 数组：一律走段机器（契约 v1 同款——无论有无标记）
-+            if mark is not None:
-+                raise ValueError(
-+                    "message-level cache_control requires string "
-+                    "content (mark individual parts for list content)")
-+            segs, dropped = [], False
-+            for j, b in enumerate(c):
-+                if not isinstance(b, dict) or b.get("type") != "text":
-+                    raise ValueError(
-+                        "unsupported content part in user message "
-+                        "(text only)")
-+                txt = b.get("text", "") + "\n"
-+                if _mark_value(b) is not None:
-+                    pos = f"{i}.{j}"
-+                    if pos in strip:
-+                        dropped = True
-+                        continue
-+                    segs.append([txt, pos, pos])
-+                else:
-+                    segs.append([txt, None, None])
-+            _emit_user(segs, dropped, urole)
-+            continue
-+        if mark is not None:
-+            # 消息级标记（字符串 content 简写）：整条消息为一个可删段
-+            if not isinstance(c, str):
-+                raise ValueError(
-+                    "message-level cache_control requires string "
-+                    "content (mark individual parts for list content)")
-+            pos = str(i)
-+            if pos in strip:
-+                _emit_user([], True, urole)     # carried：剥离（保壳）
-+            else:
-+                _emit_user([[c + "\n", pos, pos]], False, urole)
-+            continue
-+        if isinstance(c, str):
-+            # 纯字符串快路径（契约 v1 逐字一致：无对齐，原文 + "\n"）
-+            out.append({"role": urole, "content": c + "\n"})
-+            continue
-+        # content 为 None/其他：消息不产出（契约 v1 同款）
++        _emit_user_message(m, i, strip, out, segments)
 +
-+    # ---- occurrence 内部消歧：按全文实际出现序（文档序定位所需，
-+    #      不进 wire format；与契约 v1 同口径）----
-+    SEP = "\x00"
-+    full = SEP.join(m.get("content") or "" for m in out)
-+    base, acc = [], 0
-+    for m in out:
-+        base.append(acc)
-+        acc += len(m.get("content") or "") + len(SEP)
-+    for seg in segments:
-+        own = base[seg["mi"]] + seg["off"]
-+        cnt, p = 0, full.find(seg["text"])
-+        while 0 <= p < own:
-+            cnt += 1
-+            p = full.find(seg["text"], p + 1)
-+        seg["occurrence"] = cnt + 1
++    _assign_occurrences(out, segments)
 +    return out, segments
 diff --git a/vllm/entrypoints/openai/cache_edit/state.py b/vllm/entrypoints/openai/cache_edit/state.py
 new file mode 100755
@@ -1539,10 +1789,10 @@ index 0000000..b9b872b
 +                    "deleted": sorted(v["deleted"])}
 +                for k, v in self._s.items()}
 diff --git a/vllm/entrypoints/openai/chat_completion/api_router.py b/vllm/entrypoints/openai/chat_completion/api_router.py
-index 59f9b47..6720e91 100644
+index 59f9b47..ae87d3d 100644
 --- a/vllm/entrypoints/openai/chat_completion/api_router.py
 +++ b/vllm/entrypoints/openai/chat_completion/api_router.py
-@@ -1,106 +1,134 @@
+@@ -1,106 +1,150 @@
 -# SPDX-License-Identifier: Apache-2.0
 -# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 -
@@ -1688,6 +1938,41 @@ index 59f9b47..6720e91 100644
 +    return request.app.state.openai_serving_chat_batch
 +
 +
++async def _cache_edit_response(handler, request, raw_request,
++                                metrics_header_format):
++    """Cache Edit 扩展字段分流（cache-edit-invasive）。
++
++    带扩展字段的请求走 cache_edit 托管流程（渲染/打标/内联删除/手术
++    回执），其余请求 100% 原生路径。返回值三态与 flow 契约对齐：
++      dict → JSONResponse（含扩展 usage 字段，wire format 与插件版一致）
++      StreamingResponse → 直通（SSE）
++      _err dict → 4xx JSONResponse
++    非托管请求返回 None（调用方走原生路径）。
++    """
++    from vllm.entrypoints.openai.cache_edit import flow as _cache_edit_flow
++
++    if not _cache_edit_flow.is_cache_edit_request(request):
++        return None
++    result = await _cache_edit_flow.handle_chat(handler, request,
++                                                raw_request)
++    if isinstance(result, dict):
++        if "status_code" in result:  # _err
++            return JSONResponse(content=result["error"],
++                                status_code=result["status_code"])
++        return JSONResponse(
++            content=result,
++            headers=metrics_header(metrics_header_format))
++    if isinstance(result, StreamingResponse):
++        return result
++    # ErrorResponse（引擎错误形态兜底）
++    if hasattr(result, "model_dump"):
++        return JSONResponse(content=result.model_dump(),
++                            status_code=getattr(
++                                getattr(result, "error", None),
++                                "code", 500))
++    return JSONResponse(content={"error": repr(result)}, status_code=500)
++
++
 +@router.post(
 +    "/v1/chat/completions",
 +    dependencies=[Depends(validate_json_request)],
@@ -1710,32 +1995,13 @@ index 59f9b47..6720e91 100644
 +        raise NotImplementedError("The model does not support Chat Completions API")
 +
 +    # ---- Cache Edit 扩展字段分流（cache-edit-invasive）----
-+    # 带扩展字段的请求走 cache_edit 流程（渲染/打标/内联删除/手术回执），
-+    # 其余请求 100% 原生路径。返回值三态与 flow 契约对齐：
-+    #   dict → JSONResponse（含扩展 usage 字段，wire format 与插件版一致）
-+    #   StreamingResponse → 直通（SSE）
-+    #   _err dict → 4xx JSONResponse
-+    from vllm.entrypoints.openai.cache_edit import flow as _cache_edit_flow
-+
-+    if _cache_edit_flow.is_cache_edit_request(request):
-+        result = await _cache_edit_flow.handle_chat(handler, request,
-+                                                    raw_request)
-+        if isinstance(result, dict):
-+            if "status_code" in result:  # _err
-+                return JSONResponse(content=result["error"],
-+                                    status_code=result["status_code"])
-+            return JSONResponse(
-+                content=result,
-+                headers=metrics_header(metrics_header_format))
-+        if isinstance(result, StreamingResponse):
-+            return result
-+        # ErrorResponse（引擎错误形态兜底）
-+        if hasattr(result, "model_dump"):
-+            return JSONResponse(content=result.model_dump(),
-+                                status_code=getattr(
-+                                    getattr(result, "error", None),
-+                                    "code", 500))
-+        return JSONResponse(content={"error": repr(result)}, status_code=500)
++    # 带扩展字段（session_id / cache_control 标记）的请求走托管流程，
++    # 其余请求 100% 原生路径（分流实现与三态返回值处理见
++    # _cache_edit_response）。
++    ce_response = await _cache_edit_response(
++        handler, request, raw_request, metrics_header_format)
++    if ce_response is not None:
++        return ce_response
 +
 +    generator = await handler.create_chat_completion(request, raw_request)
 +
@@ -1806,10 +2072,10 @@ index cce5115..5e58cd3 100644
          default=False,
 diff --git a/vllm/v1/core/kv_cache_editor.py b/vllm/v1/core/kv_cache_editor.py
 new file mode 100755
-index 0000000..c076db0
+index 0000000..77c6a35
 --- /dev/null
 +++ b/vllm/v1/core/kv_cache_editor.py
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,463 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""In-place prefix-cache surgery for hybrid models (cache edit).
 +
@@ -1885,6 +2151,32 @@ index 0000000..c076db0
 +    return out
 +
 +
++def _validate_spans(spans, orig_len):
++    """span 契约校验：非空、二元组、界 0<A<B<=orig_len、排序后互不重叠。
++
++    返回规范化（tuple 化 + 排序）的 span 列表。生产路径一律 ValueError
++    （assert 在 python -O 下会被剥离，禁止用于关键校验）；空 / 越界 /
++    重叠 span 原先会分别演变成 IndexError / AssertionError /
++    _compact_map 静默错账，这里统一前置拦截（重叠判定含相邻可触、
++    交叉不可：A < 前一 span 的 B 即拒绝）。
++    """
++    spans = list(spans)
++    if not spans:
++        raise ValueError("spans must be non-empty")
++    norm = []
++    for s in sorted(tuple(sp) for sp in spans):
++        if len(s) != 2:
++            raise ValueError(f"bad span {s!r}: expected (start, end)")
++        A, B = s
++        if not (0 < A < B <= orig_len):
++            raise ValueError(f"bad span {(A, B)}: expected "
++                             f"0 < start < end <= {orig_len}")
++        if norm and A < norm[-1][1]:
++            raise ValueError(f"overlapping spans {norm[-1]} and {(A, B)}")
++        norm.append((A, B))
++    return norm
++
++
 +def _make_hasher_shim(token_ids):
 +    """构造 request_block_hasher 可食的最小请求垫片（与真实 Request 字段对齐，
 +    block_hashes 置空 = 从头全量重算）。"""
@@ -1927,39 +2219,95 @@ index 0000000..c076db0
 +        return blk[0] if blk else None
 +
 +    # ---------------- 手术 ----------------
-+    def delete_spans(self, orig_ids, spans):
++    def delete_spans(self, orig_ids, spans, compact_ids=None, src_of=None,
++                     delta_of=None):
 +        """一次手术删除多个不重叠 span（[(A,B),...]）。
 +
 +        旋转按每行净平移 R(−Δ) 分解（前缀行 0 恒等），与逐段手术数学
 +        等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))）。
-+        返回回执（含 compact_ids + spans）。
++        compact_ids/src_of/delta_of：API 侧重 tokenize 后的对齐结果（修
++        边界 BPE 合并），缺省时退化为引擎内纯拼接（旧行为）。
++        返回回执（含 compact_ids + spans）；span 非空/界内/不重叠契约
++        由 _validate_spans 前置校验，违例 ValueError。
 +        """
-+        return self._do_surgery(orig_ids, [tuple(s) for s in spans])
++        return self._do_surgery(orig_ids, spans, compact_ids, src_of,
++                                delta_of)
 +
-+    def _do_surgery(self, orig_ids, spans):
++    def _surgery_ctx(self, orig_ids, spans, compact_ids, src_of, delta_of):
++        """手术前置：span 契约校验 + 压缩流 C' 与映射 + 链哈希 + 源块定位。
++        返回 (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C,
++        F_orig, F_C, src_block_ids, avail)；违例 ValueError/RuntimeError。"""
++        spans = _validate_spans(spans, len(orig_ids))
++        if src_of is None or delta_of is None:
++            src_of, delta_of = _compact_map(len(orig_ids), spans)
++        C = compact_ids if compact_ids is not None else \
++            _build_compact(orig_ids, spans)
++        if len(C) != len(src_of):
++            raise ValueError(
++                f"compact_ids/src_of misaligned: len(C)={len(C)} "
++                f"!= len(src_of)={len(src_of)}")
++        deleted_tokens = sum(B - A for A, B in spans)
++        h_orig, h_C = self.chain_hashes(orig_ids), self.chain_hashes(C)
++        F_orig, F_C = len(h_orig), len(h_C)
++        src_block_ids, avail = self._locate_src_blocks(h_orig, F_orig)
++        return (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C,
++                F_orig, F_C, src_block_ids, avail)
++
++    def _do_surgery(self, orig_ids, spans, compact_ids=None, src_of=None,
++                    delta_of=None):
 +        """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
 +
-+        orig_ids 须已完整入前缀缓存。
++        orig_ids 须已完整入前缀缓存；span 契约由 _validate_spans 前置
++        校验。分配全程置于 try/finally 内：两个规划器只向本函数持有的
++        累加器（copies/reg/new_blocks/mamba_specs）追加而不自持返回值，
++        任何一步异常已分配块均由 finally 统一释放（异常路径不泄漏）。
 +        """
-+        bs = self.bs
-+        spans = sorted(spans)
-+        for A, B in spans:
-+            assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
-+        src_of, delta_of = _compact_map(len(orig_ids), spans)
-+        C = _build_compact(orig_ids, spans)
-+        assert len(C) == len(src_of)
-+        deleted_tokens = sum(B - A for A, B in spans)
-+        h_orig = self.chain_hashes(orig_ids)
-+        h_C = self.chain_hashes(C)
-+        F_orig, F_C = len(h_orig), len(h_C)
++        (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C, F_orig,
++         F_C, src_block_ids, avail) = self._surgery_ctx(
++            orig_ids, spans, compact_ids, src_of, delta_of)
 +
-+        def _blk_cached(j):
-+            return self.bp.cached_block_hash_to_block.get_one_block(
-+                self._mkkey(h_C[j], self.fa_group_id)) is not None
++        copies, reg, new_blocks, injected_j = [], [], [], []
++        mamba_specs = []
++        try:
++            self._plan_fa_injection(h_C, F_C, spans, src_of, delta_of, avail,
++                                    copies, reg, new_blocks, injected_j)
++            self._plan_mamba_injection(h_C, h_orig, F_orig, F_C, injected_j,
++                                      copies, reg, new_blocks, mamba_specs)
 +
-+        # 源块定位（full-attn 组）：止于连续可用前缀。缺失的块（录制回复
-+        # 尾区未入缓存 / LRU 逐出）不硬性报错——手术注入深度自动受限
-+        # （行级检查按 avail 深度判定可溯源），mamba 源本就取最深可用。
++            # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
++            if not copies and not mamba_specs:
++                return self._receipt(orig_ids, C, spans, avail, F_C,
++                                     self._chain_depth(h_C, F_C),
++                                     0, 0, None, deleted_tokens,
++                                     already_cached=True)
++
++            # ---- worker 张量手术 → 哈希注册（释放统一走 finally）----
++            verify = self._run_worker_surgery(
++                src_block_ids, copies, mamba_specs, len(orig_ids) - len(C))
++            self._register_blocks(reg)
++        finally:
++            # 异常不泄漏：正常注册后释放为"已缓存可逐出"态，异常释放回
++            # 普通 free 态（already_cached 分支必空）。
++            self.bp.free_blocks(new_blocks)
++
++        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
++        return self._receipt(orig_ids, C, spans, avail, F_C,
++                             self._chain_depth(h_C, F_C),
++                             len(copies), len(mamba_specs), verify,
++                             deleted_tokens)
++
++    def _blk_cached(self, h_C, j):
++        """压缩链第 j 块是否已注册进 full-attn 组缓存。"""
++        return self.bp.cached_block_hash_to_block.get_one_block(
++            self._mkkey(h_C[j], self.fa_group_id)) is not None
++
++    def _locate_src_blocks(self, h_orig, F_orig):
++        """源块定位（full-attn 组）：止于连续可用前缀，返回 (块号表, avail)。
++
++        缺失的块（录制回复尾区未入缓存 / LRU 逐出）不硬性报错——手术
++        注入深度自动受限（行级检查按 avail 深度判定可溯源），mamba 源
++        本就取最深可用。整链全失才无物可做。
++        """
 +        src_block_ids = []
 +        avail = 0
 +        for k in range(F_orig):
@@ -1971,15 +2319,22 @@ index 0000000..c076db0
 +        if avail == 0:
 +            raise RuntimeError(
 +                "original chain fully evicted; nothing to operate on")
++        return src_block_ids, avail
 +
-+        # ---- C' 的注入块（full-attn）----
-+        # 已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复用：只注入
-+        # 缺失块，既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
-+        copies, reg, new_blocks = [], [], []
-+        injected_j = []
++    def _plan_fa_injection(self, h_C, F_C, spans, src_of, delta_of, avail,
++                           copies, reg, new_blocks, injected_j):
++        """C' 的注入块规划（full-attn）——只注入缺失的块。
++
++        已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复
++        用：既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
++        结果追加进调用方持有的累加器 copies/reg/new_blocks/injected_j
++        （不在本函数内 try/finally——异常时已分配块由 _do_surgery 的
++        finally 统一释放）。
++        """
++        bs = self.bs
 +        start_j = spans[0][0] // bs
 +        for j in range(start_j, F_C):
-+            if _blk_cached(j):
++            if self._blk_cached(h_C, j):
 +                continue  # 已缓存 → 复用（幂等重复删除），无需注入
 +            src_abs, dst_rows, deltas = [], [], []
 +            ok = True
@@ -2003,63 +2358,53 @@ index 0000000..c076db0
 +                        (j + 1) * bs))
 +            injected_j.append(j)
 +
-+        # ---- mamba 状态注入（残影：复用最深可用快照）----
-+        # hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一请求
-+        # 零命中。已缓存快照复用，这里只注入缺失的。
++    def _plan_mamba_injection(self, h_C, h_orig, F_orig, F_C, injected_j,
++                              fa_copies, reg, new_blocks, mamba_specs):
++        """mamba 状态注入规划（残影：复用最深可用快照）。
++
++        hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一
++        请求零命中。已缓存快照复用，这里只注入缺失的。结果追加进调用
++        方累加器 mamba_specs/reg/new_blocks（异常释放同 _plan_fa_injection）。
++        """
 +        if injected_j:
 +            j_deep = max(injected_j)      # C' 侧最深注入块
 +        elif F_C > 0:
-+            # 纯前缀兜底：C' 链最深整块
-+            j_deep = F_C - 1
++            j_deep = F_C - 1              # 纯前缀兜底：C' 链最深整块
 +        else:
 +            j_deep = None
-+        mamba_specs = []
-+        if j_deep is not None:
-+            for gid, layer_idxs in self.mamba_groups:
-+                mkey = self._mkkey(h_C[j_deep], gid)
-+                if self.bp.cached_block_hash_to_block.get_one_block(mkey) is not None:
-+                    continue  # 快照已缓存 → 复用
-+                src_blk = None
-+                # 深者优先：多次删除后当前链末块未必注册（上次手术的
-+                # 注入深度受限），取最深可用的状态快照（残影语义）
-+                for k in range(F_orig - 1, -1, -1):
-+                    src_blk = self.cached_block(h_orig[k], gid)
-+                    if src_blk is not None:
-+                        break
-+                if src_blk is None:
-+                    if copies:
-+                        raise RuntimeError(f"mamba state block missing (g{gid})")
-+                    continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
-+                dst = self.bp.get_new_blocks(1)[0]
-+                mamba_specs.append({"layer_indices": layer_idxs,
-+                                    "src_slot": src_blk.block_id,
-+                                    "dst_slot": dst.block_id})
-+                new_blocks.append(dst)
-+                reg.append((mkey, dst, (j_deep + 1) * bs))
++        if j_deep is None:
++            return
++        bs = self.bs
++        for gid, layer_idxs in self.mamba_groups:
++            mkey = self._mkkey(h_C[j_deep], gid)
++            hit = self.bp.cached_block_hash_to_block.get_one_block(mkey)
++            if hit is not None:
++                continue  # 快照已缓存 → 复用
++            src_blk = None
++            # 深者优先：多次删除后当前链末块未必注册（上次手术的
++            # 注入深度受限），取最深可用的状态快照（残影语义）
++            for k in range(F_orig - 1, -1, -1):
++                src_blk = self.cached_block(h_orig[k], gid)
++                if src_blk is not None:
++                    break
++            if src_blk is None:
++                if fa_copies:
++                    raise RuntimeError(f"mamba state block missing (g{gid})")
++                continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
++            dst = self.bp.get_new_blocks(1)[0]
++            mamba_specs.append({"layer_indices": layer_idxs,
++                                "src_slot": src_blk.block_id,
++                                "dst_slot": dst.block_id})
++            new_blocks.append(dst)
++            reg.append((mkey, dst, (j_deep + 1) * bs))
 +
-+        # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
-+        if not copies and not mamba_specs:
-+            self.bp.free_blocks(new_blocks)
-+            depth = self._chain_depth(h_C, F_C)
-+            return {
-+                "cache_deleted_input_tokens": deleted_tokens,
-+                "orig_len": len(orig_ids),
-+                "compact_len": len(C),
-+                "src_blocks_available": avail,
-+                "blocks_injected": 0,
-+                "mamba_groups_injected": 0,
-+                "verify": None,
-+                "compact_ids": C,
-+                "spans": spans,
-+                "already_cached": True,
-+                "compact_full_blocks": F_C,
-+                "cached_full_blocks": depth,
-+            }
++    def _run_worker_surgery(self, src_block_ids, copies, mamba_specs, delta):
++        """worker 张量手术（各 TP rank）+ 回执校验，返回 verify。
 +
-+        # ---- worker 张量手术（各 TP rank）----
-+        # 注意：物理块号 ≠ 链上第 k 块（分配顺序决定），必须传映射表
-+        spec = {"delta": len(orig_ids) - len(C),
-+                "block_size": bs,
++        注意：物理块号 ≠ 链上第 k 块（分配顺序决定），必须传映射表。
++        """
++        spec = {"delta": delta,
++                "block_size": self.bs,
 +                "src_blocks": src_block_ids,
 +                "full_attn": {"layer_indices": self.fa_layers,
 +                              "copies": copies},
@@ -2072,41 +2417,46 @@ index 0000000..c076db0
 +            if d.get("status") != "ok":
 +                raise RuntimeError(f"worker surgery failed: {r}")
 +            verify = d.get("verify", verify)
++        return verify
 +
-+        # ---- 哈希注册 + 释放为已缓存态 ----
-+        # reg 里都是分配前已确认缺失的块（UTILITY 在引擎主循环线程串行执行，
-+        # 无并发注册竞态），直接写入即可。set_block_hash 携带累计 num_tokens
-+        # （对齐 BlockPool.cache_full_blocks 的 num_hash_tokens 语义）。
++    def _register_blocks(self, reg):
++        """哈希注册（set_block_hash + map.insert）；释放由 _do_surgery 的
++        finally 统一负责（正常/异常路径均不泄漏）。
++
++        reg 里都是分配前已确认缺失的块（UTILITY 在引擎主循环线程串行
++        执行，无并发注册竞态），直接写入即可。set_block_hash 携带累计
++        num_tokens（对齐 BlockPool.cache_full_blocks 的 num_hash_tokens
++        语义）。
++        """
 +        for key, blk, nt in reg:
 +            blk.set_block_hash(key, nt)
 +            self.bp.cached_block_hash_to_block.insert(key, blk)
-+        self.bp.free_blocks(new_blocks)
 +
-+        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
-+        # 手术只能从源链完整块取行，压缩链末块若需源链部分块区域则放弃注入
-+        # （深度 < F_C）。
-+        depth = self._chain_depth(h_C, F_C)
-+
-+        return {
++    def _receipt(self, orig_ids, C, spans, avail, F_C, depth, n_blocks,
++                 n_mamba, verify, deleted_tokens, already_cached=False):
++        """手术回执（幂等全缓存路径与正常路径同构，仅数值不同）。"""
++        r = {
 +            "cache_deleted_input_tokens": deleted_tokens,
 +            "orig_len": len(orig_ids),
 +            "compact_len": len(C),
 +            "src_blocks_available": avail,
-+            "blocks_injected": len(copies),
-+            "mamba_groups_injected": len(mamba_specs),
++            "blocks_injected": n_blocks,
++            "mamba_groups_injected": n_mamba,
 +            "verify": verify,
 +            "compact_ids": C,
 +            "spans": spans,
-+            "compact_full_blocks": F_C,
-+            "cached_full_blocks": depth,
 +        }
++        if already_cached:
++            r["already_cached"] = True
++        r["compact_full_blocks"] = F_C
++        r["cached_full_blocks"] = depth
++        return r
 +
 +    def _chain_depth(self, h_C, F_C):
 +        """压缩链前缀实际已缓存的整块数（遇首个缺失即止）。"""
 +        depth = 0
 +        for j in range(F_C):
-+            if self.bp.cached_block_hash_to_block.get_one_block(
-+                    self._mkkey(h_C[j], self.fa_group_id)) is not None:
++            if self._blk_cached(h_C, j):
 +                depth += 1
 +            else:
 +                break
@@ -2158,7 +2508,10 @@ index 0000000..c076db0
 +            return out
 +        if op == "delete_spans":
 +            t0 = time.time()
-+            r = self.delete_spans(msg["ids"], msg["spans"])
++            r = self.delete_spans(msg["ids"], msg["spans"],
++                                  msg.get("compact_ids"),
++                                  msg.get("src_of"),
++                                  msg.get("delta_of"))
 +            r.pop("verify", None)
 +            r["status"] = "ok"
 +            r["surgery_ms"] = round((time.time() - t0) * 1000, 1)

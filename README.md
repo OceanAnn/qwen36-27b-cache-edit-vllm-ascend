@@ -124,6 +124,41 @@ invasive-cache-edit/
   `/v1/cache/*` 端点不挂载（404）、普通请求 100% 原生路径；
   `run_vllm_serve.sh` 内部部署默认置 1（可 `-e CACHE_EDIT_API=0` 覆盖）；
   负向验收 `deploy/test_gate_off.py`；契约文档 §0「开放范围与总开关」
+- [x] **Phase 11** 商用仓代码规范整改 ✓（2026-11-03，本地全绿 +
+  10007 远端验证）：
+  - 规约（R1 单函数 ≤50 行 / R2 圈复杂度 ≤20 / R3 禁 assert /
+      R5 分配块异常路径回收）静态门禁 `tools/lint_commercial.py`
+      （AST 行数/复杂度/assert 全量扫描，overlay/ 与 overlay-026/ 侵入
+      代码零违例基线入库）；
+  - **flow.py**（154 行 handle_chat CC=41 / 132 行 _stream_chat_response
+      / 109 行 gen CC=21 / 73 行 _recompact 全部拆分）：阶段化
+      _classify_freshness/_classify_and_catchup/_effective_prompt/
+      _generate_plain/_parse_tool_calls/_settle_after_gen/_record_chain/
+      _usage_body/_marks_body + 非流式 _plain_chat_response；流式
+      gen 提升为模块级 _stream_generator + 帧机构 _sse_frame/
+      _choice_frame/_parsed_delta_frames/_final_finish/_usage_frame +
+      归一化迭代器 _iter_stream_outputs（闭包陷阱语义保留：tp 循环
+      局部变量穿行）；_recompact → _compact_walk/_match_merged/
+      _remap_retok。SSE 帧字节序不变（json 键序保持）；
+  - **materialize.py**（162 行 CC=37）：嵌套 _emit_tool/_emit_user
+      提升为模块级（显式传参）+ _system_head/_user_part_segs/
+      _emit_user_message/_assign_occurrences；渲染逐字节不变
+      （render parity 13/13 + 语料 t1 31071/12952 chars 逐字节一致）；
+  - **kv_cache_editor.py**（R5）：规划器改为向调用方持有的累加器
+      （copies/reg/new_blocks/mamba_specs）追加，get_new_blocks 分配
+      全程置于 try/finally——原实现 FA 规划器在 try 外、mamba 规划器
+      部分分配在返回前异常会泄漏；另抽 _surgery_ctx 前置；
+  - **api_router.py**：侵入式分流块抽为 _cache_edit_response（上游
+      方法回归原生形态 ~35 行，侵入面收敛为 helper + 6 行挂点）；
+  - **overlay-026 同步**：共享新文件 8 个（cache_edit×6 +
+    kv_cache_editor + api_router）LF 归一双树一致（顺带带回 026 树
+    缺失的 flow 闭包陷阱修复与 state.clear()）；patch 重导出
+    （vllm 13 文件 -106/+2428；ascend 2 文件 +682）；
+  - **本地等价性验收**：单测 38/38 + 渲染对拍 13/13 + 新增
+    `deploy/test_flow_mock_local.py`（mock 引擎全链路 33/33：fresh/
+    carried/catchup 追平/流式帧序/tool parser 双路径/账本降级/
+    _recompact 新旧逐位对拍 6 例含 BPE 合并路径）；远端 10007 验证
+    见下方 2026-11-03 实测记录。
 - [ ] **Phase 5b** 上游 PR 拆分 + B4 交叉验证（旧机器 20002 拉 0.25 镜像冒烟）
 - [x] **Phase 6** 310P 交叉验证 ✓（2026-10-27，机器 `20003`）：
   - 环境：8×310P3 44GB，容器 `cache-edit-310p`，官方 `v0.26.0rc1-310p`
