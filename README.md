@@ -172,7 +172,17 @@ invasive-cache-edit/
     `deploy/diag_compact_vs_strip.py`（C' vs S3 ids 逐 token 对拍，
     实测红线成立）+ `deploy/test_s3_stress.py`（8/8）+ DEPLOY.md
     数据几何告警；
-- [ ] **Phase 5b** 上游 PR 拆分 + B4 交叉验证（旧机器 20002 拉 0.25 镜像冒烟）
+  - **远端 20002 B4 交叉验证 ✓（2026-11-04，910B4×8 32GB TP=4 卡
+    0-3，qwen3_xml + 131072）**：环境从零搭建（镜像 pull →
+    `deploy/03b_setup_b4_env.sh` 容器 + /vllm-workspace 中继复刻
+    （10007 tar 349MB 经本地两跳，editable 三件套同源，git 提交与
+    10007 逐位一致，零重编译）→ overlay 应用）后：**冷启动契约冒烟
+    47/47（含 S3 首轮命中）+ edit_blocks 5/5 + 并发 C1-C8 24/24**
+    ——B3/B4 双兼容红线（布局运行时推导）实测兑现；门禁负向 16/16
+    已在 10007 覆盖（API 进程层逻辑，与硬件无关）。20002 服务保持
+    运行（卡 0-3，同共享机纪律：只在 cache-edit-dev 容器内清理）；
+- [ ] **Phase 5b** 上游 PR 拆分（~~B4 交叉验证~~ ✓ 2026-11-04 见
+      Phase 11：20002 冷启动 47/47 + 5/5 + 24/24）
 - [x] **Phase 6** 310P 交叉验证 ✓（2026-10-27，机器 `20003`）：
   - 环境：8×310P3 44GB，容器 `cache-edit-310p`，官方 `v0.26.0rc1-310p`
     镜像，`/models/Qwen3.6-27B-W8A8`（W8A8），TP=4 卡 0-3
