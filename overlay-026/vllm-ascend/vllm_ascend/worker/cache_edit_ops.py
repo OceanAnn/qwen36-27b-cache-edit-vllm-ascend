@@ -95,7 +95,13 @@ def _iter_kv(mr):
                     if hasattr(sub, "shape"):
                         out.append((f"{name}[{j}]", sub))
             except TypeError:
-                pass
+                # 不可迭代且无 shape 的未知形态：不吞——probe 是诊断
+                # 通道，输出里少一项必须在日志可追溯（warning 留名与
+                # 类型；不炸，剩余层照常采集）
+                logger.warning(
+                    "cache_edit: unsupported kv_caches entry %r "
+                    "(type %s) skipped in shape collection",
+                    name, type(t).__name__)
     return out
 
 
@@ -173,6 +179,71 @@ def _fa_layout(worker, fa, bs):
     return page_rows, max(1, bs // page_rows), nz
 
 
+def _fa_layout_of(worker, layer_indices, bs):
+    """(page_rows, pages_per_block, nz)——布局判定唯一入口（非手术路径用）。
+
+    对账/抽样等路径禁止用形状启发自判 nz（如 dim()==4 and
+    shape[2]!=1——910 多 KV 头 H>1 时 shape[2]=H≠1 会被误判成 NZ，
+    走 NZ permute 读法直接错账甚至越界）；一切以手术路径的
+    _fa_layout 同源判定为准。
+    """
+    return _fa_layout(worker, {"layer_indices": layer_indices}, bs)
+
+
+def _preflight_fa(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
+                  diag, errs):
+    """full-attn 拷贝计划预检（页/行越界 + 块映射有效性；diag 留痕）。"""
+    li0 = fa["layer_indices"][0]
+    K0, V0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
+    diag["fa_layer0"] = {"layer": li0, "shape": list(K0.shape),
+                         "dtype": str(K0.dtype),
+                         "v_shape": list(V0.shape)}
+    if pages_per_block > 1 and K0.shape[0] % pages_per_block != 0:
+        errs.append(
+            f"layout mismatch suspected: K dim0={K0.shape[0]} not "
+            f"divisible by pages_per_block={pages_per_block}")
+    mx_s = mx_d = mx_sr = mx_dr = -1
+    bad = []
+    for c in fa["copies"]:
+        db = c["dst_block"] * pages_per_block
+        if db + pages_per_block > K0.shape[0]:
+            bad.append(("dst_block", c["dst_block"]))
+        for sp, dr in zip(c["src_abs"], c["dst_rows"]):
+            cb, off = divmod(int(sp), bs)
+            if cb >= len(src_blocks):
+                bad.append(("src_chain_blk", cb))
+                continue
+            spg = src_blocks[cb] * pages_per_block + off // page_rows
+            mx_s, mx_d = max(mx_s, spg), max(mx_d, db + dr // page_rows)
+            mx_sr, mx_dr = max(mx_sr, off % page_rows), \
+                max(mx_dr, dr % page_rows)
+    diag["fa_max_src_page"], diag["fa_max_dst_page"] = mx_s, mx_d
+    if mx_s >= K0.shape[0] or mx_d >= K0.shape[0]:
+        errs.append(f"full-attn page OOB: max_src={mx_s} max_dst={mx_d}"
+                    f" >= K dim0={K0.shape[0]}")
+    row_bound = K0.shape[2] if nz else K0.shape[1]   # token 轴
+    if max(mx_sr, mx_dr) >= row_bound:
+        errs.append(f"full-attn row OOB: max_row={max(mx_sr, mx_dr)}"
+                    f" >= row bound={row_bound} (K {list(K0.shape)})")
+    if bad:
+        errs.append(f"block mapping invalid: {bad[:8]}")
+
+
+def _preflight_mamba(mr, mb, diag, errs):
+    """mamba 槽位预检（src/dst 槽均须在张量槽数内）。"""
+    g0 = mb["groups"][0]
+    li0 = g0["layer_indices"][0]
+    conv0, ssm0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
+    diag["mamba_layer0"] = {"layer": li0, "conv_shape": list(conv0.shape),
+                            "ssm_shape": list(ssm0.shape)}
+    for g in mb["groups"]:
+        if max(g["src_slot"], g["dst_slot"]) >= conv0.shape[0]:
+            errs.append(f"mamba slot OOB: src={g['src_slot']} "
+                        f"dst={g['dst_slot']} >= slots="
+                        f"{conv0.shape[0]}")
+            break
+
+
 def _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block,
                nz=False):
     """CPU 侧索引/布局预检（防 vector core 崩溃）。
@@ -189,57 +260,204 @@ def _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block,
                       "pages_per_block": pages_per_block,
                       "block_size": bs, "n_src_blocks": len(src_blocks)}
     if fa and fa.get("copies"):
-        li0 = fa["layer_indices"][0]
-        K0, V0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
-        diag["fa_layer0"] = {"layer": li0, "shape": list(K0.shape),
-                             "dtype": str(K0.dtype),
-                             "v_shape": list(V0.shape)}
-        if pages_per_block > 1 and K0.shape[0] % pages_per_block != 0:
-            errs.append(
-                f"layout mismatch suspected: K dim0={K0.shape[0]} not "
-                f"divisible by pages_per_block={pages_per_block}")
-        mx_s = mx_d = mx_sr = mx_dr = -1
-        bad = []
-        for c in fa["copies"]:
-            db = c["dst_block"] * pages_per_block
-            if db + pages_per_block > K0.shape[0]:
-                bad.append(("dst_block", c["dst_block"]))
-            for sp, dr in zip(c["src_abs"], c["dst_rows"]):
-                cb, off = divmod(int(sp), bs)
-                if cb >= len(src_blocks):
-                    bad.append(("src_chain_blk", cb))
-                    continue
-                spg = src_blocks[cb] * pages_per_block + off // page_rows
-                mx_s, mx_d = max(mx_s, spg), max(mx_d, db + dr // page_rows)
-                mx_sr, mx_dr = max(mx_sr, off % page_rows), \
-                    max(mx_dr, dr % page_rows)
-        diag["fa_max_src_page"], diag["fa_max_dst_page"] = mx_s, mx_d
-        if mx_s >= K0.shape[0] or mx_d >= K0.shape[0]:
-            errs.append(f"full-attn page OOB: max_src={mx_s} max_dst={mx_d}"
-                        f" >= K dim0={K0.shape[0]}")
-        row_bound = K0.shape[2] if nz else K0.shape[1]   # token 轴
-        if max(mx_sr, mx_dr) >= row_bound:
-            errs.append(f"full-attn row OOB: max_row={max(mx_sr, mx_dr)}"
-                        f" >= row bound={row_bound} (K {list(K0.shape)})")
-        if bad:
-            errs.append(f"block mapping invalid: {bad[:8]}")
+        _preflight_fa(mr, fa, src_blocks, bs, page_rows, pages_per_block,
+                      nz, diag, errs)
     if mb and mb.get("groups"):
-        g0 = mb["groups"][0]
-        li0 = g0["layer_indices"][0]
-        conv0, ssm0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
-        diag["mamba_layer0"] = {"layer": li0, "conv_shape": list(conv0.shape),
-                                "ssm_shape": list(ssm0.shape)}
-        for g in mb["groups"]:
-            if max(g["src_slot"], g["dst_slot"]) >= conv0.shape[0]:
-                errs.append(f"mamba slot OOB: src={g['src_slot']} "
-                            f"dst={g['dst_slot']} >= slots="
-                            f"{conv0.shape[0]}")
-                break
+        _preflight_mamba(mr, mb, diag, errs)
     if errs:
         raise RuntimeError(
             "cache_edit_surgery PREFLIGHT FAILED (host-side layout/bounds "
             f"check): {errs} | diag={json.dumps(diag)}")
     return diag
+
+
+def _phys_page(src_abs_val, src_blocks, bs, pages_per_block, page_rows):
+    """绝对源 token 号 → (物理页, 行)。链块号经 src_blocks 映射。"""
+    chain_blk, off = divmod(int(src_abs_val), bs)
+    phys = src_blocks[chain_blk]
+    return (phys * pages_per_block + off // page_rows,
+            off % page_rows)
+
+
+def _fa_row_plan(fa, src_blocks, bs, page_rows, pages_per_block):
+    """合并本层全部 copies 的行计划，一次 gather→rotate→scatter。
+
+    新块彼此互不相交、源块只读，批量无读写冲突。
+    返回 (源页, 源行, 目标页, 目标行, 旋转量) 五个等长列表。
+    """
+    s_pages, s_rows, d_pages, d_rows, deltas = [], [], [], [], []
+    for c in fa["copies"]:
+        db = c["dst_block"] * pages_per_block
+        for sp, dr, dlt in zip(c["src_abs"], c["dst_rows"], c["deltas"]):
+            spg, srw = _phys_page(sp, src_blocks, bs, pages_per_block,
+                                  page_rows)
+            s_pages.append(spg)
+            s_rows.append(srw)
+            d_pages.append(db + dr // page_rows)
+            d_rows.append(dr % page_rows)
+            deltas.append(dlt)
+    return s_pages, s_rows, d_pages, d_rows, deltas
+
+
+def _gather_rows_nz(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
+    """310P NZ 路径 gather（K = [pages, dim/16, tokens, 16]）。
+
+    非相邻高级索引（K[p, :, t, :]）在 torch_npu 2.10（310P）上会触
+    发未注册流算子——aclrtAllocatorGetByStream 报 "stream is not
+    registered with any allocator"（EH0012，异步炸在后续 prefill 的
+    ReshapeCacheOperation）。改为展平单轴 index_select/index_copy_
+    （注册算子族，与 910 路径同族）：(p, a, t) → 平铺行
+    (p*a16 + a)*pr + t；token 的 dim 向量 = a16 行 × 16 元素，行主
+    序展开即自然 dim 序（(d//16)*16+d%16=d）。
+
+    返回 (K2 展平视图, k2d[m,dim] fp32, df 写回行号, s3, d2[m])；
+    V 通道同步整行拷贝。
+    """
+    a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
+    K2 = K.view(-1, s3)
+    V2 = V.view(-1, s3)
+    ar = torch.arange(a16, device=K.device)
+    sf = ((s_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
+          + s_row[sl].unsqueeze(1)).reshape(-1)
+    df = ((d_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
+          + d_row[sl].unsqueeze(1)).reshape(-1)
+    V2.index_copy_(0, df, V2.index_select(0, sf))
+    k2d = K2.index_select(0, sf).reshape(
+        -1, a16 * s3).to(torch.float32)      # [m, dim]
+    return K2, k2d, df, s3, dlt_t[sl].float()
+
+
+def _gather_rows_910(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
+    """910 家族 gather（含多 KV 头：TP=4 → H=1、TP=2 → H=2）。
+
+    行向量 = 头维拼接，[p, r] 切片取整行（H=1 时与旧 [p, r, 0] 索引
+    等价）；旋转角仅依赖 token 位置 → 各头同角，按 [m*H, dim] 展平
+    逐行旋转。返回 (k2d[m*H,dim] fp32, d2[m*H], m2, H)；V 同步拷贝。
+    """
+    H = int(K.shape[2])
+    V[d_page[sl], d_row[sl]] = V[s_page[sl], s_row[sl]]
+    k3 = K[s_page[sl], s_row[sl]]             # [m, H, dim]
+    m2 = k3.shape[0]
+    k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
+    d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
+          .reshape(-1).float())               # [m*H]
+    return k2d, d2, m2, H
+
+
+def _rotate_rows(k2d, d2, worker, device, rotary_dim):
+    """逐行旋转 R(−Δ)：delta=0 的前缀行角度为 0 → cos=1/sin=0，自然
+    恒等，无需 mask；多段合并的行各自带累计 Δ。"""
+    half = rotary_dim // 2
+    inv = _inv_freq(worker, device)  # [half]
+    ang = (-d2[:, None]) * inv[None, :]  # [m2, half]
+    c = torch.cos(ang)
+    s = torch.sin(ang)
+    x1, x2 = k2d[:, :half], k2d[:, half:rotary_dim]
+    x1n = x1 * c - x2 * s
+    x2n = x1 * s + x2 * c
+    return torch.cat([x1n, x2n, k2d[:, rotary_dim:]], dim=-1)
+
+
+def _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
+                worker, rotary_dim):
+    """full-attn 各层批量行手术（行计划合并 + 按 _SURGERY_BATCH 分批，
+    控制 NPU 临存峰值）。"""
+    if not fa:
+        return
+    for li in fa["layer_indices"]:
+        K, V = mr.kv_caches[li][0], mr.kv_caches[li][1]
+        s_pages, s_rows, d_pages, d_rows, deltas = _fa_row_plan(
+            fa, src_blocks, bs, page_rows, pages_per_block)
+        if not s_pages:
+            continue
+        s_page = torch.tensor(s_pages, device=K.device)
+        s_row = torch.tensor(s_rows, device=K.device)
+        d_page = torch.tensor(d_pages, device=K.device)
+        d_row = torch.tensor(d_rows, device=K.device)
+        dlt_t = torch.tensor(deltas, device=K.device)  # [n] int
+
+        n = len(s_pages)
+        chunk = _SURGERY_BATCH if _SURGERY_BATCH > 0 else n
+        for i in range(0, n, chunk):
+            sl = slice(i, i + chunk)
+            if nz:
+                K2, k2d, df, s3, d2 = _gather_rows_nz(
+                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
+            else:
+                k2d, d2, m2, H = _gather_rows_910(
+                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
+            if bool((dlt_t[sl] != 0).any()):
+                k2d = _rotate_rows(k2d, d2, worker, K.device, rotary_dim)
+            if nz:
+                K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
+            else:
+                K[d_page[sl], d_row[sl]] = \
+                    k2d.to(K.dtype).reshape(m2, H, -1)
+
+
+def _mamba_surgery(mr, mb):
+    """GDN 状态槽整槽拷贝（保留对被删段的记忆 = 残影语义）。"""
+    if not mb:
+        return
+    for g in mb["groups"]:
+        src, dst = g["src_slot"], g["dst_slot"]
+        for li in g["layer_indices"]:
+            conv, ssm = mr.kv_caches[li][0], mr.kv_caches[li][1]
+            conv[dst].copy_(conv[src])
+            ssm[dst].copy_(ssm[src])
+
+
+def _surgery_preflight(worker, spec, fa, bs, src_blocks):
+    """布局自适应（_fa_layout）+ 索引/布局预检（_preflight）：任何
+    gather/scatter 上 NPU 之前完成（CPU 侧纯形状校验，零 kernel）。
+
+    返回 (page_rows, pages_per_block, nz)。
+    """
+    if fa and fa.get("copies"):
+        page_rows, pages_per_block, nz = _fa_layout(worker, fa, bs)
+    else:
+        page_rows, pages_per_block, nz = 128, max(1, bs // 128), False
+    _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block, nz)
+    return page_rows, pages_per_block, nz
+
+
+def _verify_writeback(mr, fa, src_blocks, bs, page_rows, pages_per_block,
+                      nz):
+    """写回自检（第一层，前缀行应逐位等于源行）。"""
+    verify = {"checked": 0, "mismatch": 0}
+    if not (fa and fa["copies"]):
+        return verify
+    li0 = fa["layer_indices"][0]
+    K = mr.kv_caches[li0][0]
+    c = fa["copies"][0]
+    for sp, dr in zip(c["src_abs"], c["dst_rows"]):
+        s_pg, s_rw = _phys_page(sp, src_blocks, bs, pages_per_block,
+                                page_rows)
+        d_pg = c["dst_block"] * pages_per_block + dr // page_rows
+        d_rw = dr % page_rows
+        verify["checked"] += 1
+        if verify["checked"] <= 64:
+            if nz:
+                # 展平单轴读（同上：避开非相邻高级索引的未注册流算子）
+                a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
+                K2 = K.view(-1, s3)
+                offs = torch.arange(a16, device=K.device) * pr
+                fs = (torch.tensor([s_pg * a16 * pr + s_rw],
+                                   device=K.device).unsqueeze(1)
+                      + offs).reshape(-1)
+                fd = (torch.tensor([d_pg * a16 * pr + d_rw],
+                                   device=K.device).unsqueeze(1)
+                      + offs).reshape(-1)
+                diff = float((K2.index_select(0, fd)
+                              - K2.index_select(0, fs)).abs().max())
+            else:
+                diff = float((K[d_pg, d_rw] - K[s_pg, s_rw])
+                             .abs().max())
+            if diff > 0.01:
+                verify["mismatch"] += 1
+    if verify["checked"] == 0:
+        verify["note"] = "seam block has no prefix rows"
+    return verify
 
 
 def cache_edit_surgery(worker, spec_json: str):
@@ -265,154 +483,25 @@ def cache_edit_surgery(worker, spec_json: str):
     """
     spec = json.loads(spec_json)
     mr = worker.model_runner
-    theta, rotary_dim = _rope_cfg(worker)
+    _, rotary_dim = _rope_cfg(worker)
     delta = spec["delta"]
     bs = spec.get("block_size", 1536)
     src_blocks = spec["src_blocks"]  # 链块号 → 物理块号（分配顺序决定）
-
     fa = spec.get("full_attn")
-
-    # 布局自适应 + 索引/布局预检：任何 gather/scatter 上 NPU 之前完成
-    #（CPU 侧纯形状校验，零 kernel）
-    if fa and fa.get("copies"):
-        page_rows, pages_per_block, nz = _fa_layout(worker, fa, bs)
-    else:
-        page_rows, pages_per_block, nz = 128, max(1, bs // 128), False
-    _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block, nz)
-
-    def _phys_page(src_abs_val):
-        """绝对源 token 号 → (物理页, 行)。链块号经 src_blocks 映射。"""
-        chain_blk, off = divmod(int(src_abs_val), bs)
-        phys = src_blocks[chain_blk]
-        return (phys * pages_per_block + off // page_rows,
-                off % page_rows)
-
-    if fa:
-        for li in fa["layer_indices"]:
-            K, V = mr.kv_caches[li][0], mr.kv_caches[li][1]
-            # 批量化：合并本层全部 copies 的行计划，一次 gather→rotate→scatter
-            #（新块彼此互不相交、源块只读，批量无读写冲突）
-            s_pages, s_rows, d_pages, d_rows, deltas = [], [], [], [], []
-            for c in fa["copies"]:
-                db = c["dst_block"] * pages_per_block
-                for sp, dr, dlt in zip(c["src_abs"], c["dst_rows"],
-                                       c["deltas"]):
-                    spg, srw = _phys_page(sp)
-                    s_pages.append(spg)
-                    s_rows.append(srw)
-                    d_pages.append(db + dr // page_rows)
-                    d_rows.append(dr % page_rows)
-                    deltas.append(dlt)
-            if not s_pages:
-                continue
-            s_page = torch.tensor(s_pages, device=K.device)
-            s_row = torch.tensor(s_rows, device=K.device)
-            d_page = torch.tensor(d_pages, device=K.device)
-            d_row = torch.tensor(d_rows, device=K.device)
-            dlt_t = torch.tensor(deltas, device=K.device)  # [n] int
-
-            n = len(s_pages)
-            chunk = _SURGERY_BATCH if _SURGERY_BATCH > 0 else n
-            for i in range(0, n, chunk):
-                sl = slice(i, i + chunk)
-                if nz:
-                    # 310P NZ：K = [pages, dim/16, tokens, 16]。非相邻高级
-                    # 索引（K[p, :, t, :]）在 torch_npu 2.10（310P）上会触
-                    # 发未注册流算子——aclrtAllocatorGetByStream 报
-                    # "stream is not registered with any allocator"（EH0012，
-                    # 异步炸在后续 prefill 的 ReshapeCacheOperation）。
-                    # 改为展平单轴 index_select/index_copy_（注册算子族，
-                    # 与 910 路径同族）：(p, a, t) → 平铺行
-                    # (p*a16 + a)*pr + t；token 的 dim 向量 = a16 行 × 16
-                    # 元素，行主序展开即自然 dim 序（(d//16)*16+d%16=d）。
-                    a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
-                    K2 = K.view(-1, s3)
-                    V2 = V.view(-1, s3)
-                    ar = torch.arange(a16, device=K.device)
-                    sf = ((s_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
-                          + s_row[sl].unsqueeze(1)).reshape(-1)
-                    df = ((d_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
-                          + d_row[sl].unsqueeze(1)).reshape(-1)
-                    V2.index_copy_(0, df, V2.index_select(0, sf))
-                    k2d = K2.index_select(0, sf).reshape(
-                        -1, a16 * s3).to(torch.float32)      # [m, dim]
-                    m2 = k2d.shape[0]
-                    d2 = dlt_t[sl].float()
-                else:
-                    # 910 家族（含多 KV 头：TP=4 → H=1、TP=2 → H=2）：
-                    # 行向量 = 头维拼接，[p, r] 切片取整行（H=1 时与旧
-                    # [p, r, 0] 索引等价）；旋转角仅依赖 token 位置 →
-                    # 各头同角，按 [m*H, dim] 展平逐行旋转
-                    H = int(K.shape[2])
-                    V[d_page[sl], d_row[sl]] = V[s_page[sl], s_row[sl]]
-                    k3 = K[s_page[sl], s_row[sl]]             # [m, H, dim]
-                    m2 = k3.shape[0]
-                    k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
-                    d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
-                          .reshape(-1).float())               # [m*H]
-                d = dlt_t[sl]
-                if bool((d != 0).any()):
-                    # 逐行旋转：delta=0 的前缀行角度为 0 → cos=1/sin=0，
-                    # 自然恒等，无需 mask；多段合并的行各自带累计 Δ
-                    half = rotary_dim // 2
-                    inv = _inv_freq(worker, K.device)  # [half]
-                    ang = (-d2[:, None]) * inv[None, :]  # [m2, half]
-                    c = torch.cos(ang)
-                    s = torch.sin(ang)
-                    x1, x2 = k2d[:, :half], k2d[:, half:rotary_dim]
-                    x1n = x1 * c - x2 * s
-                    x2n = x1 * s + x2 * c
-                    k2d = torch.cat([x1n, x2n, k2d[:, rotary_dim:]], dim=-1)
-                if nz:
-                    K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
-                else:
-                    K[d_page[sl], d_row[sl]] = \
-                        k2d.to(K.dtype).reshape(m2, H, -1)
-
     mb = spec.get("mamba")
-    if mb:
-        for g in mb["groups"]:
-            src, dst = g["src_slot"], g["dst_slot"]
-            for li in g["layer_indices"]:
-                conv, ssm = mr.kv_caches[li][0], mr.kv_caches[li][1]
-                conv[dst].copy_(conv[src])
-                ssm[dst].copy_(ssm[src])
 
+    # 布局自适应 + 索引/布局预检（任何 gather/scatter 上 NPU 之前完成）
+    page_rows, pages_per_block, nz = _surgery_preflight(
+        worker, spec, fa, bs, src_blocks)
+
+    _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
+                worker, rotary_dim)
+    _mamba_surgery(mr, mb)
     torch.npu.synchronize()
 
     # ---- 写回自检（第一层，前缀行应逐位等于源行） ----
-    verify = {"checked": 0, "mismatch": 0}
-    if fa and fa["copies"]:
-        li0 = fa["layer_indices"][0]
-        K = mr.kv_caches[li0][0]
-        c = fa["copies"][0]
-        for sp, dr in zip(c["src_abs"], c["dst_rows"]):
-            s_pg, s_rw = _phys_page(sp)
-            d_pg = c["dst_block"] * pages_per_block + dr // page_rows
-            d_rw = dr % page_rows
-            verify["checked"] += 1
-            if verify["checked"] <= 64:
-                if nz:
-                    # 展平单轴读（同上：避开非相邻高级索引的未注册流算子）
-                    a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
-                    K2 = K.view(-1, s3)
-                    offs = torch.arange(a16, device=K.device) * pr
-                    fs = (torch.tensor([s_pg * a16 * pr + s_rw],
-                                       device=K.device).unsqueeze(1)
-                          + offs).reshape(-1)
-                    fd = (torch.tensor([d_pg * a16 * pr + d_rw],
-                                       device=K.device).unsqueeze(1)
-                          + offs).reshape(-1)
-                    diff = float((K2.index_select(0, fd)
-                                  - K2.index_select(0, fs)).abs().max())
-                else:
-                    diff = float((K[d_pg, d_rw] - K[s_pg, s_rw])
-                                 .abs().max())
-                if diff > 0.01:
-                    verify["mismatch"] += 1
-        if verify["checked"] == 0:
-            verify["note"] = "seam block has no prefix rows"
-
+    verify = _verify_writeback(mr, fa, src_blocks, bs, page_rows,
+                               pages_per_block, nz)
     return json.dumps({"status": "ok", "delta": delta,
                        "fa_copies": len(fa["copies"]) if fa else 0,
                        "mamba_groups": len(mb["groups"]) if mb else 0,
@@ -448,8 +537,40 @@ def cache_edit_snapshot(worker, spec_json: str):
 
 def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
     """每块的 kernel 子页数（布局自适应；fa_layer 须为 full-attn 层号）。"""
-    _, ppb, _ = _fa_layout(worker, {"layer_indices": [fa_layer]}, bs)
-    return ppb
+    return _fa_layout_of(worker, [fa_layer], bs)[1]
+
+
+def _compare_channel(cur, ref, seam, pfx, bs, page_rows, tol, dim_elems,
+                     acc):
+    """单通道（K 或 V）逐行对账，累计 acc[pfx+pre/suf] = [max, bad, elems]。"""
+    d = (cur - ref).abs()
+    for r in range(bs):
+        page, row = r // page_rows, r % page_rows
+        dr = d[page, row]        # 910: [1,dim]；NZ: [dim]
+        a = acc.setdefault(pfx + ("pre" if r < seam else "suf"),
+                           [0.0, 0, 0])
+        a[0] = max(a[0], float(dr.max()))
+        a[1] += int((dr > tol).sum())
+        a[2] += dim_elems
+
+
+def _compare_block(KV, snap, j, b, seam, bs, ppb, page_rows, tol, nz, acc):
+    """单逻辑块对账：K/V 双通道 × 前缀/后缀行的 (max, bad, elems) 累计。"""
+    for t in (0, 1):
+        cur = KV[t][b * ppb:(b + 1) * ppb].to(torch.float32)
+        ref = snap[j][t].to(torch.float32)
+        if nz:
+            # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
+            #（permute 后 reshape 行主序 = 自然 dim 序，与手术口径一致）
+            s1, s3 = cur.shape[1], cur.shape[3]
+            cur = cur.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
+            ref = ref.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
+            dim_elems = s1 * s3
+        else:
+            # 910：行向量 = 头维拼接 [H, dim]（H=1 时与旧值一致）
+            dim_elems = KV[t].shape[2] * KV[t].shape[-1]
+        _compare_channel(cur, ref, seam, "k" if t == 0 else "v",
+                         bs, page_rows, tol, dim_elems, acc)
 
 
 def cache_edit_compare(worker, spec_json: str):
@@ -465,10 +586,8 @@ def cache_edit_compare(worker, spec_json: str):
     seams = {int(k): v for k, v in spec.get("seams", {}).items()}
     tol = spec.get("tol", 0.5)
     bs = spec.get("block_size", 1536)
-    ppb = _pages_per_block(worker, spec["layer_indices"][0], bs)
-    page_rows = bs // ppb
-    K0 = mr.kv_caches[spec["layer_indices"][0]][0]
-    nz = K0.dim() == 4 and K0.shape[2] != 1
+    li0 = spec["layer_indices"][0]
+    page_rows, ppb, nz = _fa_layout_of(worker, [li0], bs)
     out, n_cmp = {}, 0
     for li in spec["layer_indices"]:
         KV = mr.kv_caches[li]
@@ -481,29 +600,8 @@ def cache_edit_compare(worker, spec_json: str):
             if j not in snap:
                 continue
             n_cmp += 1
-            seam = seams.get(j, 0)
-            for t in (0, 1):
-                cur = KV[t][b * ppb:(b + 1) * ppb].to(torch.float32)
-                ref = snap[j][t].to(torch.float32)
-                if nz:
-                    # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
-                    #（permute 后 reshape 行主序 = 自然 dim 序，与手术口径一致）
-                    s1, s3 = cur.shape[1], cur.shape[3]
-                    cur = cur.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
-                    ref = ref.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
-                    dim_elems = s1 * s3
-                else:
-                    dim_elems = KV[t].shape[-1]
-                d = (cur - ref).abs()
-                for r in range(bs):
-                    page, row = r // page_rows, r % page_rows
-                    dr = d[page, row]        # 910: [1,dim]；NZ: [dim]
-                    key = ("k" if t == 0 else "v") + \
-                        ("pre" if r < seam else "suf")
-                    a = acc.setdefault(key, [0.0, 0, 0])
-                    a[0] = max(a[0], float(dr.max()))
-                    a[1] += int((dr > tol).sum())
-                    a[2] += dim_elems
+            _compare_block(KV, snap, j, b, seams.get(j, 0),
+                           bs, ppb, page_rows, tol, nz, acc)
         out[li] = {k: {"max": round(v[0], 4),
                        "bad_frac": round(v[1] / v[2], 6) if v[2] else None}
                    for k, v in acc.items()}
@@ -528,9 +626,7 @@ def cache_edit_sample(worker, spec_json: str):
     KV = mr.kv_caches[li]
     snap = _SNAP.get(li, {})
     bs = spec.get("block_size", 1536)
-    ppb = _pages_per_block(worker, li, bs)
-    page_rows = bs // ppb
-    nz = KV[0].dim() == 4 and KV[0].shape[2] != 1
+    page_rows, ppb, nz = _fa_layout_of(worker, [li], bs)
 
     def _dims(t, page, row):
         """布局无关：读取该 (页, token) 的向量（910 与 NZ 同口径）。"""

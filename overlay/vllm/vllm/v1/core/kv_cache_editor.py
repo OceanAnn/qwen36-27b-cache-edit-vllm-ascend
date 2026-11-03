@@ -73,6 +73,32 @@ def _build_compact(orig_ids, spans):
     return out
 
 
+def _validate_spans(spans, orig_len):
+    """span 契约校验：非空、二元组、界 0<A<B<=orig_len、排序后互不重叠。
+
+    返回规范化（tuple 化 + 排序）的 span 列表。生产路径一律 ValueError
+    （assert 在 python -O 下会被剥离，禁止用于关键校验）；空 / 越界 /
+    重叠 span 原先会分别演变成 IndexError / AssertionError /
+    _compact_map 静默错账，这里统一前置拦截（重叠判定含相邻可触、
+    交叉不可：A < 前一 span 的 B 即拒绝）。
+    """
+    spans = list(spans)
+    if not spans:
+        raise ValueError("spans must be non-empty")
+    norm = []
+    for s in sorted(tuple(sp) for sp in spans):
+        if len(s) != 2:
+            raise ValueError(f"bad span {s!r}: expected (start, end)")
+        A, B = s
+        if not (0 < A < B <= orig_len):
+            raise ValueError(f"bad span {(A, B)}: expected "
+                             f"0 < start < end <= {orig_len}")
+        if norm and A < norm[-1][1]:
+            raise ValueError(f"overlapping spans {norm[-1]} and {(A, B)}")
+        norm.append((A, B))
+    return norm
+
+
 def _make_hasher_shim(token_ids):
     """构造 request_block_hasher 可食的最小请求垫片（与真实 Request 字段对齐，
     block_hashes 置空 = 从头全量重算）。"""
@@ -123,38 +149,75 @@ class KVCacheEditor:
         等价（R(−Δ₁)·R(−Δ₂) = R(−(ΣΔ))）。
         compact_ids/src_of/delta_of：API 侧重 tokenize 后的对齐结果（修
         边界 BPE 合并），缺省时退化为引擎内纯拼接（旧行为）。
-        返回回执（含 compact_ids + spans）。
+        返回回执（含 compact_ids + spans）；span 非空/界内/不重叠契约
+        由 _validate_spans 前置校验，违例 ValueError。
         """
-        return self._do_surgery(orig_ids, [tuple(s) for s in spans],
-                                compact_ids, src_of, delta_of)
+        return self._do_surgery(orig_ids, spans, compact_ids, src_of,
+                                delta_of)
 
     def _do_surgery(self, orig_ids, spans, compact_ids=None, src_of=None,
                     delta_of=None):
         """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
 
-        orig_ids 须已完整入前缀缓存。
+        orig_ids 须已完整入前缀缓存；span 契约由 _validate_spans 前置
+        校验，释放由 finally 兜底（异常路径不泄漏）。
         """
-        bs = self.bs
-        spans = sorted(spans)
-        for A, B in spans:
-            assert 0 < A < B <= len(orig_ids), f"bad span {(A, B)}"
+        spans = _validate_spans(spans, len(orig_ids))
         if src_of is None or delta_of is None:
             src_of, delta_of = _compact_map(len(orig_ids), spans)
         C = compact_ids if compact_ids is not None else \
             _build_compact(orig_ids, spans)
-        assert len(C) == len(src_of)
+        if len(C) != len(src_of):
+            raise ValueError(
+                f"compact_ids/src_of misaligned: len(C)={len(C)} "
+                f"!= len(src_of)={len(src_of)}")
         deleted_tokens = sum(B - A for A, B in spans)
-        h_orig = self.chain_hashes(orig_ids)
-        h_C = self.chain_hashes(C)
+        h_orig, h_C = self.chain_hashes(orig_ids), self.chain_hashes(C)
         F_orig, F_C = len(h_orig), len(h_C)
 
-        def _blk_cached(j):
-            return self.bp.cached_block_hash_to_block.get_one_block(
-                self._mkkey(h_C[j], self.fa_group_id)) is not None
+        src_block_ids, avail = self._locate_src_blocks(h_orig, F_orig)
+        copies, reg, new_blocks, injected_j = self._plan_fa_injection(
+            h_C, F_C, spans, src_of, delta_of, avail)
+        try:
+            m_specs, m_reg, m_new = self._plan_mamba_injection(
+                h_C, h_orig, F_orig, F_C, injected_j, copies)
+            reg += m_reg
+            new_blocks += m_new
 
-        # 源块定位（full-attn 组）：止于连续可用前缀。缺失的块（录制回复
-        # 尾区未入缓存 / LRU 逐出）不硬性报错——手术注入深度自动受限
-        # （行级检查按 avail 深度判定可溯源），mamba 源本就取最深可用。
+            # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
+            if not copies and not m_specs:
+                return self._receipt(orig_ids, C, spans, avail, F_C,
+                                     self._chain_depth(h_C, F_C),
+                                     0, 0, None, deleted_tokens,
+                                     already_cached=True)
+
+            # ---- worker 张量手术 → 哈希注册（释放统一走 finally）----
+            verify = self._run_worker_surgery(
+                src_block_ids, copies, m_specs, len(orig_ids) - len(C))
+            self._register_blocks(reg)
+        finally:
+            # 异常不泄漏：正常注册后释放为"已缓存可逐出"态，异常释放回普通
+            # free 态（already_cached 分支必空）。
+            self.bp.free_blocks(new_blocks)
+
+        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
+        return self._receipt(orig_ids, C, spans, avail, F_C,
+                             self._chain_depth(h_C, F_C),
+                             len(copies), len(m_specs), verify,
+                             deleted_tokens)
+
+    def _blk_cached(self, h_C, j):
+        """压缩链第 j 块是否已注册进 full-attn 组缓存。"""
+        return self.bp.cached_block_hash_to_block.get_one_block(
+            self._mkkey(h_C[j], self.fa_group_id)) is not None
+
+    def _locate_src_blocks(self, h_orig, F_orig):
+        """源块定位（full-attn 组）：止于连续可用前缀，返回 (块号表, avail)。
+
+        缺失的块（录制回复尾区未入缓存 / LRU 逐出）不硬性报错——手术
+        注入深度自动受限（行级检查按 avail 深度判定可溯源），mamba 源
+        本就取最深可用。整链全失才无物可做。
+        """
         src_block_ids = []
         avail = 0
         for k in range(F_orig):
@@ -166,15 +229,20 @@ class KVCacheEditor:
         if avail == 0:
             raise RuntimeError(
                 "original chain fully evicted; nothing to operate on")
+        return src_block_ids, avail
 
-        # ---- C' 的注入块（full-attn）----
-        # 已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复用：只注入
-        # 缺失块，既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
-        copies, reg, new_blocks = [], [], []
-        injected_j = []
+    def _plan_fa_injection(self, h_C, F_C, spans, src_of, delta_of, avail):
+        """C' 的注入块规划（full-attn）——只注入缺失的块。
+
+        已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复
+        用：既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
+        返回 (copies, reg, new_blocks, injected_j)。
+        """
+        bs = self.bs
+        copies, reg, new_blocks, injected_j = [], [], [], []
         start_j = spans[0][0] // bs
         for j in range(start_j, F_C):
-            if _blk_cached(j):
+            if self._blk_cached(h_C, j):
                 continue  # 已缓存 → 复用（幂等重复删除），无需注入
             src_abs, dst_rows, deltas = [], [], []
             ok = True
@@ -197,64 +265,57 @@ class KVCacheEditor:
             reg.append((self._mkkey(h_C[j], self.fa_group_id), blk,
                         (j + 1) * bs))
             injected_j.append(j)
+        return copies, reg, new_blocks, injected_j
 
-        # ---- mamba 状态注入（残影：复用最深可用快照）----
-        # hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一请求
-        # 零命中。已缓存快照复用，这里只注入缺失的。
+    def _plan_mamba_injection(self, h_C, h_orig, F_orig, F_C, injected_j,
+                              fa_copies):
+        """mamba 状态注入规划（残影：复用最深可用快照）。
+
+        hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一
+        请求零命中。已缓存快照复用，这里只注入缺失的。返回
+        (mamba_specs, reg, new_blocks)。
+        """
         if injected_j:
             j_deep = max(injected_j)      # C' 侧最深注入块
         elif F_C > 0:
-            # 纯前缀兜底：C' 链最深整块
-            j_deep = F_C - 1
+            j_deep = F_C - 1              # 纯前缀兜底：C' 链最深整块
         else:
             j_deep = None
-        mamba_specs = []
-        if j_deep is not None:
-            for gid, layer_idxs in self.mamba_groups:
-                mkey = self._mkkey(h_C[j_deep], gid)
-                if self.bp.cached_block_hash_to_block.get_one_block(mkey) is not None:
-                    continue  # 快照已缓存 → 复用
-                src_blk = None
-                # 深者优先：多次删除后当前链末块未必注册（上次手术的
-                # 注入深度受限），取最深可用的状态快照（残影语义）
-                for k in range(F_orig - 1, -1, -1):
-                    src_blk = self.cached_block(h_orig[k], gid)
-                    if src_blk is not None:
-                        break
-                if src_blk is None:
-                    if copies:
-                        raise RuntimeError(f"mamba state block missing (g{gid})")
-                    continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
-                dst = self.bp.get_new_blocks(1)[0]
-                mamba_specs.append({"layer_indices": layer_idxs,
-                                    "src_slot": src_blk.block_id,
-                                    "dst_slot": dst.block_id})
-                new_blocks.append(dst)
-                reg.append((mkey, dst, (j_deep + 1) * bs))
+        mamba_specs, reg, new_blocks = [], [], []
+        if j_deep is None:
+            return mamba_specs, reg, new_blocks
+        bs = self.bs
+        for gid, layer_idxs in self.mamba_groups:
+            mkey = self._mkkey(h_C[j_deep], gid)
+            hit = self.bp.cached_block_hash_to_block.get_one_block(mkey)
+            if hit is not None:
+                continue  # 快照已缓存 → 复用
+            src_blk = None
+            # 深者优先：多次删除后当前链末块未必注册（上次手术的
+            # 注入深度受限），取最深可用的状态快照（残影语义）
+            for k in range(F_orig - 1, -1, -1):
+                src_blk = self.cached_block(h_orig[k], gid)
+                if src_blk is not None:
+                    break
+            if src_blk is None:
+                if fa_copies:
+                    raise RuntimeError(f"mamba state block missing (g{gid})")
+                continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
+            dst = self.bp.get_new_blocks(1)[0]
+            mamba_specs.append({"layer_indices": layer_idxs,
+                                "src_slot": src_blk.block_id,
+                                "dst_slot": dst.block_id})
+            new_blocks.append(dst)
+            reg.append((mkey, dst, (j_deep + 1) * bs))
+        return mamba_specs, reg, new_blocks
 
-        # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
-        if not copies and not mamba_specs:
-            self.bp.free_blocks(new_blocks)
-            depth = self._chain_depth(h_C, F_C)
-            return {
-                "cache_deleted_input_tokens": deleted_tokens,
-                "orig_len": len(orig_ids),
-                "compact_len": len(C),
-                "src_blocks_available": avail,
-                "blocks_injected": 0,
-                "mamba_groups_injected": 0,
-                "verify": None,
-                "compact_ids": C,
-                "spans": spans,
-                "already_cached": True,
-                "compact_full_blocks": F_C,
-                "cached_full_blocks": depth,
-            }
+    def _run_worker_surgery(self, src_block_ids, copies, mamba_specs, delta):
+        """worker 张量手术（各 TP rank）+ 回执校验，返回 verify。
 
-        # ---- worker 张量手术（各 TP rank）----
-        # 注意：物理块号 ≠ 链上第 k 块（分配顺序决定），必须传映射表
-        spec = {"delta": len(orig_ids) - len(C),
-                "block_size": bs,
+        注意：物理块号 ≠ 链上第 k 块（分配顺序决定），必须传映射表。
+        """
+        spec = {"delta": delta,
+                "block_size": self.bs,
                 "src_blocks": src_block_ids,
                 "full_attn": {"layer_indices": self.fa_layers,
                               "copies": copies},
@@ -267,41 +328,46 @@ class KVCacheEditor:
             if d.get("status") != "ok":
                 raise RuntimeError(f"worker surgery failed: {r}")
             verify = d.get("verify", verify)
+        return verify
 
-        # ---- 哈希注册 + 释放为已缓存态 ----
-        # reg 里都是分配前已确认缺失的块（UTILITY 在引擎主循环线程串行执行，
-        # 无并发注册竞态），直接写入即可。set_block_hash 携带累计 num_tokens
-        # （对齐 BlockPool.cache_full_blocks 的 num_hash_tokens 语义）。
+    def _register_blocks(self, reg):
+        """哈希注册（set_block_hash + map.insert）；释放由 _do_surgery 的
+        finally 统一负责（正常/异常路径均不泄漏）。
+
+        reg 里都是分配前已确认缺失的块（UTILITY 在引擎主循环线程串行
+        执行，无并发注册竞态），直接写入即可。set_block_hash 携带累计
+        num_tokens（对齐 BlockPool.cache_full_blocks 的 num_hash_tokens
+        语义）。
+        """
         for key, blk, nt in reg:
             blk.set_block_hash(key, nt)
             self.bp.cached_block_hash_to_block.insert(key, blk)
-        self.bp.free_blocks(new_blocks)
 
-        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
-        # 手术只能从源链完整块取行，压缩链末块若需源链部分块区域则放弃注入
-        # （深度 < F_C）。
-        depth = self._chain_depth(h_C, F_C)
-
-        return {
+    def _receipt(self, orig_ids, C, spans, avail, F_C, depth, n_blocks,
+                 n_mamba, verify, deleted_tokens, already_cached=False):
+        """手术回执（幂等全缓存路径与正常路径同构，仅数值不同）。"""
+        r = {
             "cache_deleted_input_tokens": deleted_tokens,
             "orig_len": len(orig_ids),
             "compact_len": len(C),
             "src_blocks_available": avail,
-            "blocks_injected": len(copies),
-            "mamba_groups_injected": len(mamba_specs),
+            "blocks_injected": n_blocks,
+            "mamba_groups_injected": n_mamba,
             "verify": verify,
             "compact_ids": C,
             "spans": spans,
-            "compact_full_blocks": F_C,
-            "cached_full_blocks": depth,
         }
+        if already_cached:
+            r["already_cached"] = True
+        r["compact_full_blocks"] = F_C
+        r["cached_full_blocks"] = depth
+        return r
 
     def _chain_depth(self, h_C, F_C):
         """压缩链前缀实际已缓存的整块数（遇首个缺失即止）。"""
         depth = 0
         for j in range(F_C):
-            if self.bp.cached_block_hash_to_block.get_one_block(
-                    self._mkkey(h_C[j], self.fa_group_id)) is not None:
+            if self._blk_cached(h_C, j):
                 depth += 1
             else:
                 break
