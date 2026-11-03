@@ -151,7 +151,13 @@ NOTE = ("NOTE: the dataset refreshes daily at 02:00; VIP terminals are "
         "quarterly review checklist item. " * 60)            # ~0.8K tok
 EXTRA = ("analysis context follows below for the operations team. "
          + "historical baseline metric and configuration record entry with "
-         "indexed fields and per-site aggregates. " * 145)   # ~3K tok
+         "indexed fields and per-site aggregates. " * 155)   # ~3.2K tok
+# ⚠ EXTRA 规模与 S3「冷启动首轮命中」直接相关：保留段必须把 S2 链推过
+#   5 个完整块（≥7680 tok）——C' 块 0 的源行最深 ≈6880，须落在
+#   avail×1536 覆盖内，否则注入深度合法受限（手术不注块 0，S3 冷启动
+#   cached=0；暖引擎因上一轮 S3 自身 prefill 的同内容残留块而"假绿"——
+#   2026-11-03 冷启动对拍实测）。缩小 EXTRA 前先读
+#   deploy/diag_compact_vs_strip.py 与 README Phase 11 注记。
 SUMMARY = ("SUMMARY: terminal fleet online 9311/68722, dataset refreshes "
            "daily at 02:00, retention 90 days.")             # ~30 tok
 
