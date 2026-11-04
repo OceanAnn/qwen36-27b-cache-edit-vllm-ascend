@@ -20,6 +20,7 @@
 契约 v2 已移除 marker/skip_blocks 洞块补洞机器）。
 """
 
+import dataclasses
 import json
 import time
 import uuid
@@ -390,18 +391,26 @@ def _tool_calls_wire(calls):
     return out
 
 
+def _dm_dump(tc):
+    """pydantic 增量对象 → dict（exclude_unset/None）；非 pydantic 或
+    dump 失败 → None（调用方走 dict() 兜底——parse_delta 的增量对象
+    可能半构造，dump 失败不能炸流，但必须留痕）。"""
+    if not hasattr(tc, "model_dump"):
+        return None
+    try:
+        return tc.model_dump(exclude_unset=True, exclude_none=True)
+    except Exception as e:
+        _log(f"tool_call model_dump failed ({e!r}); dict() fallback")
+        return None
+
+
 def _dm_tool_calls_wire(tcs):
     """parse_delta 的 ChoiceDeltaToolCall 列表 → 可 JSON 化 dict 列表。"""
     out = []
     for tc in tcs or []:
-        if hasattr(tc, "model_dump"):
-            try:
-                out.append(tc.model_dump(exclude_unset=True,
-                                         exclude_none=True))
-                continue
-            except Exception:
-                pass
-        out.append(tc if isinstance(tc, dict) else dict(tc))
+        d = _dm_dump(tc)
+        out.append(d if d is not None
+                   else (tc if isinstance(tc, dict) else dict(tc)))
     return out
 
 
@@ -519,14 +528,39 @@ def _record_chain(sid, ids, fresh, strip_all, compact):
                      new_local)
 
 
-async def _settle_after_gen(eng, sid, ids, fresh_spans, segments, strip_all,
-                            fresh):
+@dataclasses.dataclass
+class _ChatCtx:
+    """handle_chat 的编排产物（生成/收尾阶段的公共请求上下文）。
+
+    阶段函数（_settle_after_gen / _plain_chat_response /
+    _stream_generator / _stream_chat_response）共用 14+ 个请求级量，
+    收敛为单对象传递（单函数形参 ≤10 规约）。字段在 handle_chat 完成
+    分类/追平/有效 prompt 后一次性装配，此后只读。
+    """
+    eng: object
+    serving_chat: object
+    request: object
+    rid: str
+    sid: str
+    model: str
+    ids: list
+    segments: list
+    fresh_spans: dict
+    sampling: object
+    strip_all: set
+    fresh: list
+    carried_local: list
+    catchup: list
+    tparser: object
+
+
+async def _settle_after_gen(ctx):
     """阶段 7：术后收尾——fresh 手术（先答后删的第二半）+ 注册。
     返回 (deleted 回执, edit_errors, compact_ids 或 None)。手术失败也
     完成注册（claim 语义）；账本写透由调用方在响应前完成。"""
     deleted, edit_errors, compact = await _execute_fresh(
-        eng, ids, fresh_spans, segments)
-    _record_chain(sid, ids, fresh, strip_all, compact)
+        ctx.eng, ctx.ids, ctx.fresh_spans, ctx.segments)
+    _record_chain(ctx.sid, ctx.ids, ctx.fresh, ctx.strip_all, compact)
     return deleted, edit_errors, compact
 
 
@@ -554,31 +588,29 @@ def _marks_body(fresh, carried_local, catchup):
             "caught_up": sorted(catchup)}
 
 
-async def _plain_chat_response(eng, rid, ids, fresh_spans, segments, sid,
-                               model, sampling, strip_all, fresh,
-                               carried_local, catchup, tparser, request,
-                               serving_chat):
+async def _plain_chat_response(ctx):
     """非流式路径（阶段 5-8）：生成 → tool 解析 → fresh 手术 → 注册/
     账本写透 → 回执。进入本函数时分类/追平/有效 prompt 已完成。"""
     out_text, cached, n_gen, gen_ids = await _generate_plain(
-        eng, rid, ids, sampling)
+        ctx.eng, ctx.rid, ctx.ids, ctx.sampling)
     tool_calls, content_out, finish = _parse_tool_calls(
-        tparser, out_text, gen_ids, request, serving_chat)
-    deleted, edit_errors, _compact = await _settle_after_gen(
-        eng, sid, ids, fresh_spans, segments, strip_all, fresh)
-    if fresh:
-        await _LEDGER.append(sid, set(fresh))   # 响应前写透（claim 语义）
+        ctx.tparser, out_text, gen_ids, ctx.request, ctx.serving_chat)
+    deleted, edit_errors, _compact = await _settle_after_gen(ctx)
+    if ctx.fresh:
+        await _LEDGER.append(ctx.sid, set(ctx.fresh))
     message = {"role": "assistant", "content": content_out}
     if tool_calls:
         message["tool_calls"] = tool_calls
     return {
-        "id": rid, "object": "chat.completion",
-        "created": int(time.time()), "model": model,
+        "id": ctx.rid, "object": "chat.completion",
+        "created": int(time.time()), "model": ctx.model,
         "choices": [{"index": 0, "finish_reason": finish,
                      "message": message}],
-        "usage": _usage_body(ids, n_gen, cached, deleted, edit_errors),
-        "cache_marks": _marks_body(fresh, carried_local, catchup),
+        "usage": _usage_body(ctx.ids, n_gen, cached, deleted, edit_errors),
+        "cache_marks": _marks_body(ctx.fresh, ctx.carried_local,
+                                   ctx.catchup),
     }
+
 
 
 def _gate_error():
@@ -639,15 +671,16 @@ async def handle_chat(serving_chat, request, raw_request=None):
     sampling = _sampling_params(request)
     # 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款机器/门控）
     tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
+    ctx = _ChatCtx(eng=eng, serving_chat=serving_chat, request=request,
+                   rid=rid, sid=sid, model=model, ids=ids,
+                   segments=segments, fresh_spans=fresh_spans,
+                   sampling=sampling, strip_all=strip_all,
+                   fresh=sorted(fresh), carried_local=carried_local,
+                   catchup=catchup, tparser=tparser)
     if request.stream:
-        return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
-                                     sid, model, sampling, strip_all,
-                                     sorted(fresh), carried_local, catchup,
-                                     tparser, request)
-    return await _plain_chat_response(eng, rid, ids, fresh_spans, segments,
-                                      sid, model, sampling, strip_all,
-                                      sorted(fresh), carried_local, catchup,
-                                      tparser, request, serving_chat)
+        return _stream_chat_response(ctx)
+    return await _plain_chat_response(ctx)
+
 
 
 # ---------------- 流式路径 ----------------
@@ -734,31 +767,29 @@ def _usage_frame(base, ids, n_gen, cached, deleted, edit_errors, fresh,
                                                   catchup)})
 
 
-async def _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
-                            sampling, strip_all, fresh, carried_local,
-                            catchup, tparser, request):
+async def _stream_generator(ctx):
     """SSE 生成器（原 _stream_chat_response 内嵌 gen 提升为模块级）。
 
     正常完成后：fresh 手术 → 注册 → 账本写透 → usage 尾帧 → [DONE]；
     提前断开：finally 兜底注册（ids, strip_all），下轮按 fresh 重来。
     """
-    base = {"id": rid, "object": "chat.completion.chunk",
-            "created": int(time.time()), "model": model}
+    base = {"id": ctx.rid, "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": ctx.model}
     cached, n_gen, finish = 0, 0, None
     registered = False
     # 首帧：role delta（OpenAI 惯例）
     yield _choice_frame(base, {"role": "assistant", "content": ""})
     try:
         # 闭包陷阱规避：tp 作循环局部变量（降级赋值致作用域误判）
-        tp = tparser
+        tp = ctx.tparser
         tools_seen = False
         async for delta, dtok, o, cached, n_gen in _iter_stream_outputs(
-                eng, rid, ids, sampling):
+                ctx.eng, ctx.rid, ctx.ids, ctx.sampling):
             if tp is not None:
                 # parse_delta 增量驱动：content 照常流出，工具调用文本
                 # 被抑制、以 delta.tool_calls 增量下发
                 frames, seen, tp = _parsed_delta_frames(
-                    tp, base, delta, dtok, o, request, ids)
+                    tp, base, delta, dtok, o, ctx.request, ctx.ids)
                 tools_seen = tools_seen or seen
                 for f in frames:
                     yield f
@@ -769,26 +800,25 @@ async def _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
                 break
         finish = _final_finish(finish, tools_seen)
         # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
-        deleted, edit_errors, _compact = await _settle_after_gen(
-            eng, sid, ids, fresh_spans, segments, strip_all, fresh)
+        deleted, edit_errors, _compact = await _settle_after_gen(ctx)
         registered = True
-        if fresh:
-            await _LEDGER.append(sid, set(fresh))
+        if ctx.fresh:
+            await _LEDGER.append(ctx.sid, set(ctx.fresh))
         yield _choice_frame(base, {}, finish)
-        yield _usage_frame(base, ids, n_gen, cached, deleted, edit_errors,
-                           fresh, carried_local, catchup)
+        yield _usage_frame(base, ctx.ids, n_gen, cached, deleted,
+                           edit_errors, ctx.fresh, ctx.carried_local,
+                           ctx.catchup)
         yield "data: [DONE]\n\n"
     except Exception as e:
-        _log(f"stream {rid} aborted: {e!r}")
+        _log(f"stream {ctx.rid} aborted: {e!r}")
         # 不发 [DONE]：客户端以流异常终止感知错误
     finally:
         if not registered:
-            _REGISTRY.record(sid, list(ids), set(strip_all))
+            _REGISTRY.record(ctx.sid, list(ctx.ids), set(ctx.strip_all))
 
 
-def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
-                          sampling, strip_all, fresh, carried_local, catchup,
-                          tparser=None, request=None):
+
+def _stream_chat_response(ctx):
     """流式 chat.completion.chunk（SSE）——先答后删 + 追平/回执契约。
 
     尾帧 cache_marks 与非流式对齐（fresh / carried_local / caught_up
@@ -799,11 +829,10 @@ def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
     """
     from starlette.responses import StreamingResponse
     return StreamingResponse(
-        _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
-                          sampling, strip_all, fresh, carried_local, catchup,
-                          tparser, request),
+        _stream_generator(ctx),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache"})
+
 
 
 def _read_cached(out):

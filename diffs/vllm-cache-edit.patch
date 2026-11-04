@@ -250,10 +250,10 @@ index 0000000..c3d9eb5
 +    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/cache_edit/flow.py b/vllm/entrypoints/openai/cache_edit/flow.py
 new file mode 100755
-index 0000000..3934889
+index 0000000..de0d94f
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/flow.py
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,845 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— chat 托管流程（契约 v2：purge-legacy-contract）。
 +
@@ -276,6 +276,7 @@ index 0000000..3934889
 +契约 v2 已移除 marker/skip_blocks 洞块补洞机器）。
 +"""
 +
++import dataclasses
 +import json
 +import time
 +import uuid
@@ -646,18 +647,26 @@ index 0000000..3934889
 +    return out
 +
 +
++def _dm_dump(tc):
++    """pydantic 增量对象 → dict（exclude_unset/None）；非 pydantic 或
++    dump 失败 → None（调用方走 dict() 兜底——parse_delta 的增量对象
++    可能半构造，dump 失败不能炸流，但必须留痕）。"""
++    if not hasattr(tc, "model_dump"):
++        return None
++    try:
++        return tc.model_dump(exclude_unset=True, exclude_none=True)
++    except Exception as e:
++        _log(f"tool_call model_dump failed ({e!r}); dict() fallback")
++        return None
++
++
 +def _dm_tool_calls_wire(tcs):
 +    """parse_delta 的 ChoiceDeltaToolCall 列表 → 可 JSON 化 dict 列表。"""
 +    out = []
 +    for tc in tcs or []:
-+        if hasattr(tc, "model_dump"):
-+            try:
-+                out.append(tc.model_dump(exclude_unset=True,
-+                                         exclude_none=True))
-+                continue
-+            except Exception:
-+                pass
-+        out.append(tc if isinstance(tc, dict) else dict(tc))
++        d = _dm_dump(tc)
++        out.append(d if d is not None
++                   else (tc if isinstance(tc, dict) else dict(tc)))
 +    return out
 +
 +
@@ -775,14 +784,39 @@ index 0000000..3934889
 +                     new_local)
 +
 +
-+async def _settle_after_gen(eng, sid, ids, fresh_spans, segments, strip_all,
-+                            fresh):
++@dataclasses.dataclass
++class _ChatCtx:
++    """handle_chat 的编排产物（生成/收尾阶段的公共请求上下文）。
++
++    阶段函数（_settle_after_gen / _plain_chat_response /
++    _stream_generator / _stream_chat_response）共用 14+ 个请求级量，
++    收敛为单对象传递（单函数形参 ≤10 规约）。字段在 handle_chat 完成
++    分类/追平/有效 prompt 后一次性装配，此后只读。
++    """
++    eng: object
++    serving_chat: object
++    request: object
++    rid: str
++    sid: str
++    model: str
++    ids: list
++    segments: list
++    fresh_spans: dict
++    sampling: object
++    strip_all: set
++    fresh: list
++    carried_local: list
++    catchup: list
++    tparser: object
++
++
++async def _settle_after_gen(ctx):
 +    """阶段 7：术后收尾——fresh 手术（先答后删的第二半）+ 注册。
 +    返回 (deleted 回执, edit_errors, compact_ids 或 None)。手术失败也
 +    完成注册（claim 语义）；账本写透由调用方在响应前完成。"""
 +    deleted, edit_errors, compact = await _execute_fresh(
-+        eng, ids, fresh_spans, segments)
-+    _record_chain(sid, ids, fresh, strip_all, compact)
++        ctx.eng, ctx.ids, ctx.fresh_spans, ctx.segments)
++    _record_chain(ctx.sid, ctx.ids, ctx.fresh, ctx.strip_all, compact)
 +    return deleted, edit_errors, compact
 +
 +
@@ -810,31 +844,29 @@ index 0000000..3934889
 +            "caught_up": sorted(catchup)}
 +
 +
-+async def _plain_chat_response(eng, rid, ids, fresh_spans, segments, sid,
-+                               model, sampling, strip_all, fresh,
-+                               carried_local, catchup, tparser, request,
-+                               serving_chat):
++async def _plain_chat_response(ctx):
 +    """非流式路径（阶段 5-8）：生成 → tool 解析 → fresh 手术 → 注册/
 +    账本写透 → 回执。进入本函数时分类/追平/有效 prompt 已完成。"""
 +    out_text, cached, n_gen, gen_ids = await _generate_plain(
-+        eng, rid, ids, sampling)
++        ctx.eng, ctx.rid, ctx.ids, ctx.sampling)
 +    tool_calls, content_out, finish = _parse_tool_calls(
-+        tparser, out_text, gen_ids, request, serving_chat)
-+    deleted, edit_errors, _compact = await _settle_after_gen(
-+        eng, sid, ids, fresh_spans, segments, strip_all, fresh)
-+    if fresh:
-+        await _LEDGER.append(sid, set(fresh))   # 响应前写透（claim 语义）
++        ctx.tparser, out_text, gen_ids, ctx.request, ctx.serving_chat)
++    deleted, edit_errors, _compact = await _settle_after_gen(ctx)
++    if ctx.fresh:
++        await _LEDGER.append(ctx.sid, set(ctx.fresh))
 +    message = {"role": "assistant", "content": content_out}
 +    if tool_calls:
 +        message["tool_calls"] = tool_calls
 +    return {
-+        "id": rid, "object": "chat.completion",
-+        "created": int(time.time()), "model": model,
++        "id": ctx.rid, "object": "chat.completion",
++        "created": int(time.time()), "model": ctx.model,
 +        "choices": [{"index": 0, "finish_reason": finish,
 +                     "message": message}],
-+        "usage": _usage_body(ids, n_gen, cached, deleted, edit_errors),
-+        "cache_marks": _marks_body(fresh, carried_local, catchup),
++        "usage": _usage_body(ctx.ids, n_gen, cached, deleted, edit_errors),
++        "cache_marks": _marks_body(ctx.fresh, ctx.carried_local,
++                                   ctx.catchup),
 +    }
++
 +
 +
 +def _gate_error():
@@ -895,15 +927,16 @@ index 0000000..3934889
 +    sampling = _sampling_params(request)
 +    # 输出侧 tool parser（qwen3_xml 等；与原生 chat serving 同款机器/门控）
 +    tparser = _tool_parser_ctx(serving_chat, request, tok, ctk)
++    ctx = _ChatCtx(eng=eng, serving_chat=serving_chat, request=request,
++                   rid=rid, sid=sid, model=model, ids=ids,
++                   segments=segments, fresh_spans=fresh_spans,
++                   sampling=sampling, strip_all=strip_all,
++                   fresh=sorted(fresh), carried_local=carried_local,
++                   catchup=catchup, tparser=tparser)
 +    if request.stream:
-+        return _stream_chat_response(eng, rid, ids, fresh_spans, segments,
-+                                     sid, model, sampling, strip_all,
-+                                     sorted(fresh), carried_local, catchup,
-+                                     tparser, request)
-+    return await _plain_chat_response(eng, rid, ids, fresh_spans, segments,
-+                                      sid, model, sampling, strip_all,
-+                                      sorted(fresh), carried_local, catchup,
-+                                      tparser, request, serving_chat)
++        return _stream_chat_response(ctx)
++    return await _plain_chat_response(ctx)
++
 +
 +
 +# ---------------- 流式路径 ----------------
@@ -990,31 +1023,29 @@ index 0000000..3934889
 +                                                  catchup)})
 +
 +
-+async def _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
-+                            sampling, strip_all, fresh, carried_local,
-+                            catchup, tparser, request):
++async def _stream_generator(ctx):
 +    """SSE 生成器（原 _stream_chat_response 内嵌 gen 提升为模块级）。
 +
 +    正常完成后：fresh 手术 → 注册 → 账本写透 → usage 尾帧 → [DONE]；
 +    提前断开：finally 兜底注册（ids, strip_all），下轮按 fresh 重来。
 +    """
-+    base = {"id": rid, "object": "chat.completion.chunk",
-+            "created": int(time.time()), "model": model}
++    base = {"id": ctx.rid, "object": "chat.completion.chunk",
++            "created": int(time.time()), "model": ctx.model}
 +    cached, n_gen, finish = 0, 0, None
 +    registered = False
 +    # 首帧：role delta（OpenAI 惯例）
 +    yield _choice_frame(base, {"role": "assistant", "content": ""})
 +    try:
 +        # 闭包陷阱规避：tp 作循环局部变量（降级赋值致作用域误判）
-+        tp = tparser
++        tp = ctx.tparser
 +        tools_seen = False
 +        async for delta, dtok, o, cached, n_gen in _iter_stream_outputs(
-+                eng, rid, ids, sampling):
++                ctx.eng, ctx.rid, ctx.ids, ctx.sampling):
 +            if tp is not None:
 +                # parse_delta 增量驱动：content 照常流出，工具调用文本
 +                # 被抑制、以 delta.tool_calls 增量下发
 +                frames, seen, tp = _parsed_delta_frames(
-+                    tp, base, delta, dtok, o, request, ids)
++                    tp, base, delta, dtok, o, ctx.request, ctx.ids)
 +                tools_seen = tools_seen or seen
 +                for f in frames:
 +                    yield f
@@ -1025,26 +1056,25 @@ index 0000000..3934889
 +                break
 +        finish = _final_finish(finish, tools_seen)
 +        # 先答后删：正常完成后执行 fresh 手术（回执进 usage 尾帧）
-+        deleted, edit_errors, _compact = await _settle_after_gen(
-+            eng, sid, ids, fresh_spans, segments, strip_all, fresh)
++        deleted, edit_errors, _compact = await _settle_after_gen(ctx)
 +        registered = True
-+        if fresh:
-+            await _LEDGER.append(sid, set(fresh))
++        if ctx.fresh:
++            await _LEDGER.append(ctx.sid, set(ctx.fresh))
 +        yield _choice_frame(base, {}, finish)
-+        yield _usage_frame(base, ids, n_gen, cached, deleted, edit_errors,
-+                           fresh, carried_local, catchup)
++        yield _usage_frame(base, ctx.ids, n_gen, cached, deleted,
++                           edit_errors, ctx.fresh, ctx.carried_local,
++                           ctx.catchup)
 +        yield "data: [DONE]\n\n"
 +    except Exception as e:
-+        _log(f"stream {rid} aborted: {e!r}")
++        _log(f"stream {ctx.rid} aborted: {e!r}")
 +        # 不发 [DONE]：客户端以流异常终止感知错误
 +    finally:
 +        if not registered:
-+            _REGISTRY.record(sid, list(ids), set(strip_all))
++            _REGISTRY.record(ctx.sid, list(ctx.ids), set(ctx.strip_all))
 +
 +
-+def _stream_chat_response(eng, rid, ids, fresh_spans, segments, sid, model,
-+                          sampling, strip_all, fresh, carried_local, catchup,
-+                          tparser=None, request=None):
++
++def _stream_chat_response(ctx):
 +    """流式 chat.completion.chunk（SSE）——先答后删 + 追平/回执契约。
 +
 +    尾帧 cache_marks 与非流式对齐（fresh / carried_local / caught_up
@@ -1055,11 +1085,10 @@ index 0000000..3934889
 +    """
 +    from starlette.responses import StreamingResponse
 +    return StreamingResponse(
-+        _stream_generator(eng, rid, ids, fresh_spans, segments, sid, model,
-+                          sampling, strip_all, fresh, carried_local, catchup,
-+                          tparser, request),
++        _stream_generator(ctx),
 +        media_type="text/event-stream",
 +        headers={"Cache-Control": "no-cache"})
++
 +
 +
 +def _read_cached(out):
@@ -2072,10 +2101,10 @@ index cce5115..5e58cd3 100644
          default=False,
 diff --git a/vllm/v1/core/kv_cache_editor.py b/vllm/v1/core/kv_cache_editor.py
 new file mode 100755
-index 0000000..77c6a35
+index 0000000..b6cf84b
 --- /dev/null
 +++ b/vllm/v1/core/kv_cache_editor.py
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,489 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""In-place prefix-cache surgery for hybrid models (cache edit).
 +
@@ -2109,9 +2138,34 @@ index 0000000..77c6a35
 +import json
 +import time
 +from types import SimpleNamespace
++from typing import NamedTuple
 +
 +from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 +from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
++
++
++class _ReceiptStats(NamedTuple):
++    """手术结果统计（_receipt 的回执原料；形参收敛为单对象传递）。"""
++    avail: int
++    F_C: int
++    depth: int
++    n_blocks: int
++    n_mamba: int
++    verify: object
++    deleted_tokens: int
++
++
++class _Plan:
++    """手术计划累加器：两个规划器只向本对象追加，分配/释放归属
++    _do_surgery 的 try/finally（异常路径不泄漏）；同时收敛规划器
++    形参（≤10 规约）。"""
++
++    def __init__(self):
++        self.copies = []       # full-attn 行拷贝计划（worker spec）
++        self.reg = []          # 哈希注册 (key, blk, num_tokens)
++        self.new_blocks = []   # 已分配块（finally 统一释放）
++        self.injected_j = []   # C' 侧已注入 full-attn 块号
++        self.mamba_specs = []  # mamba 槽整槽拷贝计划
 +
 +
 +def _compact_map(orig_len, spans):
@@ -2258,43 +2312,43 @@ index 0000000..77c6a35
 +        """核心手术：删除 spans 后的流 C'，行级计划 + mamba 残影 + 注册。
 +
 +        orig_ids 须已完整入前缀缓存；span 契约由 _validate_spans 前置
-+        校验。分配全程置于 try/finally 内：两个规划器只向本函数持有的
-+        累加器（copies/reg/new_blocks/mamba_specs）追加而不自持返回值，
-+        任何一步异常已分配块均由 finally 统一释放（异常路径不泄漏）。
++        校验。分配全程置于 try/finally 内：两个规划器只向共享 _Plan
++        累加器追加，任何一步异常已分配块均由 finally 统一释放。
 +        """
 +        (C, spans, src_of, delta_of, deleted_tokens, h_orig, h_C, F_orig,
 +         F_C, src_block_ids, avail) = self._surgery_ctx(
 +            orig_ids, spans, compact_ids, src_of, delta_of)
 +
-+        copies, reg, new_blocks, injected_j = [], [], [], []
-+        mamba_specs = []
++        plan = _Plan()
 +        try:
-+            self._plan_fa_injection(h_C, F_C, spans, src_of, delta_of, avail,
-+                                    copies, reg, new_blocks, injected_j)
-+            self._plan_mamba_injection(h_C, h_orig, F_orig, F_C, injected_j,
-+                                      copies, reg, new_blocks, mamba_specs)
++            self._plan_fa_injection(h_C, F_C, spans, src_of, delta_of,
++                                    avail, plan)
++            self._plan_mamba_injection(h_C, h_orig, F_orig, F_C, plan)
 +
 +            # ---- 全缓存 / 无缺失块：直接返回（幂等删除或压缩链已完整缓存）----
-+            if not copies and not mamba_specs:
-+                return self._receipt(orig_ids, C, spans, avail, F_C,
-+                                     self._chain_depth(h_C, F_C),
-+                                     0, 0, None, deleted_tokens,
-+                                     already_cached=True)
++            if not plan.copies and not plan.mamba_specs:
++                return self._receipt(
++                    orig_ids, C, spans,
++                    _ReceiptStats(avail, F_C, self._chain_depth(h_C, F_C),
++                                  0, 0, None, deleted_tokens),
++                    already_cached=True)
 +
 +            # ---- worker 张量手术 → 哈希注册（释放统一走 finally）----
 +            verify = self._run_worker_surgery(
-+                src_block_ids, copies, mamba_specs, len(orig_ids) - len(C))
-+            self._register_blocks(reg)
++                src_block_ids, plan.copies, plan.mamba_specs,
++                len(orig_ids) - len(C))
++            self._register_blocks(plan.reg)
 +        finally:
 +            # 异常不泄漏：正常注册后释放为"已缓存可逐出"态，异常释放回
 +            # 普通 free 态（already_cached 分支必空）。
-+            self.bp.free_blocks(new_blocks)
++            self.bp.free_blocks(plan.new_blocks)
 +
 +        # ---- 注入深度对账：压缩链前缀实际已缓存的整块数 ----
-+        return self._receipt(orig_ids, C, spans, avail, F_C,
-+                             self._chain_depth(h_C, F_C),
-+                             len(copies), len(mamba_specs), verify,
-+                             deleted_tokens)
++        return self._receipt(
++            orig_ids, C, spans,
++            _ReceiptStats(avail, F_C, self._chain_depth(h_C, F_C),
++                          len(plan.copies), len(plan.mamba_specs), verify,
++                          deleted_tokens))
 +
 +    def _blk_cached(self, h_C, j):
 +        """压缩链第 j 块是否已注册进 full-attn 组缓存。"""
@@ -2322,14 +2376,13 @@ index 0000000..77c6a35
 +        return src_block_ids, avail
 +
 +    def _plan_fa_injection(self, h_C, F_C, spans, src_of, delta_of, avail,
-+                           copies, reg, new_blocks, injected_j):
++                           plan):
 +        """C' 的注入块规划（full-attn）——只注入缺失的块。
 +
 +        已缓存块（重复删除 / 部分 LRU 逐出后残留的压缩链块）直接复
 +        用：既不与既有哈希冲突，也避免为已就绪内容重复分配物理块。
-+        结果追加进调用方持有的累加器 copies/reg/new_blocks/injected_j
-+        （不在本函数内 try/finally——异常时已分配块由 _do_surgery 的
-+        finally 统一释放）。
++        结果追加进共享 plan 累加器（不在本函数内 try/finally——异常
++        时已分配块由 _do_surgery 的 finally 统一释放）。
 +        """
 +        bs = self.bs
 +        start_j = spans[0][0] // bs
@@ -2349,25 +2402,24 @@ index 0000000..77c6a35
 +            if not ok:
 +                break
 +            blk = self.bp.get_new_blocks(1)[0]
-+            copies.append({"dst_block": blk.block_id,
-+                           "src_abs": src_abs,
-+                           "dst_rows": dst_rows,
-+                           "deltas": deltas})
-+            new_blocks.append(blk)
-+            reg.append((self._mkkey(h_C[j], self.fa_group_id), blk,
-+                        (j + 1) * bs))
-+            injected_j.append(j)
++            plan.copies.append({"dst_block": blk.block_id,
++                                "src_abs": src_abs,
++                                "dst_rows": dst_rows,
++                                "deltas": deltas})
++            plan.new_blocks.append(blk)
++            plan.reg.append((self._mkkey(h_C[j], self.fa_group_id), blk,
++                             (j + 1) * bs))
++            plan.injected_j.append(j)
 +
-+    def _plan_mamba_injection(self, h_C, h_orig, F_orig, F_C, injected_j,
-+                              fa_copies, reg, new_blocks, mamba_specs):
++    def _plan_mamba_injection(self, h_C, h_orig, F_orig, F_C, plan):
 +        """mamba 状态注入规划（残影：复用最深可用快照）。
 +
 +        hybrid 前缀命中被 mamba 门控：C' 链上若无任何 mamba 状态则下一
-+        请求零命中。已缓存快照复用，这里只注入缺失的。结果追加进调用
-+        方累加器 mamba_specs/reg/new_blocks（异常释放同 _plan_fa_injection）。
++        请求零命中。已缓存快照复用，这里只注入缺失的。结果追加进共享
++        plan 累加器（异常释放同 _plan_fa_injection）。
 +        """
-+        if injected_j:
-+            j_deep = max(injected_j)      # C' 侧最深注入块
++        if plan.injected_j:
++            j_deep = max(plan.injected_j)   # C' 侧最深注入块
 +        elif F_C > 0:
 +            j_deep = F_C - 1              # 纯前缀兜底：C' 链最深整块
 +        else:
@@ -2388,15 +2440,15 @@ index 0000000..77c6a35
 +                if src_blk is not None:
 +                    break
 +            if src_blk is None:
-+                if fa_copies:
++                if plan.copies:
 +                    raise RuntimeError(f"mamba state block missing (g{gid})")
 +                continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
 +            dst = self.bp.get_new_blocks(1)[0]
-+            mamba_specs.append({"layer_indices": layer_idxs,
-+                                "src_slot": src_blk.block_id,
-+                                "dst_slot": dst.block_id})
-+            new_blocks.append(dst)
-+            reg.append((mkey, dst, (j_deep + 1) * bs))
++            plan.mamba_specs.append({"layer_indices": layer_idxs,
++                                     "src_slot": src_blk.block_id,
++                                     "dst_slot": dst.block_id})
++            plan.new_blocks.append(dst)
++            plan.reg.append((mkey, dst, (j_deep + 1) * bs))
 +
 +    def _run_worker_surgery(self, src_block_ids, copies, mamba_specs, delta):
 +        """worker 张量手术（各 TP rank）+ 回执校验，返回 verify。
@@ -2432,24 +2484,27 @@ index 0000000..77c6a35
 +            blk.set_block_hash(key, nt)
 +            self.bp.cached_block_hash_to_block.insert(key, blk)
 +
-+    def _receipt(self, orig_ids, C, spans, avail, F_C, depth, n_blocks,
-+                 n_mamba, verify, deleted_tokens, already_cached=False):
-+        """手术回执（幂等全缓存路径与正常路径同构，仅数值不同）。"""
++    def _receipt(self, orig_ids, C, spans, st, already_cached=False):
++        """手术回执（幂等全缓存路径与正常路径同构，仅数值不同）。
++
++        st：_ReceiptStats（avail/F_C/depth/n_blocks/n_mamba/verify/
++        deleted_tokens）。
++        """
 +        r = {
-+            "cache_deleted_input_tokens": deleted_tokens,
++            "cache_deleted_input_tokens": st.deleted_tokens,
 +            "orig_len": len(orig_ids),
 +            "compact_len": len(C),
-+            "src_blocks_available": avail,
-+            "blocks_injected": n_blocks,
-+            "mamba_groups_injected": n_mamba,
-+            "verify": verify,
++            "src_blocks_available": st.avail,
++            "blocks_injected": st.n_blocks,
++            "mamba_groups_injected": st.n_mamba,
++            "verify": st.verify,
 +            "compact_ids": C,
 +            "spans": spans,
 +        }
 +        if already_cached:
 +            r["already_cached"] = True
-+        r["compact_full_blocks"] = F_C
-+        r["cached_full_blocks"] = depth
++        r["compact_full_blocks"] = st.F_C
++        r["cached_full_blocks"] = st.depth
 +        return r
 +
 +    def _chain_depth(self, h_C, F_C):

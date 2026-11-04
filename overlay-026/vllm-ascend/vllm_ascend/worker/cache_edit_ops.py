@@ -31,6 +31,7 @@ cache-edit 插件（api-optimize，vLLM 0.23 验证基线）并做了 0.25/混�
 import json
 import logging
 import os
+from typing import NamedTuple
 
 import torch
 
@@ -540,37 +541,46 @@ def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
     return _fa_layout_of(worker, [fa_layer], bs)[1]
 
 
-def _compare_channel(cur, ref, seam, pfx, bs, page_rows, tol, dim_elems,
-                     acc):
-    """单通道（K 或 V）逐行对账，累计 acc[pfx+pre/suf] = [max, bad, elems]。"""
+class _CmpCfg(NamedTuple):
+    """对账比较配置（块几何 + 容差；_compare_block/_compare_channel
+    传参收敛为单对象，形参 ≤10 规约）。"""
+    bs: int
+    ppb: int
+    page_rows: int
+    tol: float
+    nz: bool
+
+
+def _compare_channel(cur, ref, seam, tag, cfg, dim_elems, acc):
+    """单通道（K 或 V）逐行对账，累计 acc[tag+pre/suf] = [max, bad, elems]。"""
     d = (cur - ref).abs()
-    for r in range(bs):
-        page, row = r // page_rows, r % page_rows
+    for r in range(cfg.bs):
+        page, row = r // cfg.page_rows, r % cfg.page_rows
         dr = d[page, row]        # 910: [1,dim]；NZ: [dim]
-        a = acc.setdefault(pfx + ("pre" if r < seam else "suf"),
+        a = acc.setdefault(tag + ("pre" if r < seam else "suf"),
                            [0.0, 0, 0])
         a[0] = max(a[0], float(dr.max()))
-        a[1] += int((dr > tol).sum())
+        a[1] += int((dr > cfg.tol).sum())
         a[2] += dim_elems
 
 
-def _compare_block(KV, snap, j, b, seam, bs, ppb, page_rows, tol, nz, acc):
+def _compare_block(KV, snap, j, b, seam, cfg, acc):
     """单逻辑块对账：K/V 双通道 × 前缀/后缀行的 (max, bad, elems) 累计。"""
     for t in (0, 1):
-        cur = KV[t][b * ppb:(b + 1) * ppb].to(torch.float32)
+        cur = KV[t][b * cfg.ppb:(b + 1) * cfg.ppb].to(torch.float32)
         ref = snap[j][t].to(torch.float32)
-        if nz:
+        if cfg.nz:
             # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
             #（permute 后 reshape 行主序 = 自然 dim 序，与手术口径一致）
             s1, s3 = cur.shape[1], cur.shape[3]
-            cur = cur.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
-            ref = ref.permute(0, 2, 1, 3).reshape(ppb, -1, s1 * s3)
+            cur = cur.permute(0, 2, 1, 3).reshape(cfg.ppb, -1, s1 * s3)
+            ref = ref.permute(0, 2, 1, 3).reshape(cfg.ppb, -1, s1 * s3)
             dim_elems = s1 * s3
         else:
             # 910：行向量 = 头维拼接 [H, dim]（H=1 时与旧值一致）
             dim_elems = KV[t].shape[2] * KV[t].shape[-1]
         _compare_channel(cur, ref, seam, "k" if t == 0 else "v",
-                         bs, page_rows, tol, dim_elems, acc)
+                         cfg, dim_elems, acc)
 
 
 def cache_edit_compare(worker, spec_json: str):
@@ -588,6 +598,7 @@ def cache_edit_compare(worker, spec_json: str):
     bs = spec.get("block_size", 1536)
     li0 = spec["layer_indices"][0]
     page_rows, ppb, nz = _fa_layout_of(worker, [li0], bs)
+    cfg = _CmpCfg(bs=bs, ppb=ppb, page_rows=page_rows, tol=tol, nz=nz)
     out, n_cmp = {}, 0
     for li in spec["layer_indices"]:
         KV = mr.kv_caches[li]
@@ -600,8 +611,7 @@ def cache_edit_compare(worker, spec_json: str):
             if j not in snap:
                 continue
             n_cmp += 1
-            _compare_block(KV, snap, j, b, seams.get(j, 0),
-                           bs, ppb, page_rows, tol, nz, acc)
+            _compare_block(KV, snap, j, b, seams.get(j, 0), cfg, acc)
         out[li] = {k: {"max": round(v[0], 4),
                        "bad_frac": round(v[1] / v[2], 6) if v[2] else None}
                    for k, v in acc.items()}
