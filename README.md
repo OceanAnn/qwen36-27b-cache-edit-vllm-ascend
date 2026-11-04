@@ -158,6 +158,21 @@ invasive-cache-edit/
     `deploy/test_flow_mock_local.py`（mock 引擎全链路 33/33：fresh/
     carried/catchup 追平/流式帧序/tool parser 双路径/账本降级/
     _recompact 新旧逐位对拍 6 例含 BPE 合并路径）；
+  - **规约二轮 ✓（2026-11-04，用户门禁复查）**：报告中的
+    materialize(86/CC33)/_recompact(54)/handle_chat(126/CC34)/
+    stream(CC23/100行) 为**整改前快照数字**（当前 44 行/CC7、17 行、
+    50 行/CC12、14 行）；**实修真问题 6 处**——_dm_tool_calls_wire
+    except:pass（拆 _dm_dump，失败显式降级+留痕）、
+    _plain_chat_response/_stream_generator/_stream_chat_response
+    14-15 形参（_ChatCtx dataclass → 1 参）、kv_cache_editor
+    _plan_fa_injection(11)/_receipt(12)（_Plan 累加器 + _ReceiptStats
+    NamedTuple——异常释放语义不变）、cache_edit_ops._compare_block(11)
+    （_CmpCfg NamedTuple）；**门禁升级 R4 形参≤10 + R6 except-pass
+    禁用**（tools/lint_commercial.py 五规则全量扫描，当前零违例：
+    最大行长 50、最大 CC 13、最大形参 9）；async_llm.py 行尾归一
+    （tar 事故残留 CRLF，内容逐位一致）；patch 重导出 -106/+2483；
+    本地 38+13+33 全绿后**双机复验全绿**（10007 TP=2 与 20002 B4
+    TP=4：冒烟 47/47 + edit_blocks 5/5 + 并发 24/24 各 76/76）。
   - **远端 10007 验证 ✓（2026-11-04，910B3 TP=2 卡 1-2——卡 0 被外部
     atk 进程占 37GB、卡 4-7 他人占用，标准 TP=4 不可用）**：
     qwen3_xml + 131072；**冷启动契约冒烟 47/47**（含 S3 首轮命中）+
