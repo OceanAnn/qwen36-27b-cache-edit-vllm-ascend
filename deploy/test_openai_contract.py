@@ -185,11 +185,14 @@ check("S0 200 + choices", st == 200 and r.get("choices"),
       f"status={st} body={str(r)[:200]}")
 
 print("== S0b 运维端点探活（inspect：200 + 会话视图 + block_size）==")
+# block_size 与 health 端点动态对账（硬件无关：910=1536 / 310P=896）
+_st_h, _r_h = http("GET", "/v1/cache/edit/health")
+_bs_ref = _r_h.get("block_size") if isinstance(_r_h, dict) else None
 st, r = http("GET", "/v1/cache/inspect")
 check("S0b inspect 200 + sessions 视图", st == 200
       and isinstance(r.get("sessions"), dict)
-      and r.get("block_size") == 1536,
-      f"status={st} body={str(r)[:200]}")
+      and isinstance(_bs_ref, int) and r.get("block_size") == _bs_ref,
+      f"status={st} health_block_size={_bs_ref} body={str(r)[:200]}")
 
 print("== S1 在位标记托管（无删除轮：注册链 + 回执口径）==")
 sid = "smoke-mi-01-" + NONCE

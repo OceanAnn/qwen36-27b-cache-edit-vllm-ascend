@@ -3,6 +3,13 @@
 > 2026-10-27 · 机器 `121.37.53.41:20003`（容器 `cache-edit-310p`，TP=4 卡 0-3）
 > 模型 `/models/Qwen3.6-27B-W8A8`（同 qwen3_5 混合 Mamba 架构；W8A8 权重
 > INT8 / KV 不量化）。结论：**契约冒烟 27/27 + 门禁负向 14/14 全过**。
+>
+> **2026-11-13 复验**（Phase 11 最新代码 `c96d2e7`，同机同容器同模型）：
+> **契约冒烟 47/47 + edit_blocks 5/5 + 并发 C1-C8 24/24 + 门禁负向 16/16
+> = 92/92 全绿**——B3/B4/310P 三兼容红线的 310P 侧在最新代码上复验兑现，
+> 数字与 10007/20002 双机复验（各 76/76）+ 10007 门禁负向（16/16）同口径。
+> 修复一处测试适配缺失：S0b 断言硬编码 block_size==1536（910）→ 与
+> health 端点动态对账（310P=896 亦过）；见 §六。
 
 ## 一、启动配方（与 910B3 的差异全在 flags，代码零分叉）
 
@@ -49,6 +56,20 @@ NZ 语义推导：页矩阵 `[tokens=64, dim=256]` 的 NZ 形态 `[dim/16, token
 
 ## 四、验证结果（310P，eager + W8A8）
 
+### 4b. 2026-11-13 复验（Phase 11 代码 c96d2e7，冷启动）
+
+| 套件 | 结果 |
+|---|---|
+| 契约冒烟 S0-S10（含 S3 **冷启动首轮命中** + S2b 删除量对账 4439 + S7 流式） | **47/47 PASS** |
+| edit_blocks 块级物理判定（B1-B5：链 7026→2592 tok、完整块 7→2、稳态不复活） | **5/5 PASS** |
+| 并发 C1-C8（233.8s：长流式交织删/16 路压测/并发流式混合/半复位语义） | **24/24 PASS** |
+| 门禁负向 `--stream`（404×7 + 400×3 + 旧字段 200 原生×4 + 普通×1 + models×1） | **16/16 PASS** |
+| 健康探针 | block_size=896、FA NZ `[13300,16,64,16]`=950 块×14、GDN FP16、rope theta=1e7/rotary_dim=64 全对 |
+
+首轮 46/47 唯一 FAIL 为 S0b 断言硬编码（§六），功能零缺陷。
+
+### 4a. 2026-10-27 首轮（Phase 6 代码）
+
 | 套件 | 结果 |
 |---|---|
 | 契约冒烟（S1-S7：OpenAI 注册/先答后删/嵌套回执/404/409/消息级 text_id/流式/幂等） | **27/27 PASS** |
@@ -68,3 +89,25 @@ NZ 语义推导：页矩阵 `[tokens=64, dim=256]` 的 NZ 形态 `[dim/16, token
   （依赖 API `FullAttentionSpec`/`MambaSpec`/`make_block_hash_with_group_id`
   均在 0.26 在位）；**cache_edit_ops.py 两版逐字节一致**（B3/B4/310P 三兼容）
 - `apply_overlay.sh` 以 `OVERLAY_DIR` 选择基线（默认 overlay/）
+
+## 六、2026-11-13 复验修复与运维经验
+
+1. **S0b 断言硬编码修复**（`deploy/test_openai_contract.py`）：
+   `block_size == 1536`（910 值）→ 与 `/v1/cache/edit/health` 端点动态对账
+   （`inspect.block_size == health.block_size`）——硬件无关，910 侧语义不变。
+   310P 实测 896；`sessions` 视图本就正常（首轮 FAIL 仅因硬编码）。
+2. **服务重启的显存陷阱**（310P 特有，910 未复现）：
+   `run_vllm_serve.sh` 的 pkill 清理后，TP worker 卡在 NPU 驱动调用中
+   **延迟 2-10 分钟才死透**（进程名 `VLLM::Worker_TP`，HBM 保持 ~28.5GB）；
+   期间脚本 180 秒 NPU 等待超时会"starting anyway"→ 新 worker
+   `init_device` 的 free-memory 检查失败（`Free memory 33.63/43.24 GiB <
+   36.75 GiB`，`worker_310p.py:148`）。**规避**：pkill 后先等
+   `npu-smi` device 行 HBM 回 ~1.5GB 基线再启动（≥5 分钟一刀切亦稳）。
+   注：310P 双芯卡的 `Memory-Usage`（NPU 行，13996/13996）与 device HBM
+   是两个池，只看 device 行；探测工具 `deploy/probe_dev_mem.py`
+   （单 device init 不影响其他 device 的 free——排除跨芯注册假设）、
+   监控 `deploy/hbm_monitor.sh`。
+3. **310P 上 `pgrep -f VLLM::` 会被 zombie 干扰**（容器内陈年 defunct
+   进程名含 VLLM::，存活检查需 `ps aux | grep -v defunct` 过滤）。
+4. `test_gate_off.py` 需 `--stream` 才有第 16 项（chat(stream)+session_id
+   → 400）；不带参数为 15 项。
