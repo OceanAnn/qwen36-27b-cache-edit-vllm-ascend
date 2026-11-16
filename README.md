@@ -26,6 +26,10 @@ invasive-cache-edit/
 ├── overlay/                 # ★ 侵入式改动（按原路径只放改过的文件，15 个）
 │   ├── vllm/                #   vllm core 改动（13 文件 = 6 改 + 7 新）
 │   └── vllm-ascend/         #   vllm-ascend 改动（2 文件 = 1 改 + 1 新）
+├── overlay-026/             # vllm 0.26 rebase 版（310P）
+├── overlay-030/             # ★ vllm 0.30 rebase 版（910B，档案 findings/port-030.md；
+│                            #   与 0.25 差异：api_server 挂载点迁 launchers/routers.py、
+│                            #   protocol.py 退役（上游原生 session_id）、其余重打同款）
 ├── overlay-pristine/        # 上游原版基线（7 个被改文件的原版，补丁 diff 用）
 ├── diffs/                   # ★ 干净补丁（vllm-cache-edit.patch / vllm-ascend-cache-edit.patch）
 ├── deploy/                  # 远端部署脚本（apply_overlay.sh / run_vllm_serve.sh /
@@ -196,6 +200,29 @@ invasive-cache-edit/
     ——B3/B4 双兼容红线（布局运行时推导）实测兑现；门禁负向 16/16
     已在 10007 覆盖（API 进程层逻辑，与硬件无关）。20002 服务保持
     运行（卡 0-3，同共享机纪律：只在 cache-edit-dev 容器内清理）；
+- [x] **Phase 12** 0.30 rebase（overlay-030）+ 910B3 10007 复验 ✓
+      （2026-11-13，v0.30.0-openeuler 镜像，TP=2 卡 2-3，qwen3_xml + 131072）：
+  - **漂移探测**：0.25→0.30 被改 7 文件上游漂移 195~643 行；patch 试应用
+    ——新文件 9 个直接复用，protocol/async_llm/core(h1)/core_client(h1-3)/
+    worker 自动应用，失败 4 点全为插入点迁移（api_server 结构性重构为
+    launchers 转发层、api_router 全文件、core h2、core_client h4）；
+  - **overlay-030**（14 文件 = 5 改 + 7 新 + ascend 2）：挂载块迁
+    `launchers/api_server/routers.py`；**protocol.py 退役**（0.30 上游原生
+    `session_id`，语义与契约 v2 一致；cache_control 消息扩展 extra=allow
+    实测同 0.25）；api_router/core/core_client 锚点重打同款 hunks；
+    构建脚本入库 `tools/build_overlay030.py`；档案 `findings/port-030.md`；
+  - **KV 布局 0.30 变化**（block 1536→**896**）：FA K [6027,128,**2**,256]
+    （TP=2 双 KV 头）、GDN ssm [861,**24**,128,128]——`_fa_layout`
+    运行时推导（pages/block=7）+ Phase 7 多头适配自动工作，
+    cache_edit_ops 零改动；哈希闭包字段集与 shim 一致（session_id 仅进
+    KV events 元数据，不进块哈希——跨会话共享语义不变）；
+  - **容器配方两坑**：0.30 镜像必须 `--privileged`（仅 --device 不够，
+    torch.npu HAL 初始化崩，原版同样崩）+ `--shm-size`（默认 64MB
+    EngineCore 起不来）；日志 bind 迁 `/usr/slog`（CANN 9.2.1）；
+  - **76/76 全绿**（Phase 11 双机复验同口径）：冒烟 **47/47**（首轮
+    46/1 唯一 FAIL = 测试 S0b 硬编码 1536——测试文件动态对账 health
+    block_size 修复后全绿，服务端零修改）+ edit_blocks **5/5** +
+    并发 C1-C8 **24/24**；本地 lint 零违例 + 38/13/33 全绿；
 - [ ] **Phase 5b** 上游 PR 拆分（~~B4 交叉验证~~ ✓ 2026-11-04 见
       Phase 11：20002 冷启动 47/47 + 5/5 + 24/24）
 - [x] **Phase 6** 310P 交叉验证 ✓（2026-10-27，机器 `20003`）：
@@ -213,6 +240,12 @@ invasive-cache-edit/
     ReshapeCacheOperation → 展平单轴 `index_select`/`index_copy_`
     （三段二分定位：纯原生/会话无删/删除+后继轮）
   - **契约冒烟 27/27 + 门禁负向 14/14**；档案 `findings/port-310p.md`
+  - **Phase 11 代码 310P 复验 ✓（2026-11-13，同机同容器）**：
+    最新代码 `c96d2e7` 冷启动全绿——**契约冒烟 47/47（含 S3 冷启动
+    首轮命中）+ edit_blocks 5/5 + 并发 C1-C8 24/24 + 门禁负向 `--stream`
+    16/16 = 92/92**；修复 S0b 断言硬编码 block_size==1536 → health
+    动态对账（310P=896 亦过，910 语义不变）；310P 重启显存陷阱（worker
+    延迟死透致新服务 free-memory 检查失败）与规避经验入档案 §六
 - [x] **Phase 7** multi-instance-cache-edit ✓（2026-10-29）：
   在位标记契约（`cache_control: "delete"` 三挂法，退役字段显式 400，
   404/409 随独立删除 API 一起消失）+ 共享删除账本（append-only，

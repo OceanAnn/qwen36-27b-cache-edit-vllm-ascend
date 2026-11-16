@@ -254,3 +254,70 @@ ssh -p 20003 root@121.37.53.41 docker exec \
 **契约冒烟 27/27 + 门禁负向 14/14 全过**（W8A8 + float16 + ascend 量化 +
 language-model-only + eager，TP=4 卡 0-3）。310P 适配与布局档案：
 `findings/port-310p.md`。
+
+---
+
+# 附：0.30 验证机部署（vllm 0.30 树 / overlay-030）
+
+> 910B 用 0.30 系列镜像（`quay.io/ascend/vllm-ascend:v0.30.0-openeuler`）。
+> overlay 需 **overlay-030**（0.30 rebase 版，档案 `findings/port-030.md`）。
+> 与 0.25 的差异：挂载点迁 `launchers/api_server/routers.py`、protocol.py
+> 退役（上游原生 session_id）、block_size 1536→896（FA K 双 KV 头）。
+
+## 0.30 容器配方（两个大坑）
+
+```bash
+docker run -d --name cache-edit-030 \
+  --privileged \        # 必须！仅 --device /dev/davinci* 不够——torch.npu HAL
+                        # 初始化会崩（"Can't get ascend_hal device count"，
+                        # 原版 vllm_ascend.worker.worker import 即崩）
+  --network host \
+  --shm-size 16g \      # 必须！默认 64MB → EngineCore 起不来（需 160MiB）
+  -e ASCEND_RT_VISIBLE_DEVICES=2,3 \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+  -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons \
+  -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+  -v /usr/local/dcmi:/usr/local/dcmi \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v /var/log/npu:/usr/slog \    # 0.30 镜像（CANN 9.2.1）日志路径变了
+  -v /mnt/weights:/models:ro \
+  -v /root/cache-edit-030:/workspace \
+  quay.io/ascend/vllm-ascend:v0.30.0-openeuler sleep infinity
+```
+
+## 0.30 工作流
+
+```bash
+# 1) 应用 0.30 rebase 版 overlay（OVERLAY_DIR 指到 overlay-030）
+ssh -p 10007 root@121.37.53.41 docker exec \
+  -e OVERLAY_DIR=/workspace/invasive-cache-edit/overlay-030 cache-edit-030 \
+  bash /workspace/invasive-cache-edit/deploy/apply_overlay.sh
+
+# 2) 启动（TP=2 卡 2-3；0.25 容器停用后此为 10007 主验证环境）
+ssh -p 10007 root@121.37.53.41 docker exec \
+  -e QWEN36_TP=2 -e QWEN36_DEVICES=2,3 \
+  -e QWEN36_MAX_LEN=131072 -e QWEN36_TOOL_PARSER=qwen3_xml \
+  cache-edit-030 \
+  bash /workspace/invasive-cache-edit/deploy/run_vllm_serve.sh
+
+# 3) 冒烟/块级/并发与 0.25 完全同命令（47/47 + 5/5 + 24/24）
+```
+
+> ⚠ 代码同步：10007 登录 banner 会污染 rsync 协议（.bashrc 无条件 echo），
+> `sync-invasive.ps1` 对 0.30 目录不可用；用 `tar czf - … | ssh "tar xzf -"`
+> 或 `ssh "cat > 远端文件" < 本地文件`（stdin 二进制安全）。
+
+## overlay/ 与 overlay-026/ 与 overlay-030/ 的关系
+
+| | `overlay/`（0.25） | `overlay-026/`（310P） | `overlay-030/`（0.30 镜像） |
+|---|---|---|---|
+| 基线 | vllm 0.25.1 / va 0.25.1rc2.dev2 | vllm 0.26.0 / va 0.26.0rc1 | vllm **0.30.0** / va **0.30.0** |
+| 改文件 | 15 个（6 改 + 9 新） | 同批（2 个零漂移直接复用 + 4 个重打） | **14 个**：api_server.py 改动迁 `launchers/api_server/routers.py`；**protocol.py 退役**（上游原生 session_id）；其余重打同款 |
+| 新文件 | `kv_cache_editor.py`、`cache_edit/`×6、`cache_edit_ops.py` | 两版共用 | 与 0.25 逐字节共用（符号级探测 27 项全过） |
+
+## 0.30 验证结果（2026-11-13，910B3 TP=2 卡 2-3）
+
+**冒烟 47/47 + edit_blocks 5/5 + 并发 24/24 全过**（qwen3_xml + 131072），
+与 Phase 11 双机复验（76/76）完全一致。block_size 896、FA K 双 KV 头
+（[6027,128,2,256]）由 `_fa_layout` 运行时推导自动适配，`cache_edit_ops.py`
+零改动。移植档案：`findings/port-030.md`。
