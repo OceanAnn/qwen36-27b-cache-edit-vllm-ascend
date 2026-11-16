@@ -120,6 +120,13 @@ def cache_edit_probe(worker):
     out["kv_caches"] = [
         {"shape": list(s), "dtype": d, "count": len(n), "names": n[:4]}
         for (s, d), n in shapes.items()]
+    # 布局组织模式（v2 model runner：扁平 kv_caches，手术走层名映射垫片）
+    try:
+        kvc = getattr(mr, "kv_caches", None)
+        flat = kvc is not None and len(kvc) > 0 and hasattr(kvc[0], "shape")
+    except Exception:
+        flat = False
+    out["kv_layout_mode"] = "v2-flat" if flat else "v1-layered"
     return json.dumps(out)
 
 
@@ -461,6 +468,96 @@ def _verify_writeback(mr, fa, src_blocks, bs, page_rows, pages_per_block,
     return verify
 
 
+def _collect_layer_names(spec):
+    """spec → {layer_idx: layer_name}（v2 映射用；无 names 时返回空）。"""
+    names = {}
+    fa = (spec or {}).get("full_attn") or {}
+    for li, nm in zip(fa.get("layer_indices") or [],
+                      fa.get("layer_names") or []):
+        if nm:
+            names[int(li)] = nm
+    mb = (spec or {}).get("mamba") or {}
+    for g in mb.get("groups") or []:
+        for li, nm in zip(g.get("layer_indices") or [],
+                          g.get("layer_names") or []):
+            if nm:
+                names[int(li)] = nm
+    return names
+
+
+class _LayerKV:
+    """v1 语义层索引视图：li → ctx 绑定的通道对（v2 专用）。
+
+    kv = forward_context[name].kv_cache（bind_kv_cache 绑定的
+    [K, V] / [conv, ssm]）——与 v1 的 kv_caches[li] 同构，手术
+    代码无需感知。名字缺失/未绑定时回退原生索引并留痕。
+    """
+
+    def __init__(self, shim):
+        self._shim = shim
+
+    def __getitem__(self, li):
+        name = self._shim._names.get(li)
+        ent = self._shim._ctx.get(name) if name else None
+        kv = getattr(ent, "kv_cache", None)
+        if (isinstance(kv, (list, tuple)) and len(kv) >= 2
+                and hasattr(kv[0], "shape") and hasattr(kv[1], "shape")):
+            return kv
+        logger.warning(
+            "cache_edit: v2 layer map miss (li=%s name=%r); "
+            "raw-index fallback may misaddress", li, name)
+        return self._shim._raw.kv_caches[li]
+
+
+class _MRShim:
+    """model_runner 垫片：v2 扁平 kv_caches → v1 层索引语义。
+
+    v2（VLLM_USE_V2_MODEL_RUNNER=1，GPUModelRunner 系）：kv_caches 是
+    allocate_kv_cache 的扁平 values()（每层每通道一项、项=单张量），
+    ``kv_caches[li][0]`` 会取到某层单通道的首页张量（3-D）。检测判据
+    运行时自证：v1 首项是 [K, V] 对（无 shape），v2 首项直接是张量。
+    判定失败或 spec 未随行层名时透传原生（v1 零行为变化）。
+    """
+
+    def __init__(self, worker, spec):
+        self._raw = worker.model_runner
+        names = _collect_layer_names(spec)
+        kvc = getattr(self._raw, "kv_caches", None)
+        try:
+            flat = kvc is not None and len(kvc) > 0 \
+                and hasattr(kvc[0], "shape")
+        except Exception:
+            flat = False
+        if flat and names:
+            ctx = getattr(getattr(self._raw, "compilation_config", None),
+                         "static_forward_context", None)
+            self._ctx = ctx if ctx else {}
+            self._names = names
+        else:
+            self._ctx = None
+            self._names = None
+
+    def __getattr__(self, attr):
+        return getattr(object.__getattribute__(self, "_raw"), attr)
+
+    @property
+    def kv_caches(self):
+        if self._ctx is None:
+            return object.__getattribute__(self, "_raw").kv_caches
+        return _LayerKV(self)
+
+
+class _WorkerShim:
+    """worker 垫片：model_runner 换 _MRShim，其余属性（rank 等）透传。"""
+
+    def __init__(self, worker, spec):
+        object.__setattr__(self, "_worker", worker)
+        object.__setattr__(self, "model_runner", _MRShim(worker, spec))
+
+    def __getattr__(self, attr):
+        return getattr(object.__getattribute__(self, "_worker"), attr)
+
+
 def cache_edit_surgery(worker, spec_json: str):
     """执行手术（本 rank 分片）。spec 由 engine-core 侧 editor 构造：
 
@@ -483,6 +580,7 @@ def cache_edit_surgery(worker, spec_json: str):
     }
     """
     spec = json.loads(spec_json)
+    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
     mr = worker.model_runner
     _, rotary_dim = _rope_cfg(worker)
     delta = spec["delta"]
@@ -517,10 +615,11 @@ def cache_edit_snapshot(worker, spec_json: str):
     """克隆指定逻辑块的 K 与 V（attention 层）做后续对账。
 
     spec: {"blocks": {"<逻辑块号>": 物理块id, ...}, "layer_indices": [...],
-           "block_size": int}——layer_indices 须为 full-attn 层
-           （布局推导需要其 4-D K 张量）。
+           "layer_names": [...], "block_size": int}——layer_indices 须为
+           full-attn 层（布局推导需要其 4-D K 张量）。
     """
     spec = json.loads(spec_json)
+    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
     mr = worker.model_runner
     bs = spec.get("block_size", 1536)
     ppb = _pages_per_block(worker, spec["layer_indices"][0], bs)
@@ -588,10 +687,11 @@ def cache_edit_compare(worker, spec_json: str):
 
     spec: {"blocks": {"<逻辑块号>": 物理块id},
            "seams": {"<逻辑块号>": 接缝行号},
-           "layer_indices": [...], "tol": 0.5}
+           "layer_indices": [...], "layer_names": [...], "tol": 0.5}
     返回逐层 {k_prefix_bad, k_suffix_bad, v_prefix_bad, v_suffix_bad, ...}
     """
     spec = json.loads(spec_json)
+    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
     mr = worker.model_runner
     seams = {int(k): v for k, v in spec.get("seams", {}).items()}
     tol = spec.get("tol", 0.5)
@@ -628,9 +728,10 @@ def cache_edit_sample(worker, spec_json: str):
     """抽样 dump：当前块与快照对应行的若干维（诊断差异结构）。
 
     spec: {"blocks": {"<逻辑块号>": 物理块id}, "rows": [...块内行号...],
-           "layer": int}
+           "layer": int, "layer_names": [...]}
     """
     spec = json.loads(spec_json)
+    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
     mr = worker.model_runner
     li = spec["layer"]
     KV = mr.kv_caches[li]

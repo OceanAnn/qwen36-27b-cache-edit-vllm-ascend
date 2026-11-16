@@ -148,14 +148,21 @@ class KVCacheEditor:
         self.bs = groups[0].kv_cache_spec.block_size
         self.fa_group_id = None
         self.fa_layers = []
+        # v2 model runner（VLLM_USE_V2_MODEL_RUNNER=1）下 kv_caches 为
+        # 扁平结构（层号索引失效），spec 须随行层名供 worker 侧映射。
+        self.fa_layer_names = []
         self.mamba_groups = []  # [(group_id, [layer_idx...])]
+        self.mamba_layer_names = {}  # {group_id: [layer_name...]}
         for gid, g in enumerate(groups):
+            names = list(g.layer_names)
             idxs = [int(n.split(".layers.")[1].split(".")[0])
-                    for n in g.layer_names]
+                    for n in names]
             if isinstance(g.kv_cache_spec, FullAttentionSpec):
                 self.fa_group_id, self.fa_layers = gid, idxs
+                self.fa_layer_names = names
             elif isinstance(g.kv_cache_spec, MambaSpec):
                 self.mamba_groups.append((gid, idxs))
+                self.mamba_layer_names[gid] = names
 
     # ---------------- 哈希 ----------------
     def chain_hashes(self, token_ids):
@@ -338,6 +345,7 @@ class KVCacheEditor:
                 continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
             dst = self.bp.get_new_blocks(1)[0]
             plan.mamba_specs.append({"layer_indices": layer_idxs,
+                                     "layer_names": self.mamba_layer_names.get(gid),
                                      "src_slot": src_blk.block_id,
                                      "dst_slot": dst.block_id})
             plan.new_blocks.append(dst)
@@ -352,6 +360,7 @@ class KVCacheEditor:
                 "block_size": self.bs,
                 "src_blocks": src_block_ids,
                 "full_attn": {"layer_indices": self.fa_layers,
+                              "layer_names": self.fa_layer_names,
                               "copies": copies},
                 "mamba": {"groups": mamba_specs}}
         results = self.mex.collective_rpc(
