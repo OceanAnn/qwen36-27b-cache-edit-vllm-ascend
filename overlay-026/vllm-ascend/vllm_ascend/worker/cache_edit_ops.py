@@ -336,20 +336,50 @@ def _gather_rows_nz(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
 
 
 def _gather_rows_910(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
-    """910 家族 gather（含多 KV 头：TP=4 → H=1、TP=2 → H=2）。
+    """910 家族 gather + V 行拷贝（stride 鲁棒版）。
 
-    行向量 = 头维拼接，[p, r] 切片取整行（H=1 时与旧 [p, r, 0] 索引
-    等价）；旋转角仅依赖 token 位置 → 各头同角，按 [m*H, dim] 展平
-    逐行旋转。返回 (k2d[m*H,dim] fp32, d2[m*H], m2, H)；V 同步拷贝。
+    v2 model runner 的 K/V 是 as_strided 交错视图（K/V 逐页共享大池，
+    页 stride 非物理连续）——对它做行级高级索引（K[p,r]）在部分
+    CANN/torch_npu 构建上炸 vector core（aivec timeout/trap，同
+    310P NZ 高级索引坑族）。改用页级两步法：index_select 取连续页
+    缓冲，行级读写全部落在连续小张量上；写回经 _page_rows_write 的
+    页级 index_copy_（310P 已验证的算子族）。v1 连续张量上语义
+    逐位等价（多两次页级拷贝，页数级 MB，开销可忽略）。
+
+    返回 (k2d[m*H,dim] fp32, d2[m*H])；K 写回由 _scatter_rows_910 承接。
     """
     H = int(K.shape[2])
-    V[d_page[sl], d_row[sl]] = V[s_page[sl], s_row[sl]]
-    k3 = K[s_page[sl], s_row[sl]]             # [m, H, dim]
+    Ks = K.index_select(0, s_page[sl])        # 源页缓冲 [m, rows, H, dim]
+    ar = torch.arange(Ks.shape[0], device=K.device)
+    k3 = Ks[ar, s_row[sl]]                    # [m, H, dim]（连续缓冲行读）
     m2 = k3.shape[0]
     k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
     d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
           .reshape(-1).float())               # [m*H]
-    return k2d, d2, m2, H
+    Vs = V.index_select(0, s_page[sl])
+    _page_rows_write(V, Vs[ar, s_row[sl]], d_page[sl], d_row[sl])
+    return k2d, d2
+
+
+def _page_rows_write(T, vals, pages, rows_idx):
+    """页级行写回（stride 鲁棒 scatter，K/V 通道共用）。
+
+    vals[m, ...] 与 (pages[m], rows_idx[m]) 一一对应；唯一页缓冲
+    内同页多行合并（(页,行) 对唯一由手术块几何保证）。绕开对原
+    视图的行级高级索引 setitem——v2 交错视图上正是 vector core
+    崩溃点；index_select/index_copy_ 为 310P 坑已验证算子族。
+    """
+    uniq, inv = torch.unique(pages, return_inverse=True)
+    Tbuf = T.index_select(0, uniq)               # 唯一页现状 [U,...]
+    Tbuf[inv, rows_idx] = vals                   # 行级写（连续缓冲上）
+    T.index_copy_(0, uniq, Tbuf)
+
+
+def _scatter_rows_910(K, k2d, d_page, d_row, sl):
+    """K 行写回（页级两步 scatter，旋转后的行落盘）。"""
+    H = int(K.shape[2])
+    krows = k2d.to(K.dtype).reshape(-1, H, K.shape[-1])  # [m, H, dim]
+    _page_rows_write(K, krows, d_page[sl], d_row[sl])
 
 
 def _rotate_rows(k2d, d2, worker, device, rotary_dim):
@@ -392,15 +422,14 @@ def _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
                 K2, k2d, df, s3, d2 = _gather_rows_nz(
                     K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
             else:
-                k2d, d2, m2, H = _gather_rows_910(
+                k2d, d2 = _gather_rows_910(
                     K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
             if bool((dlt_t[sl] != 0).any()):
                 k2d = _rotate_rows(k2d, d2, worker, K.device, rotary_dim)
             if nz:
                 K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
             else:
-                K[d_page[sl], d_row[sl]] = \
-                    k2d.to(K.dtype).reshape(m2, H, -1)
+                _scatter_rows_910(K, k2d, d_page, d_row, sl)
 
 
 def _mamba_surgery(mr, mb):
@@ -459,8 +488,11 @@ def _verify_writeback(mr, fa, src_blocks, bs, page_rows, pages_per_block,
                 diff = float((K2.index_select(0, fd)
                               - K2.index_select(0, fs)).abs().max())
             else:
-                diff = float((K[d_pg, d_rw] - K[s_pg, s_rw])
-                             .abs().max())
+                # 页级两步读（v2 交错视图上行级高级索引不安全，同
+                # _gather_rows_910 的坑；页缓冲单行取再作差）
+                Ks = K.index_select(0, torch.tensor([s_pg], device=K.device))
+                Kd = K.index_select(0, torch.tensor([d_pg], device=K.device))
+                diff = float((Kd[0, d_rw] - Ks[0, s_rw]).abs().max())
             if diff > 0.01:
                 verify["mismatch"] += 1
     if verify["checked"] == 0:
