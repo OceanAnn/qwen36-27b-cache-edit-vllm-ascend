@@ -223,6 +223,34 @@ invasive-cache-edit/
     46/1 唯一 FAIL = 测试 S0b 硬编码 1536——测试文件动态对账 health
     block_size 修复后全绿，服务端零修改）+ edit_blocks **5/5** +
     并发 C1-C8 **24/24**；本地 lint 零违例 + 38/13/33 全绿；
+- [x] **修复：cache-edit 非托管直通渲染丢 tools（tool-call 为空）** ✓
+      （2026-11-16，用户报告；10007 卡 6-7 复现/修复/复验，
+      0.25 栈 TP=2 qwen3_xml，档案 `findings/tool-call-empty.md`）：
+  - **现象**：带 `session_id` + `tools` + `tool_choice=auto` 的请求，
+    首轮 `finish_reason=stop`、`tool_calls` 空；去掉 session_id 走
+    原生则正常发调用。复现脚本 `deploy/repro_tool_call_empty.py`
+    三组对照：T1 分流 25 tok（工具定义缺失）/ T2 原生 295 tok ✓ /
+    T3 托管 managed 分支 ✓ → 缺陷只命中 `is_managed=False` 的
+    raw 分支；
+  - **根因**：`flow._effective_prompt` 非托管分支
+    `apply_chat_template(messages, ..., **ctk)` 未注入
+    `request.tools`——qwen3.6 模板只在收到 `tools` kwarg 时渲染
+    `# Tools` 前言（L45-52），原生由 online_renderer 的
+    tool_dicts 合并注入、托管由 materialize 烘焙，唯独 raw 漏注
+    → 模型看不到工具定义（丢失 270+ tok 前言）→ 永不发调用；
+    连带 raw→managed 跨轮链前缀分叉（system 块即分叉）；
+  - **修复**（三 overlay 树同步）：`_tools_template_kwargs`（原生
+    with_defaults 语义：客户端 `chat_template_kwargs["tools"]`
+    优先，否则注入 `_tools_to_dicts(request.tools)`）+ raw 分支
+    合并进模板 kwargs；两分支渲染逐字节一致（模板 L82 `|trim`
+    消化 materialize 纯字符串路径的 `"\n"`）；
+  - **验收**：本地 flow mock 33→**38**（tools-kwarg 组 5 项）+
+    units 38/38 + parity 13/13 + lint 零违例；patch 重导出
+    （vllm 13 文件 -106/+2505）；远端复验 ✓（10007 卡 6-7，
+    QWEN36_MAX_LEN=131072 冷启动：T1 反转 tool_calls + 295 tok ==
+    原生；契约冒烟 **47/47** + edit_blocks **5/5**）；
+    `test_openai_contract.py` 加 `TEST_HOST` 端口覆盖（共享机
+    8915 被 0.30 实例占用时的避让）。
 - [ ] **Phase 5b** 上游 PR 拆分（~~B4 交叉验证~~ ✓ 2026-11-04 见
       Phase 11：20002 冷启动 47/47 + 5/5 + 24/24）
 - [x] **Phase 6** 310P 交叉验证 ✓（2026-10-27，机器 `20003`）：

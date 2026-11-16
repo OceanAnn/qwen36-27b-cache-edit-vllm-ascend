@@ -468,10 +468,30 @@ async def _classify_and_catchup(eng, tok, sid, request, messages, marks):
     return carried_local, catchup, fresh
 
 
+def _tools_template_kwargs(request, ctk):
+    """非托管直通渲染的 tools 注入（与原生 online_renderer 口径对齐）。
+
+    原生路径把 request.tools 经 tool_dicts 合并进模板 kwargs（默认值
+    语义——客户端 chat_template_kwargs 显式携带 "tools" 键时以客户端
+    为准）。缺此注入时 qwen3.6 模板不渲染 "# Tools" 前言 → 模型看不
+    到工具定义 → 带工具的会话首轮永不产生 tool_calls（2026-11-16 复现：
+    fresh 首轮 + tools → finish=stop、tool_calls 空、prompt_tokens 缺
+    270+ tok 工具前言；修复后与原生/托管分支渲染逐字节一致）。
+    """
+    if "tools" in ctk or not request.tools:
+        return {}
+    return {"tools": _tools_to_dicts(request.tools)}
+
+
 def _effective_prompt(tok, request, messages, strip_all, fresh):
     """阶段 4：有效 prompt（共享态物化：carried 剥离、fresh 保留渲染——
     先答后删）。返回 (ids, segments, fresh_spans)；非法形态/标记段无法
-    逐字定位 → ValueError（调用方转 400）。"""
+    逐字定位 → ValueError（调用方转 400）。
+
+    非托管直通渲染（纯字符串消息）同样注入 tools（原生口径）——托管
+    分支由 materialize._tools_text 烘焙 system，两分支渲染逐字节一致
+    （render parity 红线），否则 raw→managed 跨轮链前缀分叉。
+    """
     ctk = getattr(request, "chat_template_kwargs", None) or {}
     if materialize.is_managed(messages):
         msgs_eff, segments = materialize.materialize(
@@ -481,8 +501,10 @@ def _effective_prompt(tok, request, messages, strip_all, fresh):
             msgs_eff, tokenize=False, add_generation_prompt=True, **ctk)
     else:
         segments = []
+        kw = dict(ctk)
+        kw.update(_tools_template_kwargs(request, ctk))
         text = tok.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, **ctk)
+            messages, tokenize=False, add_generation_prompt=True, **kw)
     ids = tok.encode(text, add_special_tokens=False)
     fresh_spans = _locate_segments(segments, fresh, text, tok)
     return ids, segments, fresh_spans

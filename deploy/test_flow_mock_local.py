@@ -11,6 +11,8 @@
   6. tool parser（非流式 parse + 流式 parse_delta 增量）
   7. 账本不可达降级（候选当 fresh）
   8. _recompact 与旧版逐位一致（含 BPE 合并路径）
+  9. tools 模板注入（2026-11-16 缺陷回归：非托管直通渲染丢 tools
+     → tool_calls 恒空；含客户端 kwargs 优先级/托管分支烘焙对拍）
 
 用法：python deploy/test_flow_mock_local.py   期望 RESULT: N PASS / 0 FAIL
 """
@@ -96,6 +98,24 @@ class FakeTok:
         if add_generation_prompt:
             text += "<gen>"
         return text
+
+
+class TokRecorder(FakeTok):
+    """apply_chat_template 调用记录器（tools 注入回归——2026-11-16）。
+
+    记录 (msgs, kwargs)：既断言模板收到了 tools kwarg，也断言托管
+    分支把 tools 烘焙进了 system 消息（渲染文本含 "# Tools"）。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.tpl_calls = []
+
+    def apply_chat_template(self, msgs, tokenize=False,
+                            add_generation_prompt=True, **kw):
+        self.tpl_calls.append(([dict(m) for m in msgs], dict(kw)))
+        return super().apply_chat_template(
+            msgs, tokenize, add_generation_prompt, **kw)
 
 
 class FakeEngine:
@@ -436,6 +456,45 @@ def test_e2e(flow, state):
               r6["cache_marks"]["fresh"] == ["1"], r6["cache_marks"])
     finally:
         flow._LEDGER = orig_ledger
+
+    # ---- 7) tools 模板注入（缺陷回归 2026-11-16：非托管直通渲染丢
+    #          tools → 模型看不到工具定义 → tool_calls 恒空）----
+    sid7 = "mock-tools-kwarg"
+    tok7 = TokRecorder()
+    eng7 = FakeEngine(tok7)
+    flow._TOKENIZER = None       # 模块级缓存：换成 TokRecorder 才可观测
+    sc7 = FakeServingChat(eng7, tok7)
+    tools7 = [{"type": "function", "function": {
+        "name": "get_weather", "parameters": {}}}]
+    msgs7 = [msg_user("weather?")]     # 纯字符串消息 → 非托管直通分支
+    flow._REGISTRY.drop(sid7)
+    asyncio.run(flow.handle_chat(sc7, FakeReq(
+        msgs7, tools=tools7, session_id=sid7)))
+    check("tools-kwarg: 非托管分支注入模板 tools",
+          tok7.tpl_calls and tok7.tpl_calls[-1][1].get("tools") == tools7,
+          tok7.tpl_calls)
+    req7b = FakeReq(msgs7, tools=tools7, session_id=sid7 + "b")
+    req7b.chat_template_kwargs = {"tools": ["client"]}
+    flow._REGISTRY.drop(sid7 + "b")
+    asyncio.run(flow.handle_chat(sc7, req7b))
+    check("tools-kwarg: 客户端 chat_template_kwargs.tools 优先",
+          tok7.tpl_calls[-1][1].get("tools") == ["client"],
+          tok7.tpl_calls[-1][1])
+    flow._REGISTRY.drop(sid7 + "c")
+    asyncio.run(flow.handle_chat(sc7, FakeReq(
+        msgs7, session_id=sid7 + "c")))
+    check("tools-kwarg: 无 tools 请求零注入",
+          "tools" not in tok7.tpl_calls[-1][1], tok7.tpl_calls[-1][1])
+    flow._REGISTRY.drop(sid7 + "d")
+    asyncio.run(flow.handle_chat(sc7, FakeReq(
+        [msg_user("a "), msg_user("seg-x", mark=True)], tools=tools7,
+        session_id=sid7 + "d")))
+    m7d, kw7d = tok7.tpl_calls[-1]
+    check("tools-kwarg: 托管分支 kwargs 不带 tools（materialize 烘焙）",
+          "tools" not in kw7d, kw7d)
+    check("tools-kwarg: 托管分支 system 烘焙 '# Tools'",
+          m7d and m7d[0].get("role") == "system"
+          and "# Tools" in m7d[0].get("content", ""), m7d[:1])
 
 
 async def _drain(resp):

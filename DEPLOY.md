@@ -134,8 +134,9 @@ S2 链须 ≥5 完整块（C' 块 0 源行 ≈6880 须落在 avail×1536 内）�
 （38 项，含 qwen3_xml 方言结构钉死）+
 `python deploy/test_render_parity_local.py`（13 项渲染逐字节对拍，
 对着 `deploy/qwen36_chat_template.jinja` 权威快照；需 jinja2）+
-`python deploy/test_flow_mock_local.py`（33 项 flow 全链路 mock 回归：
-fresh/carried/catchup/流式/tool parser/账本降级/_recompact 新旧对拍；
+`python deploy/test_flow_mock_local.py`（38 项 flow 全链路 mock 回归：
+fresh/carried/catchup/流式/tool parser/账本降级/_recompact 新旧对拍/
+tools 模板注入（非托管直通渲染丢 tools 的缺陷回归）；
 无需 vllm）。
 
 商用仓代码规范门禁（R1 单函数 ≤50 行 / R2 圈复杂度 ≤20 / R3 禁

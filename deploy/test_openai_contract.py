@@ -37,7 +37,9 @@ import sys
 import urllib.error
 import urllib.request
 
-BASE = "http://localhost:8915/v1/chat/completions"
+# 共享机多实例：端口可覆盖（默认 8915 = run_vllm_serve.sh 标准部署）
+HOST = os.environ.get("TEST_HOST", "http://localhost:8915")
+BASE = HOST + "/v1/chat/completions"
 MODEL = "qwen36-27b"
 NONCE = "".join(random.choices(string.ascii_lowercase, k=10))
 
@@ -48,7 +50,7 @@ def _load_ce_materialize():
     _mode = "native"
     try:
         with urllib.request.urlopen(
-                "http://localhost:8915/v1/cache/edit/health",
+                HOST + "/v1/cache/edit/health",
                 timeout=5) as _r:
             _mode = json.loads(_r.read()).get("mode") or "native"
     except Exception:
@@ -101,7 +103,7 @@ def chat(body, timeout=300):
 
 def http(method, path, timeout=60):
     """通用运维端点探活（GET/POST，非 chat）。"""
-    req = urllib.request.Request("http://localhost:8915" + path,
+    req = urllib.request.Request(HOST + path,
                                  method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
