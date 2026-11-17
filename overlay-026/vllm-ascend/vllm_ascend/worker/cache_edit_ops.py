@@ -361,15 +361,33 @@ def _gather_rows_910(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
     return k2d, d2
 
 
+def _cpu_unique_inverse(pages):
+    """页号去重 + 反查表（CPU 侧实现）。
+
+    部分构建的 aclnnUnique2（torch.unique 的 return_inverse 路径）
+    有缺陷（netrsn_turbo 内部构建实测 Runtime Error）——页数组仅
+    千级元素，D2H / host 去重 / H2D 开销可忽略。语义与
+    torch.unique(return_inverse=True) 一致（排序唯一 + 逐元素索引）。
+    """
+    lst = [int(x) for x in pages.tolist()]
+    uniq_list = sorted(set(lst))
+    pos = {p: i for i, p in enumerate(uniq_list)}
+    inv_list = [pos[p] for p in lst]
+    uniq = torch.tensor(uniq_list, dtype=pages.dtype, device=pages.device)
+    inv = torch.tensor(inv_list, dtype=torch.long, device=pages.device)
+    return uniq, inv
+
+
 def _page_rows_write(T, vals, pages, rows_idx):
     """页级行写回（stride 鲁棒 scatter，K/V 通道共用）。
 
     vals[m, ...] 与 (pages[m], rows_idx[m]) 一一对应；唯一页缓冲
     内同页多行合并（(页,行) 对唯一由手术块几何保证）。绕开对原
     视图的行级高级索引 setitem——v2 交错视图上正是 vector core
-    崩溃点；index_select/index_copy_ 为 310P 坑已验证算子族。
+    崩溃点；index_select/index_copy_ 为 310P 坑已验证算子族，
+    去重经 _cpu_unique_inverse 规避 aclnnUnique2 缺陷。
     """
-    uniq, inv = torch.unique(pages, return_inverse=True)
+    uniq, inv = _cpu_unique_inverse(pages)
     Tbuf = T.index_select(0, uniq)               # 唯一页现状 [U,...]
     Tbuf[inv, rows_idx] = vals                   # 行级写（连续缓冲上）
     T.index_copy_(0, uniq, Tbuf)
