@@ -223,6 +223,42 @@ def _deep_probe(worker):
             "ops": _op_battery(K, V)}
 
 
+def _ctx_bind_probe(worker):
+    """forward_context 绑定抽样（前 3 项）——内部构建层名/绑定
+    结构差异的远程取证（ctx 按名解析是否可用的直接判据）。"""
+    mr = worker.model_runner
+    ctx = getattr(getattr(mr, "compilation_config", None),
+                  "static_forward_context", None)
+    if not ctx:
+        return {"present": False}
+    return {"present": True, "n": len(ctx),
+            "sample": [{"key": k, "type": type(v).__name__,
+                        "kv": _pair_sig(getattr(v, "kv_cache", None))}
+                       for k, v in list(ctx.items())[:3]]}
+
+
+def _kv_head_probe(worker):
+    """kv_caches 前 6 项结构抽样（对/单张量 + 形状）——排列结构
+    取证（按组拼接的构建在此现形：FA 对与 GDN 对的位置分布）。"""
+    kvc = getattr(worker.model_runner, "kv_caches", None)
+    out = []
+    try:
+        items = list(kvc)[:6]
+    except Exception:  # noqa: BLE001 —— 探针不炸，缺项留空
+        return out
+    for i, ent in enumerate(items):
+        if hasattr(ent, "shape"):
+            out.append({"i": i, "kind": "tensor",
+                        "shape": list(ent.shape)})
+        else:
+            try:
+                out.append({"i": i, "kind": "pair",
+                            "shapes": [list(t.shape) for t in ent]})
+            except Exception:  # noqa: BLE001
+                out.append({"i": i, "kind": type(ent).__name__})
+    return out
+
+
 def cache_edit_probe(worker):
     """各 rank 的 kv_caches 张量形状/dtype 报告（部署诊断/health 端点用）。"""
     mr = worker.model_runner
@@ -232,6 +268,8 @@ def cache_edit_probe(worker):
     out["rope"] = {"theta": theta, "rotary_dim": rotary_dim}
     out["env"] = _env_id()
     out["deep"] = _deep_probe(worker)
+    out["ctx_bind"] = _ctx_bind_probe(worker)
+    out["kv_head"] = _kv_head_probe(worker)
     shapes = {}
     for name, t in _iter_kv(mr):
         if hasattr(t, "shape"):
@@ -285,7 +323,7 @@ def _fa_layout(worker, fa, bs):
     """
     mr = worker.model_runner
     li0 = fa["layer_indices"][0]
-    K0 = mr.kv_caches[li0][0]
+    K0 = _resolve_pair(mr, li0, "fa")[0]
     shape = tuple(int(x) for x in K0.shape)
     nz = False
     if len(shape) == 4 and shape[3] == 16 and bs % shape[2] == 0:
@@ -321,7 +359,7 @@ def _preflight_fa(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
                   diag, errs):
     """full-attn 拷贝计划预检（页/行越界 + 块映射有效性；diag 留痕）。"""
     li0 = fa["layer_indices"][0]
-    K0, V0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
+    K0, V0 = _resolve_pair(mr, li0, "fa")
     diag["fa_layer0"] = {"layer": li0, "shape": list(K0.shape),
                          "dtype": str(K0.dtype),
                          "v_shape": list(V0.shape)}
@@ -360,7 +398,7 @@ def _preflight_mamba(mr, mb, diag, errs):
     """mamba 槽位预检（src/dst 槽均须在张量槽数内）。"""
     g0 = mb["groups"][0]
     li0 = g0["layer_indices"][0]
-    conv0, ssm0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
+    conv0, ssm0 = _resolve_pair(mr, li0, "mamba")
     diag["mamba_layer0"] = {"layer": li0, "conv_shape": list(conv0.shape),
                             "ssm_shape": list(ssm0.shape)}
     for g in mb["groups"]:
@@ -575,7 +613,7 @@ def _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
     if not fa:
         return
     for li in fa["layer_indices"]:
-        K, V = mr.kv_caches[li][0], mr.kv_caches[li][1]
+        K, V = _resolve_pair(mr, li, "fa")
         s_pages, s_rows, d_pages, d_rows, deltas = _fa_row_plan(
             fa, src_blocks, bs, page_rows, pages_per_block)
         if not s_pages:
@@ -616,7 +654,7 @@ def _mamba_surgery(mr, mb):
     for g in mb["groups"]:
         src, dst = g["src_slot"], g["dst_slot"]
         for li in g["layer_indices"]:
-            conv, ssm = mr.kv_caches[li][0], mr.kv_caches[li][1]
+            conv, ssm = _resolve_pair(mr, li, "mamba")
             conv[dst].copy_(conv[src])
             ssm[dst].copy_(ssm[src])
 
@@ -642,7 +680,7 @@ def _verify_writeback(mr, fa, src_blocks, bs, page_rows, pages_per_block,
     if not (fa and fa["copies"]):
         return verify
     li0 = fa["layer_indices"][0]
-    K = mr.kv_caches[li0][0]
+    K = _resolve_pair(mr, li0, "fa")[0]
     c = fa["copies"][0]
     for sp, dr in zip(c["src_abs"], c["dst_rows"]):
         s_pg, s_rw = _phys_page(sp, src_blocks, bs, pages_per_block,
@@ -693,66 +731,119 @@ def _collect_layer_names(spec):
     return names
 
 
-class _LayerKV:
-    """v1 语义层索引视图：li → ctx 绑定的通道对（v2 专用）。
+def _pair_sig(kv):
+    """(K,V) 对的紧凑签名（报错/探针取证用）。"""
+    if (isinstance(kv, (list, tuple)) and len(kv) >= 2
+            and hasattr(kv[0], "shape") and hasattr(kv[1], "shape")):
+        return f"[{list(kv[0].shape)}, {list(kv[1].shape)}]"
+    return f"<{type(kv).__name__}>"
 
-    kv = forward_context[name].kv_cache（bind_kv_cache 绑定的
-    [K, V] / [conv, ssm]）——与 v1 的 kv_caches[li] 同构，手术
-    代码无需感知。名字缺失/未绑定时回退原生索引并留痕。
+
+def _pair_kind_ok(kv, kind):
+    """(K,V) 对按用途校验——层错位防线的核心（错层手术会静默写坏
+    相邻层缓存，比崩溃严重得多，必须当场拒绝）。
+
+    fa：双双 4-D 且同形（910 [pages,rows,H,dim] 与 310P NZ
+    [pages,dim/16,rows,16] 均满足；GDN 的 [conv,ssm]（conv 3-D）
+    被拒——正是用户内部构建实测的错位形态）；
+    mamba：conv 3-D、ssm 3/4-D 且槽位数一致（FA 对被拒）。
     """
+    if not (isinstance(kv, (list, tuple)) and len(kv) >= 2
+            and hasattr(kv[0], "shape") and hasattr(kv[1], "shape")):
+        return False
+    a, b = kv[0], kv[1]
+    if kind == "fa":
+        return (a.dim() == 4 and b.dim() == 4
+                and tuple(a.shape) == tuple(b.shape))
+    return (a.dim() == 3 and b.dim() in (3, 4)
+            and int(a.shape[0]) == int(b.shape[0]))
 
-    def __init__(self, shim):
-        self._shim = shim
 
-    def __getitem__(self, li):
-        name = self._shim._names.get(li)
-        ent = self._shim._ctx.get(name) if name else None
-        kv = getattr(ent, "kv_cache", None)
-        if (isinstance(kv, (list, tuple)) and len(kv) >= 2
-                and hasattr(kv[0], "shape") and hasattr(kv[1], "shape")):
+def _ctx_pair(mr, li):
+    """static_forward_context 按层名解析（层身份权威来源）。
+
+    部分内部构建 kv_caches 按组拼接（位置 ≠ 层号）：raw 索引错层
+    实测把 GDN conv [slots,6,2560] 当 FA K 手术；且错位命中"形状
+    合法的别的 FA 层"时形状校验也拦不住——bind_kv_cache 的按名
+    绑定才是与引擎侧 layer_names 对齐的唯一权威。
+    """
+    names = getattr(mr, "_names", None)
+    ctx = getattr(mr, "_ctx", None)
+    name = names.get(li) if names else None
+    if not (name and ctx):
+        return None
+    kv = getattr(ctx.get(name), "kv_cache", None)
+    return kv if isinstance(kv, (list, tuple)) else None
+
+
+def _raw_pair(mr, li):
+    """原生位置索引（v1 官方语义：kv_caches[li] = 第 li 层 [K,V]）。
+
+    v2 扁平形态下项为单张量非对 → None（层身份只能走 ctx 按名）。
+    """
+    try:
+        ent = mr.kv_caches[li]
+    except Exception:  # noqa: BLE001 —— 索引失败视作不可用，由上层报错
+        return None
+    return ent if isinstance(ent, (list, tuple)) else None
+
+
+def _resolve_pair(mr, li, kind):
+    """手术层解析唯一入口：ctx 按名（权威）→ raw 位置，逐步校验。
+
+    全部失败即报错并附候选形状签名 + 名字/ctx 可用性取证，与
+    /health deep 段对照可直接定位错位结构（远程协作取证设计）。
+    """
+    tried = []
+    for tag, kv in (("ctx", _ctx_pair(mr, li)),
+                    ("raw", _raw_pair(mr, li))):
+        if kv is None:
+            continue
+        if _pair_kind_ok(kv, kind):
             return kv
-        logger.warning(
-            "cache_edit: v2 layer map miss (li=%s name=%r); "
-            "raw-index fallback may misaddress", li, name)
-        return self._shim._raw.kv_caches[li]
+        tried.append(f"{tag}={_pair_sig(kv)}")
+    name = (getattr(mr, "_names", None) or {}).get(li)
+    raise RuntimeError(
+        f"cache_edit: layer {li} ({kind}) unresolvable - kv_caches "
+        f"misaddressing suspected (entry at {li} is not a valid "
+        f"{kind} cache pair); tried={tried or 'none'} "
+        f"ctx_present={bool(getattr(mr, '_ctx', None))} "
+        f"name={name!r}; probe: /v1/cache/edit/health")
+
+
+def _resolve_lenient(mr, li):
+    """诊断端点（snapshot/compare/sample）层解析：ctx 按名 → raw，
+    不做用途形状校验（诊断只读，保持旧语义兼容）。"""
+    kv = _ctx_pair(mr, li)
+    if kv is not None:
+        return kv
+    return mr.kv_caches[li]
 
 
 class _MRShim:
-    """model_runner 垫片：v2 扁平 kv_caches → v1 层索引语义。
+    """model_runner 垫片：层名/ctx 解析信息承载 + 其余属性透传。
 
-    v2（VLLM_USE_V2_MODEL_RUNNER=1，GPUModelRunner 系）：kv_caches 是
-    allocate_kv_cache 的扁平 values()（每层每通道一项、项=单张量），
-    ``kv_caches[li][0]`` 会取到某层单通道的首页张量（3-D）。检测判据
-    运行时自证：v1 首项是 [K, V] 对（无 shape），v2 首项直接是张量。
-    判定失败或 spec 未随行层名时透传原生（v1 零行为变化）。
+    v2（VLLM_USE_V2_MODEL_RUNNER=1）：kv_caches 为扁平 values()
+    （每层每通道一项）——位置索引失效，层身份只能经
+    static_forward_context 按名解析；v1（对结构）：官方语义
+    kv_caches[li] = 第 li 层，但部分内部构建按组拼接（位置 ≠
+    层号，实测 FA 手术错取 GDN conv）——故所有手术路径统一走
+    _resolve_pair：ctx 按名优先（权威）、raw 兜底、逐步形状校验
+    （_pair_kind_ok），错层当场拒绝而非静默写坏相邻层。
     """
 
     def __init__(self, worker, spec):
         self._raw = worker.model_runner
         names = _collect_layer_names(spec)
-        kvc = getattr(self._raw, "kv_caches", None)
-        try:
-            flat = kvc is not None and len(kvc) > 0 \
-                and hasattr(kvc[0], "shape")
-        except Exception:
-            flat = False
-        if flat and names:
+        ctx = None
+        if names:
             ctx = getattr(getattr(self._raw, "compilation_config", None),
                          "static_forward_context", None)
-            self._ctx = ctx if ctx else {}
-            self._names = names
-        else:
-            self._ctx = None
-            self._names = None
+        self._names = names if names else None
+        self._ctx = dict(ctx) if ctx else None
 
     def __getattr__(self, attr):
         return getattr(object.__getattribute__(self, "_raw"), attr)
-
-    @property
-    def kv_caches(self):
-        if self._ctx is None:
-            return object.__getattribute__(self, "_raw").kv_caches
-        return _LayerKV(self)
 
 
 class _WorkerShim:
@@ -832,7 +923,7 @@ def cache_edit_snapshot(worker, spec_json: str):
     bs = spec.get("block_size", 1536)
     ppb = _pages_per_block(worker, spec["layer_indices"][0], bs)
     for li in spec["layer_indices"]:
-        KV = mr.kv_caches[li]
+        KV = _resolve_lenient(mr, li)
         _SNAP[li] = {
             int(j): tuple(
                 _block_pages(KV[t], int(b), ppb)
@@ -920,7 +1011,7 @@ def cache_edit_compare(worker, spec_json: str):
     cfg = _CmpCfg(bs=bs, ppb=ppb, page_rows=page_rows, tol=tol, nz=nz)
     out, n_cmp = {}, 0
     for li in spec["layer_indices"]:
-        KV = mr.kv_caches[li]
+        KV = _resolve_lenient(mr, li)
         snap = _SNAP.get(li)
         if snap is None:
             continue
@@ -953,7 +1044,7 @@ def cache_edit_sample(worker, spec_json: str):
     worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
     mr = worker.model_runner
     li = spec["layer"]
-    KV = mr.kv_caches[li]
+    KV = _resolve_lenient(mr, li)
     snap = _SNAP.get(li, {})
     bs = spec.get("block_size", 1536)
     page_rows, ppb, nz = _fa_layout_of(worker, [li], bs)
