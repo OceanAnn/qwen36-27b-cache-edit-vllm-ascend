@@ -838,9 +838,15 @@ def _probe_resolution(mr, li, kind):
 def _surgery_resolution_log(mr, fa, mb):
     """手术层解析计划留痕——远程环境无 health 端点时的主取证通道。
 
-    每次手术一条 warning 日志（用户侧日志流必达）：ctx 可用性 +
-    首末层解析样本（错位排列在此现形）+ 全层解析统计。统计同时
-    进手术回执（resolve 字段），供 API 响应侧核对。
+    三重保险保证必达（入图模式等极端日志配置下至少一条能出）：
+      1) logger.warning（标准 logging 通道）；
+      2) print 直写 stderr + flush（绕过一切 logging 配置，进程
+         标准流——multiproc worker 的 stderr 与用户贴过的 ERROR
+         栈同通道）；
+      3) 返回 (stats, samples) 进手术回执（RPC 返回值，随响应
+         返回引擎侧）。手术 RPC 经 collective_rpc 在 Python 解释
+         器执行（不进 torchair 图——入图的仅 decode forward 算子
+         组），Python 层日志通道天然可用。
     """
     stats = {"fa_ctx": 0, "fa_raw": 0, "fa_bad": 0,
              "mb_ctx": 0, "mb_raw": 0, "mb_bad": 0}
@@ -860,11 +866,12 @@ def _surgery_resolution_log(mr, fa, mb):
         samples.append(f"mb[{li0}]={tag}:{sig}")
     ctx = getattr(mr, "_ctx", None)
     names = getattr(mr, "_names", None) or {}
-    logger.warning(
-        "cache_edit surgery plan: ctx_present=%s names=%d "
-        "samples=[%s] stats=%s", bool(ctx), len(names),
-        "; ".join(samples), json.dumps(stats))
-    return stats
+    line = (f"cache_edit surgery plan: ctx_present={bool(ctx)} "
+            f"names={len(names)} samples=[{'; '.join(samples)}] "
+            f"stats={json.dumps(stats)}")
+    logger.warning("%s", line)
+    print(f"[cache_edit] {line}", file=sys.stderr, flush=True)
+    return stats, samples
 
 
 class _MRShim:
@@ -906,40 +913,28 @@ class _WorkerShim:
 
 def cache_edit_surgery(worker, spec_json: str):
     """执行手术（本 rank 分片）。spec 由 engine-core 侧 editor 构造：
-
-    {
-      "delta": int,           # 总删除量（多段合并时为 ΣΔ，仅回执用）
-      "full_attn": {
-        "layer_indices": [3,7,...,63],
-        "copies": [
-          {"dst_block": int,
-           "src_abs":   [int,...],   # 每行的绝对源 token 号（原流坐标）
-           "dst_rows":  [int,...],   # 目标块内行号 0..1535
-           "deltas":    [int,...]}   # 每行旋转量（0=前缀行，恒等）
-        ]
-      },
-      "mamba": {
-        "groups": [
-          {"layer_indices": [0,4,...], "src_slot": int, "dst_slot": int}
-        ]
-      }
-    }
+    {"delta": int, "src_blocks": {链块号: 物理块号},
+     "full_attn": {"layer_indices": [3,7,...], "layer_names": [...],
+                   "copies": [{"dst_block": int,
+                               "src_abs": [int,...],   # 绝对源 token 号
+                               "dst_rows": [int,...],  # 目标块内行号
+                               "deltas": [int,...]}]},  # 旋转量（0=前缀）
+     "mamba": {"groups": [{"layer_indices": [0,4,...],
+                           "src_slot": int, "dst_slot": int}]}}
     """
     spec = json.loads(spec_json)
     worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
     mr = worker.model_runner
     _, rotary_dim = _rope_cfg(worker)
-    delta = spec["delta"]
     bs = spec.get("block_size", 1536)
-    src_blocks = spec["src_blocks"]  # 链块号 → 物理块号（分配顺序决定）
-    fa = spec.get("full_attn")
-    mb = spec.get("mamba")
+    src_blocks = spec["src_blocks"]  # 链块号 → 物理块号
+    fa, mb = spec.get("full_attn"), spec.get("mamba")
 
-    # 层解析取证（一条 plan 日志 + 回执 resolve 字段——远程无
-    # health 端点环境靠它定位层错位；纯 CPU 元数据操作，零 kernel）
-    resolve_stats = _surgery_resolution_log(mr, fa, mb)
+    # 层解析取证：plan 日志双通道直出 + 回执 resolve 字段（无 health
+    # 端点环境的层错位定位通道；纯 CPU 元数据，零 kernel）
+    resolve_stats, resolve_samples = _surgery_resolution_log(mr, fa, mb)
 
-    # 布局自适应 + 索引/布局预检（任何 gather/scatter 上 NPU 之前完成）
+    # 布局自适应 + 索引/布局预检（gather/scatter 上 NPU 之前完成）
     page_rows, pages_per_block, nz = _surgery_preflight(
         worker, spec, fa, bs, src_blocks)
 
@@ -947,14 +942,13 @@ def cache_edit_surgery(worker, spec_json: str):
                 worker, rotary_dim)
     _mamba_surgery(mr, mb)
     torch.npu.synchronize()
-
-    # ---- 写回自检（第一层，前缀行应逐位等于源行） ----
     verify = _verify_writeback(mr, fa, src_blocks, bs, page_rows,
-                               pages_per_block, nz)
-    return json.dumps({"status": "ok", "delta": delta,
+                               pages_per_block, nz)  # 前缀行=源行自检
+    return json.dumps({"status": "ok", "delta": spec["delta"],
                        "fa_copies": len(fa["copies"]) if fa else 0,
                        "mamba_groups": len(mb["groups"]) if mb else 0,
                        "resolve": resolve_stats,
+                       "resolve_samples": resolve_samples,
                        "verify": verify})
 
 
