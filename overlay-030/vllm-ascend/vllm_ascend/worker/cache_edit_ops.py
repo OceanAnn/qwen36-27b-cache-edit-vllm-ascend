@@ -31,6 +31,7 @@ cache-edit 插件（api-optimize，vLLM 0.23 验证基线）并做了 0.25/混�
 import json
 import logging
 import os
+import sys
 from typing import NamedTuple
 
 import torch
@@ -106,6 +107,122 @@ def _iter_kv(mr):
     return out
 
 
+def _fmt_probe(t):
+    """ACL 存储格式探测（torch_npu 各版本 API 名不同，逐个尝试；
+    纯只读——ND/NCHW/NZ 等格式差异正是部分构建算子分叉的根源）。"""
+    try:
+        import torch_npu
+    except Exception:  # noqa: BLE001
+        return "torch_npu_unavailable"
+    for label, fn in (("attr", lambda: t.npu_format),
+                     ("fn", lambda: torch_npu.get_npu_format(t)),
+                     ("method", lambda: t.get_npu_format())):
+        try:
+            return f"{label}:{fn()}"
+        except Exception:  # noqa: BLE001
+            continue
+    return "n/a"
+
+
+def _kv_static(t):
+    """张量布局静态元数据（纯属性读取，零 kernel / 零 stream 交互——
+    即使流已中毒（507035）依然可靠；异常取证与 probe 深检共用）。
+
+    storage_nbytes / nbytes 的比值即 KV 池交错率（=2 为页级交错，
+    更大则交错粒度更细）；page_contig=False 直接证明页视图不连续
+    （copy_/高级索引连环炸的几何根因）。
+    """
+    d = {"shape": list(t.shape), "stride": list(t.stride()),
+         "dtype": str(t.dtype).split(".")[-1], "dev": str(t.device),
+         "contig": bool(t.is_contiguous()), "ptr": t.data_ptr(),
+         "offset": t.storage_offset(), "nbytes": t.numel() * t.element_size()}
+    try:
+        d["storage_nbytes"] = t.untyped_storage().nbytes()
+    except Exception:  # noqa: BLE001
+        d["storage_nbytes"] = -1
+    if t.dim() >= 2:
+        d["page_contig"] = bool(t[0].is_contiguous())
+        d["page_stride"] = list(t[0].stride())
+    d["fmt"] = _fmt_probe(t)
+    return d
+
+
+def _env_id():
+    """构建身份指纹——版本号可能相同、构建路径不同（optchapurtsp 内部
+    构建 vs 镜像自带正是这种分叉），远程对齐的关键证据。"""
+    d = {"python": sys.version.split()[0],
+         "torch": torch.__version__, "torch_file": torch.__file__}
+    try:
+        import torch_npu
+        d["torch_npu"] = torch_npu.__version__
+        d["torch_npu_file"] = torch_npu.__file__
+    except Exception:  # noqa: BLE001
+        d["torch_npu"] = "unavailable"
+    return d
+
+
+def _op_battery(K, V):
+    """只读微算子体检（probe 深检核心）：逐项同步隔离——首个 FAIL
+    即真凶（同步报错=该算子本身缺陷；其后全是 507035 连坐=首个
+    FAIL 的 kernel 异步炸）。全部只读，不触碰 KV 内容。"""
+    sm = torch.arange(64, device=K.device)
+    ops = (
+        ("k_page_clone", lambda: K[0].clone()),
+        ("k_page_copy_fresh",
+         lambda: torch.empty_like(K[0]).copy_(K[0])),
+        ("k_page_to_f32", lambda: K[0].to(torch.float32)),
+        ("k_row_max_d2h", lambda: float(K[0][0].abs().max())),
+        ("v_page_copy_fresh",
+         lambda: torch.empty_like(V[0]).copy_(V[0])),
+        ("selfmade_index_select",
+         lambda: sm.index_select(0, torch.tensor([1, 5], device=K.device))),
+        ("selfmade_unique", lambda: torch.unique(sm)),
+        ("selfmade_tolist", lambda: sm[:8].tolist()),
+    )
+    res = []
+    for label, fn in ops:
+        try:
+            fn()
+            torch.npu.synchronize()
+            res.append({"op": label, "ok": True})
+        except Exception as e:  # noqa: BLE001 —— 体检目的就是吞下并记录
+            res.append({"op": label, "ok": False,
+                        "err": str(e).splitlines()[0][:160]})
+    return res
+
+
+def _deep_probe(worker):
+    """定位首个 FA 形态的 (K, V) 并深检：静态元数据 + 只读算子体检。
+
+    v1：kv_caches 项为 [K,V] 对（GDN 对 conv/ssm 形状不同自动跳过）；
+    v2：扁平张量序列按 K,V 相邻交错扫描。两者均以 dim==4 且同形
+    判 FA，纯只读、找不到也不炸（返回诊断标记）。
+    """
+    mr = worker.model_runner
+    kvc = getattr(mr, "kv_caches", None)
+    pair = None
+    if isinstance(kvc, (list, tuple)):
+        for e in kvc:
+            if (isinstance(e, (list, tuple)) and len(e) == 2
+                    and all(hasattr(x, "shape") for x in e)
+                    and e[0].dim() == 4 and e[0].shape == e[1].shape):
+                pair = (e[0], e[1])
+                break
+        if pair is None:
+            for j in range(0, len(kvc) - 1, 2):
+                if (hasattr(kvc[j], "shape") and kvc[j].dim() == 4
+                        and kvc[j].shape == kvc[j + 1].shape):
+                    pair = (kvc[j], kvc[j + 1])
+                    break
+    if pair is None:
+        return {"fa_pair": "not_found",
+                "kv_caches_type": type(kvc).__name__}
+    K, V = pair
+    return {"fa_pair": {"k": _kv_static(K), "v": _kv_static(V),
+                        "ptr_delta_bytes": V.data_ptr() - K.data_ptr()},
+            "ops": _op_battery(K, V)}
+
+
 def cache_edit_probe(worker):
     """各 rank 的 kv_caches 张量形状/dtype 报告（部署诊断/health 端点用）。"""
     mr = worker.model_runner
@@ -113,6 +230,8 @@ def cache_edit_probe(worker):
            "kv_caches_type": type(getattr(mr, "kv_caches", None)).__name__}
     theta, rotary_dim = _rope_cfg(worker)
     out["rope"] = {"theta": theta, "rotary_dim": rotary_dim}
+    out["env"] = _env_id()
+    out["deep"] = _deep_probe(worker)
     shapes = {}
     for name, t in _iter_kv(mr):
         if hasattr(t, "shape"):
@@ -335,6 +454,20 @@ def _gather_rows_nz(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
     return K2, k2d, df, s3, dlt_t[sl].float()
 
 
+def _meta_copy(dst, src, where):
+    """copy_ 带故障取证：失败时把两端静态元数据附加进异常——远程
+    环境无需任何工具，报错栈里直接看到布局真相（shape/stride/页
+    连续性/指针/存储占比/ACL 格式）。元数据读取零 stream 交互，
+    流中毒场景下依然可靠。"""
+    try:
+        dst.copy_(src)
+    except RuntimeError as e:
+        raise RuntimeError(
+            f"{where}; src_meta={_kv_static(src)} "
+            f"dst_meta={_kv_static(dst)} "
+            f"underlying={str(e).splitlines()[0][:200]}") from e
+
+
 def _gather_rows_910(K, V, s_pages, s_rows, d_pages, d_rows, deltas, sl):
     """910 家族 gather + V 行拷贝（全保守算子版；行计划为 CPU 列表）。
 
@@ -366,8 +499,9 @@ def _gather_rows_910(K, V, s_pages, s_rows, d_pages, d_rows, deltas, sl):
     Vbuf = torch.empty(len(uniq), rows, H, V.shape[-1], dtype=V.dtype,
                        device=V.device)
     for i, p in enumerate(uniq):
-        Kbuf[i].copy_(K[p])
-        Vbuf[i].copy_(V[p])
+        where = f"gather page copy i={i} p={p} uniq={len(uniq)}"
+        _meta_copy(Kbuf[i], K[p], where + " ch=K")
+        _meta_copy(Vbuf[i], V[p], where + " ch=V")
     # ② 行级 gather：展平单轴 index_select（连续缓冲上，每通道一次）
     flat = torch.tensor([pos[p] * rows + r for p, r in zip(sp, sr)],
                        device=K.device)
@@ -400,14 +534,17 @@ def _page_rows_write(T, vals, pages, rows_idx):
     Tbuf = torch.empty(len(uniq), *T.shape[1:], dtype=T.dtype,
                        device=T.device)
     for i, p in enumerate(uniq):
-        Tbuf[i].copy_(T[p])
+        _meta_copy(Tbuf[i], T[p],
+                   f"page_rows_write read i={i} p={p} uniq={len(uniq)}")
     flat = torch.tensor([pos[p] * rows + r
                          for p, r in zip(pages, rows_idx)],
                         device=T.device)
     Tbuf.view(len(uniq) * rows, -1).index_copy_(
         0, flat, vals.reshape(len(pages), -1))
     for i, p in enumerate(uniq):
-        T[p].copy_(Tbuf[i])
+        _meta_copy(T[p], Tbuf[i],
+                   f"page_rows_write writeback i={i} p={p} "
+                   f"uniq={len(uniq)}")
 
 
 def _scatter_rows_910(K, k2d, d_pages, d_rows, sl):
