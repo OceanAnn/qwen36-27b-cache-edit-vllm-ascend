@@ -219,19 +219,40 @@ data_ptr 实证与扁平项逐一吻合）。FA 段扁平顺序为
 - 0.25（910B）：代码层确认兼容（v1 层对结构 → 垫片透传；连续张量
   → 页级两步法逐位等价）；实测待 10007 卡释放（当前被两组外部
   vllm 服务占满）；
-- **用户环境反馈闭环**：vector core 崩溃（v2 交错视图上行级高级
-  索引，netrsn_turbo 内部构建）→ 页级两步法修复（c651e52）→
-  后续加固诊断端点（snapshot/compare/sample 页级化，_block_pages
-  helper）——910 路径与 NZ 路径同防御等级，全树不再有对原视图的
-  高级索引/裸切片拷贝。
+- **用户环境反馈闭环（三层坑递进，同一根因：v2 交错视图上
+  netrsn_turbo 内部构建对非连续视图的批量索引算子族不可靠）**：
+  ① 行级高级索引 K[p,r] 直接炸 vector core（aivec，同步报错）→
+  页级两步法（c651e52）；② `torch.unique(return_inverse=True)` →
+  aclnnUnique2 Runtime Error（"inner error reported as above"）→
+  CPU 去重（e3be557）；③ `pages.tolist()` 报 ACL stream synchronize
+  failed 507035——tolist 是纯同步点，证明**更早排队的 kernel 已
+  异步炸**（真凶即 ①② 的宿主：交错视图上的 K/V index_select /
+  缓冲上的行级高级索引，此前被 unique/tolist 的同步点背锅）→
+  **全保守算子版重写**：页级 gather/scatter 降级为逐页标量索引 +
+  `copy_`（标量页 = 连续子视图，memcpy 族），行级读写降级为自建
+  连续缓冲上的展平单轴 index_select/index_copy_（310P 已验证族），
+  行计划全程 CPU 列表（零 D2H 同步 → 507035 无暴露面），去重
+  纯 Python（_cpu_unique_inverse 吸收进 _page_rows_write 删除）；
+  _verify_writeback 改纯标量视图链，_block_pages/`_dims` 改逐页
+  copy_ / 标量链——910 路径上原视图（含交错视图）不再有任何
+  批量索引 kernel。
+- 基准可跑性对照：e3be557 版（页级两步法 + CPU 去重）在 20002
+  （CANN 9.2.1）双模式回归 **v2 47/47 + v1 47/47**——坐实三层坑
+  全部为用户构建特有缺陷，非逻辑错误。
 
-### 9.4 v2 残余风险审查记录（问题驱动全量复查）
+### 9.4 v2 残余风险审查记录（问题驱动全量复查，终态）
 
 | 访问点 | 判定 | 依据 |
 |---|---|---|
-| FA gather/scatter/写回/自检 | 已页级化 | c651e52 |
+| FA gather/scatter/写回 | 已全保守化 | 逐页标量索引 + copy_；行级仅自建连续缓冲上单轴 index_select/index_copy_ |
+| _verify_writeback（910） | 已全保守化 | 纯标量视图链 K[p][r] 作差（零批量索引 kernel） |
 | mamba 槽拷贝（conv/ssm copy_） | 安全 | 标量索引后为连续小张量（stride 分析）+ v2 76/76 mamba 注入实证 |
 | _fa_layout/_preflight_* | 安全 | 纯 shape 读取（零 kernel） |
-| _rotate_rows/_inv_freq | 安全 | 纯连续张量数学 |
+| _rotate_rows/_inv_freq | 安全 | 纯连续张量数学（cos/sin/cat 与服务热路径同族） |
 | K/V 通道身份 | 正确 | S3 命中 + S9c 语义断言（弄反则生成乱码）实证 |
-| snapshot/compare/sample | 已页级化 | _block_pages helper（index_select 页级读） |
+| snapshot/compare/sample | 已全保守化 | _block_pages 逐页 copy_；_dims 标量页索引链 |
+| nz 路径（310P） | 维持原样 | _gather_rows_nz 单轴 index 系 310P 已验证，刻意不动 |
+| CPU 对拍（索引几何） | 全绿 | v1 连续 + v2 交错视图 × 分批钳位 × 同页多行 × 跨页目标，与高级索引基准逐位相等（14/14） |
+
+20002 双模式冒烟（v2 76 项口径）与 310P 回归以本版重跑；910B
+0.25 实测仍待 10007 卡释放。

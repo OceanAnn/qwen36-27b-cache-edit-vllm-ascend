@@ -335,69 +335,86 @@ def _gather_rows_nz(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
     return K2, k2d, df, s3, dlt_t[sl].float()
 
 
-def _gather_rows_910(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
-    """910 家族 gather + V 行拷贝（stride 鲁棒版）。
+def _gather_rows_910(K, V, s_pages, s_rows, d_pages, d_rows, deltas, sl):
+    """910 家族 gather + V 行拷贝（全保守算子版；行计划为 CPU 列表）。
 
-    v2 model runner 的 K/V 是 as_strided 交错视图（K/V 逐页共享大池，
-    页 stride 非物理连续）——对它做行级高级索引（K[p,r]）在部分
-    CANN/torch_npu 构建上炸 vector core（aivec timeout/trap，同
-    310P NZ 高级索引坑族）。改用页级两步法：index_select 取连续页
-    缓冲，行级读写全部落在连续小张量上；写回经 _page_rows_write 的
-    页级 index_copy_（310P 已验证的算子族）。v1 连续张量上语义
-    逐位等价（多两次页级拷贝，页数级 MB，开销可忽略）。
+    用户构建（netrsn_turbo）实测：v2 交错视图上的批量索引族
+    （index_select / 行级高级索引 / index_copy_ 落原视图）与
+    aclnnUnique2 均不可靠——kernel 异步炸 vector core（507035），
+    由首个同步点背锅报错。本路径只保留两类最保守原语：
+      1) 标量页索引 + copy_：T[p] 是连续子视图（页内 stride 稠密，
+         B4 实测），copy_ 为 memcpy 族最基础 kernel；
+      2) 自建连续缓冲上的展平单轴 index_select / index_copy_
+         （310P 坑已验证算子族，绝不触碰原视图）。
+    行计划本就是 CPU 列表（_fa_row_plan），索引计算全程 host 侧，
+    手术链零 D2H 同步（507035 无暴露面）；页号去重纯 Python，
+    规避 aclnnUnique2 缺陷。
 
     返回 (k2d[m*H,dim] fp32, d2[m*H])；K 写回由 _scatter_rows_910 承接。
     """
     H = int(K.shape[2])
-    Ks = K.index_select(0, s_page[sl])        # 源页缓冲 [m, rows, H, dim]
-    ar = torch.arange(Ks.shape[0], device=K.device)
-    k3 = Ks[ar, s_row[sl]]                    # [m, H, dim]（连续缓冲行读）
-    m2 = k3.shape[0]
-    k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
-    d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
-          .reshape(-1).float())               # [m*H]
-    Vs = V.index_select(0, s_page[sl])
-    _page_rows_write(V, Vs[ar, s_row[sl]], d_page[sl], d_row[sl])
+    rows = int(K.shape[1])
+    sp, sr = s_pages[sl], s_rows[sl]
+    dp, dr = d_pages[sl], d_rows[sl]
+    dl = deltas[sl]
+    m = len(sp)
+    uniq = sorted(set(sp))
+    pos = {p: i for i, p in enumerate(uniq)}
+    # ① 逐页 copy_ 取源页现状（K/V 同页号，一趟循环双通道）
+    Kbuf = torch.empty(len(uniq), rows, H, K.shape[-1], dtype=K.dtype,
+                       device=K.device)
+    Vbuf = torch.empty(len(uniq), rows, H, V.shape[-1], dtype=V.dtype,
+                       device=V.device)
+    for i, p in enumerate(uniq):
+        Kbuf[i].copy_(K[p])
+        Vbuf[i].copy_(V[p])
+    # ② 行级 gather：展平单轴 index_select（连续缓冲上，每通道一次）
+    flat = torch.tensor([pos[p] * rows + r for p, r in zip(sp, sr)],
+                       device=K.device)
+    k2d = (Kbuf.view(len(uniq) * rows, -1).index_select(0, flat)
+           .reshape(m * H, -1).to(torch.float32))     # [m*H, dim]
+    v3 = Vbuf.view(len(uniq) * rows, -1).index_select(0, flat)
+    d2 = torch.tensor([d for d in dl for _ in range(H)],
+                      dtype=torch.float32, device=K.device)  # [m*H]
+    # ③ V 通道行拷贝（源行 → 目标行，写回走 _page_rows_write）
+    _page_rows_write(V, v3, dp, dr)
     return k2d, d2
 
 
-def _cpu_unique_inverse(pages):
-    """页号去重 + 反查表（CPU 侧实现）。
-
-    部分构建的 aclnnUnique2（torch.unique 的 return_inverse 路径）
-    有缺陷（netrsn_turbo 内部构建实测 Runtime Error）——页数组仅
-    千级元素，D2H / host 去重 / H2D 开销可忽略。语义与
-    torch.unique(return_inverse=True) 一致（排序唯一 + 逐元素索引）。
-    """
-    lst = [int(x) for x in pages.tolist()]
-    uniq_list = sorted(set(lst))
-    pos = {p: i for i, p in enumerate(uniq_list)}
-    inv_list = [pos[p] for p in lst]
-    uniq = torch.tensor(uniq_list, dtype=pages.dtype, device=pages.device)
-    inv = torch.tensor(inv_list, dtype=torch.long, device=pages.device)
-    return uniq, inv
-
-
 def _page_rows_write(T, vals, pages, rows_idx):
-    """页级行写回（stride 鲁棒 scatter，K/V 通道共用）。
+    """页级行写回（全保守算子版，K/V 通道共用；页/行号为 CPU 列表）。
 
-    vals[m, ...] 与 (pages[m], rows_idx[m]) 一一对应；唯一页缓冲
-    内同页多行合并（(页,行) 对唯一由手术块几何保证）。绕开对原
-    视图的行级高级索引 setitem——v2 交错视图上正是 vector core
-    崩溃点；index_select/index_copy_ 为 310P 坑已验证算子族，
-    去重经 _cpu_unique_inverse 规避 aclnnUnique2 缺陷。
+    vals[m, ...] 与 (pages[m], rows_idx[m]) 一一对应；同页多行在
+    唯一页缓冲内合并（(页,行) 对唯一由手术块几何保证）。三步：
+    ① 逐页 copy_ 读唯一目标页现状（标量页索引 → 连续子视图）；
+    ② 连续缓冲上展平单轴 index_copy_ 行写（310P 已验证算子族）；
+    ③ 逐页 copy_ 写回原视图。原视图（含 v2 交错视图）上不再有
+    任何批量索引 kernel；页号去重纯 host 侧（页号本就是 CPU
+    列表，零 D2H 同步——507035 无暴露面，亦规避 aclnnUnique2）。
     """
-    uniq, inv = _cpu_unique_inverse(pages)
-    Tbuf = T.index_select(0, uniq)               # 唯一页现状 [U,...]
-    Tbuf[inv, rows_idx] = vals                   # 行级写（连续缓冲上）
-    T.index_copy_(0, uniq, Tbuf)
+    if not pages:
+        return
+    rows = int(T.shape[1])
+    uniq = sorted(set(pages))
+    pos = {p: i for i, p in enumerate(uniq)}
+    Tbuf = torch.empty(len(uniq), *T.shape[1:], dtype=T.dtype,
+                       device=T.device)
+    for i, p in enumerate(uniq):
+        Tbuf[i].copy_(T[p])
+    flat = torch.tensor([pos[p] * rows + r
+                         for p, r in zip(pages, rows_idx)],
+                        device=T.device)
+    Tbuf.view(len(uniq) * rows, -1).index_copy_(
+        0, flat, vals.reshape(len(pages), -1))
+    for i, p in enumerate(uniq):
+        T[p].copy_(Tbuf[i])
 
 
-def _scatter_rows_910(K, k2d, d_page, d_row, sl):
-    """K 行写回（页级两步 scatter，旋转后的行落盘）。"""
+def _scatter_rows_910(K, k2d, d_pages, d_rows, sl):
+    """K 行写回（旋转后的行落盘，全保守页级 scatter）。"""
     H = int(K.shape[2])
     krows = k2d.to(K.dtype).reshape(-1, H, K.shape[-1])  # [m, H, dim]
-    _page_rows_write(K, krows, d_page[sl], d_row[sl])
+    _page_rows_write(K, krows, d_pages[sl], d_rows[sl])
 
 
 def _rotate_rows(k2d, d2, worker, device, rotary_dim):
@@ -426,11 +443,14 @@ def _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
             fa, src_blocks, bs, page_rows, pages_per_block)
         if not s_pages:
             continue
-        s_page = torch.tensor(s_pages, device=K.device)
-        s_row = torch.tensor(s_rows, device=K.device)
-        d_page = torch.tensor(d_pages, device=K.device)
-        d_row = torch.tensor(d_rows, device=K.device)
-        dlt_t = torch.tensor(deltas, device=K.device)  # [n] int
+        # nz 路径（310P）维持 device 张量不变；910 路径行计划留在
+        # CPU 列表（零 D2H 同步，原视图上零批量索引 kernel）。
+        if nz:
+            s_page = torch.tensor(s_pages, device=K.device)
+            s_row = torch.tensor(s_rows, device=K.device)
+            d_page = torch.tensor(d_pages, device=K.device)
+            d_row = torch.tensor(d_rows, device=K.device)
+            dlt_t = torch.tensor(deltas, device=K.device)  # [n] int
 
         n = len(s_pages)
         chunk = _SURGERY_BATCH if _SURGERY_BATCH > 0 else n
@@ -439,15 +459,17 @@ def _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
             if nz:
                 K2, k2d, df, s3, d2 = _gather_rows_nz(
                     K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
-            else:
-                k2d, d2 = _gather_rows_910(
-                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
-            if bool((dlt_t[sl] != 0).any()):
-                k2d = _rotate_rows(k2d, d2, worker, K.device, rotary_dim)
-            if nz:
+                if bool((dlt_t[sl] != 0).any()):
+                    k2d = _rotate_rows(k2d, d2, worker, K.device,
+                                       rotary_dim)
                 K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
             else:
-                _scatter_rows_910(K, k2d, d_page, d_row, sl)
+                k2d, d2 = _gather_rows_910(
+                    K, V, s_pages, s_rows, d_pages, d_rows, deltas, sl)
+                if any(d != 0 for d in deltas[sl]):
+                    k2d = _rotate_rows(k2d, d2, worker, K.device,
+                                      rotary_dim)
+                _scatter_rows_910(K, k2d, d_pages, d_rows, sl)
 
 
 def _mamba_surgery(mr, mb):
@@ -506,11 +528,10 @@ def _verify_writeback(mr, fa, src_blocks, bs, page_rows, pages_per_block,
                 diff = float((K2.index_select(0, fd)
                               - K2.index_select(0, fs)).abs().max())
             else:
-                # 页级两步读（v2 交错视图上行级高级索引不安全，同
-                # _gather_rows_910 的坑；页缓冲单行取再作差）
-                Ks = K.index_select(0, torch.tensor([s_pg], device=K.device))
-                Kd = K.index_select(0, torch.tensor([d_pg], device=K.device))
-                diff = float((Kd[0, d_rw] - Ks[0, s_rw]).abs().max())
+                # 纯标量视图链读（零 kernel）：K[p] 页为连续子视图，
+                # [r] 行切片后作差——原视图上的 index_select 与高级
+                # 索引同险（用户构建实测异步炸 vector core）
+                diff = float((K[d_pg][d_rw] - K[s_pg][s_rw]).abs().max())
             if diff > 0.01:
                 verify["mismatch"] += 1
     if verify["checked"] == 0:
@@ -686,12 +707,14 @@ def cache_edit_snapshot(worker, spec_json: str):
 
 
 def _block_pages(T, b, ppb):
-    """块的页缓冲（stride 鲁棒读）。v2 交错视图上的切片 clone/
-    单点读与行级高级索引同险（部分 CANN 构建炸 vector core），
-    页级 index_select 为 310P/910 已验证的安全路径，且其产出即
-    新张量（与 clone 语义等价）。"""
-    idx = torch.arange(b * ppb, (b + 1) * ppb, device=T.device)
-    return T.index_select(0, idx)
+    """块的页缓冲（全保守读）。v2 交错视图上的切片 clone / 单点读 /
+    index_select 均与行级高级索引同险（部分构建异步炸 vector core，
+    507035 同步点背锅）——逐页标量索引 + copy_（memcpy 族）为实测
+    安全路径，且产出即新张量（与 clone 语义等价）。"""
+    buf = torch.empty(ppb, *T.shape[1:], dtype=T.dtype, device=T.device)
+    for i in range(ppb):
+        buf[i].copy_(T[b * ppb + i])
+    return buf
 
 
 def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
@@ -799,10 +822,10 @@ def cache_edit_sample(worker, spec_json: str):
     page_rows, ppb, nz = _fa_layout_of(worker, [li], bs)
 
     def _dims(t, page, row):
-        """布局无关：读取该 (页, token) 的向量（页级缓冲单点读——
-        v2 交错视图上的直接单点索引与高级索引同险）。"""
-        pg = t.index_select(
-            0, torch.tensor([page], device=t.device))[0]
+        """布局无关：读取该 (页, token) 的向量——标量页索引出连续
+        子视图（零 kernel）再行切片；原视图上的 index_select 与
+        高级索引同险（用户构建实测）。"""
+        pg = t[page]
         if nz:
             return pg[:, row, :].reshape(-1)
         return pg[row, 0]
