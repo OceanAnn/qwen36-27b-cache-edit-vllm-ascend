@@ -820,6 +820,49 @@ def _resolve_lenient(mr, li):
     return mr.kv_caches[li]
 
 
+def _fa_layers_filter(mr, fa):
+    """FA 组伪影过滤（宿主构建分组实测：GDN 层 layers.0.linear_attn
+    挂在 FA 组尾，且同层已在 mamba 组内——行手术数学对其无意义）。
+
+    逐层解析：FA 形态（4-D 同形对）保留；GDN 形态（conv 3-D 对）
+    剔除并双通道留痕（其 GDN 语义由 mamba 槽拷贝覆盖）；完全不可
+    解析仍按真错位拒绝（防线不变）。spec 原地重写 layer_indices/
+    layer_names，下游布局推导/预检/手术/自检/留痕自动一致。
+    """
+    if not fa or not fa.get("layer_indices"):
+        return fa
+    lis = list(fa["layer_indices"])
+    names = list(fa.get("layer_names") or [])
+    keep, keep_nm, dropped = [], [], []
+    for pos, li in enumerate(lis):
+        nm = names[pos] if pos < len(names) else None
+        kv = _ctx_pair(mr, li)
+        if kv is None:
+            kv = _raw_pair(mr, li)
+        if kv is not None and _pair_kind_ok(kv, "fa"):
+            keep.append(li)
+            keep_nm.append(nm)
+        elif kv is not None and _pair_kind_ok(kv, "mamba"):
+            dropped.append(f"li={li} name={nm!r} sig={_pair_sig(kv)}")
+        else:
+            _resolve_pair(mr, li, "fa")  # 真错位：完整取证随栈抛出
+            keep.append(li)              # 竞态兜底（不期望到达）
+            keep_nm.append(nm)
+    if lis and not keep:
+        raise RuntimeError(
+            "cache_edit: no operable FA layer in spec after artifact "
+            "filter - kv_caches misaddressing suspected")
+    if dropped:
+        line = (f"FA group artifact dropped (non-FA pair; mamba slot "
+                f"surgery covers them): {'; '.join(dropped)}")
+        logger.warning("cache_edit: %s", line)
+        print(f"[cache_edit] {line}", file=sys.stderr, flush=True)
+    fa["layer_indices"] = keep
+    if names:
+        fa["layer_names"] = keep_nm
+    return fa
+
+
 def _probe_resolution(mr, li, kind):
     """解析探测（只读，不抛）：(来源标签, 形状签名)——层错位排查的
     取证原语。来源：ctx=按名命中 / raw=位置兜底命中 /
@@ -928,13 +971,13 @@ def cache_edit_surgery(worker, spec_json: str):
     _, rotary_dim = _rope_cfg(worker)
     bs = spec.get("block_size", 1536)
     src_blocks = spec["src_blocks"]  # 链块号 → 物理块号
-    fa, mb = spec.get("full_attn"), spec.get("mamba")
+    fa = _fa_layers_filter(mr, spec.get("full_attn"))  # FA 组伪影剔除
+    mb = spec.get("mamba")
 
     # 层解析取证：plan 日志双通道直出 + 回执 resolve 字段（无 health
     # 端点环境的层错位定位通道；纯 CPU 元数据，零 kernel）
     resolve_stats, resolve_samples = _surgery_resolution_log(mr, fa, mb)
 
-    # 布局自适应 + 索引/布局预检（gather/scatter 上 NPU 之前完成）
     page_rows, pages_per_block, nz = _surgery_preflight(
         worker, spec, fa, bs, src_blocks)
 

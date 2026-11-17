@@ -251,6 +251,7 @@ data_ptr 实证与扁平项逐一吻合）。FA 段扁平顺序为
 | _rotate_rows/_inv_freq | 安全 | 纯连续张量数学（cos/sin/cat 与服务热路径同族） |
 | K/V 通道身份 | 正确 | S3 命中 + S9c 语义断言（弄反则生成乱码）实证 |
 | snapshot/compare/sample | 已全保守化 | _block_pages 逐页 copy_；_dims 标量页索引链 |
+| FA 组伪影（宿主构建分组把 GDN 层挂进 FA 组） | 已过滤 | _fa_layers_filter：GDN 形态组员剔除+留痕（其 GDN 语义由 mamba 槽拷贝覆盖）；完全不可解析仍拒绝 |
 | nz 路径（310P） | 维持原样 | _gather_rows_nz 单轴 index 系 310P 已验证，刻意不动 |
 | CPU 对拍（索引几何） | 全绿 | v1 连续 + v2 交错视图 × 分批钳位 × 同页多行 × 跨页目标，与高级索引基准逐位相等（14/14） |
 
