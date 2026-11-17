@@ -46,6 +46,37 @@ JOBS = [
      ]),
 ]
 
+# 0.30 基线（overlay-030）：旧树 = findings/030-port/orig030（0.30 上游
+# 原版快照）。与 0.25 口径的差异：api_server.py 挂载点迁
+# launchers/api_server/routers.py；protocol.py 退役（0.30 上游原生
+# session_id）；其余 4 改 + 7 新 + ascend 2 同款。
+JOBS_030 = [
+    ("vllm-cache-edit-030.patch",
+     os.path.join(ROOT, "findings", "030-port", "orig030", "vllm"),
+     os.path.join(ROOT, "overlay-030", "vllm"),
+     [
+         ("vllm/entrypoints/launchers/api_server/routers.py", False),
+         ("vllm/entrypoints/openai/chat_completion/api_router.py", False),
+         ("vllm/v1/engine/async_llm.py", False),
+         ("vllm/v1/engine/core.py", False),
+         ("vllm/v1/engine/core_client.py", False),
+         ("vllm/entrypoints/openai/cache_edit/__init__.py", True),
+         ("vllm/entrypoints/openai/cache_edit/api.py", True),
+         ("vllm/entrypoints/openai/cache_edit/flow.py", True),
+         ("vllm/entrypoints/openai/cache_edit/ledger.py", True),
+         ("vllm/entrypoints/openai/cache_edit/materialize.py", True),
+         ("vllm/entrypoints/openai/cache_edit/state.py", True),
+         ("vllm/v1/core/kv_cache_editor.py", True),
+     ]),
+    ("vllm-ascend-cache-edit-030.patch",
+     os.path.join(ROOT, "findings", "030-port", "orig030", "vllm-ascend"),
+     os.path.join(ROOT, "overlay-030", "vllm-ascend"),
+     [
+         ("vllm_ascend/worker/worker.py", False),
+         ("vllm_ascend/worker/cache_edit_ops.py", True),
+     ]),
+]
+
 
 def run(cmd, cwd):
     r = subprocess.run(cmd, cwd=cwd, capture_output=True,
@@ -101,7 +132,11 @@ def export(patch_name, old_root, new_root, files):
 
 
 def main():
-    for patch_name, old_root, new_root, files in JOBS:
+    suite = sys.argv[1] if len(sys.argv) > 1 else "025"
+    jobs = JOBS if suite in ("025", "") else JOBS_030
+    if suite not in ("025", "030", ""):
+        sys.exit(f"unknown suite {suite!r} (use 025|030)")
+    for patch_name, old_root, new_root, files in jobs:
         for rel, is_new in files:
             src = os.path.join(new_root, rel)
             if not os.path.exists(src):

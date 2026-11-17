@@ -1,0 +1,854 @@
+diff --git a/vllm_ascend/worker/cache_edit_ops.py b/vllm_ascend/worker/cache_edit_ops.py
+new file mode 100755
+index 0000000..b0dec41
+--- /dev/null
++++ b/vllm_ascend/worker/cache_edit_ops.py
+@@ -0,0 +1,811 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Ascend worker-side cache edit surgery (runs in each TP-rank worker).
++
++由 engine-core 侧的 ``vllm/v1/core/kv_cache_editor.py`` 经
++``executor.collective_rpc`` 触达各 TP rank；协议与张量语义继承自
++cache-edit 插件（api-optimize，vLLM 0.23 验证基线）并做了 0.25/混合
++硬件适配。
++
++张量布局（vllm-ascend 0.25 / Qwen3.6-27B TP=4，910B3 实测）：
++  kv_caches: list[64]，按 decoder layer 序号索引
++    - full attention 层（3,7,...,63）：[K, V]，各 [num_blocks*12, 128, 1, 256]
++      bf16；块 b 的 token t → flat_page = b*12 + (t%1536)//128,
++      row = (t%1536)%128，取 [flat_page, row, 0, :]
++      （页布局运行时从张量推导，见 _fa_layout——B3/B4 及不同构建通吃）
++    - GDN linear 层（其余 48 层）：[conv, ssm]
++      conv: [num_blocks, 3, 2560] bf16；ssm: [num_blocks, 12, 128, 128] fp32
++      槽位号 = mamba 组的 block_id
++
++手术（AMORTIZE）：
++  - full attn：K/V 行拷贝到新块；K 的 rotary 维对后缀行施加 R(-Δ)
++    （NeoX 半分配对）。行级协议用绝对源 token 号定位源页，天然支持
++    接缝块跨两个源块。
++  - GDN：状态槽整槽拷贝（保留对被删段的记忆 = 残影语义）
++
++910B3 → 910B4 可复用性红线（本模块是唯一的硬件耦合面）：
++  1. 布局全部运行时推导（_fa_layout），无硬编码页形状；
++  2. rope 常量从 model config 推导（缺失时回退已知值并打日志）；
++  3. 不做任何显存容量假设（块数/槽数全部来自实际张量形状）。
++"""
++
++import json
++import logging
++import os
++from typing import NamedTuple
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++# 回退常量（Qwen3.6-27B qwen3_5 实测值；正常路径从 model config 推导）
++_DEFAULT_THETA = 1e7          # Qwen3.6 rope base
++_DEFAULT_ROTARY_DIM = 64      # partial RoPE：仅前 64/256 维携带位置
++# 手术 gather/scatter 分批（行数）；0 = 不分批。控制 NPU 临存峰值。
++_SURGERY_BATCH = int(os.environ.get("CACHE_EDIT_SURGERY_BATCH", "0"))
++
++# 布局缓存：{id(model_runner): (theta, rotary_dim)}——每 worker 一次。
++_ROPE_CFG_CACHE = {}
++
++
++def _rope_cfg(worker):
++    """(theta, rotary_dim)——从 model config 推导，缺失回退已知值。
++
++    两个值是模型常数（与硬件无关），但上游化要求不硬编码。
++    推导失败只打一次 warning（不阻断——回退值对 Qwen3.6-27B 恒正确）。
++    """
++    mr = worker.model_runner
++    key = id(mr)
++    if key in _ROPE_CFG_CACHE:
++        return _ROPE_CFG_CACHE[key]
++    theta, rotary_dim = _DEFAULT_THETA, _DEFAULT_ROTARY_DIM
++    try:
++        mc = mr.vllm_config.model_config
++        hf = getattr(mc, "hf_config", None)
++        text_cfg = getattr(hf, "text_config", hf)
++        t = getattr(text_cfg, "rope_theta", None)
++        if t:
++            theta = float(t)
++        rd = getattr(text_cfg, "rotary_dim", None)
++        if rd:
++            rotary_dim = int(rd)
++    except Exception as e:  # pragma: no cover - 配置形态跨版本差异
++        logger.warning("cache_edit: rope config derivation failed (%r), "
++                       "falling back to theta=%s rotary_dim=%s",
++                       e, theta, rotary_dim)
++    if (theta, rotary_dim) != (_DEFAULT_THETA, _DEFAULT_ROTARY_DIM):
++        logger.info("cache_edit: rope cfg derived theta=%s rotary_dim=%s",
++                    theta, rotary_dim)
++    _ROPE_CFG_CACHE[key] = (theta, rotary_dim)
++    return theta, rotary_dim
++
++
++def _iter_kv(mr):
++    """展平 kv_caches 供形状采集：支持 list/dict × 单张量/[K,V] 对两代形态。"""
++    kvc = getattr(mr, "kv_caches", None)
++    if kvc is None:
++        return []
++    items = list(kvc.items()) if isinstance(kvc, dict) \
++        else list(enumerate(kvc))
++    out = []
++    for name, t in items:
++        if hasattr(t, "shape"):
++            out.append((str(name), t))
++        else:
++            try:  # [K, V] 对（vllm-ascend 布局）→ 展开为 name[0]/name[1]
++                for j, sub in enumerate(t):
++                    if hasattr(sub, "shape"):
++                        out.append((f"{name}[{j}]", sub))
++            except TypeError:
++                # 不可迭代且无 shape 的未知形态：不吞——probe 是诊断
++                # 通道，输出里少一项必须在日志可追溯（warning 留名与
++                # 类型；不炸，剩余层照常采集）
++                logger.warning(
++                    "cache_edit: unsupported kv_caches entry %r "
++                    "(type %s) skipped in shape collection",
++                    name, type(t).__name__)
++    return out
++
++
++def cache_edit_probe(worker):
++    """各 rank 的 kv_caches 张量形状/dtype 报告（部署诊断/health 端点用）。"""
++    mr = worker.model_runner
++    out = {"rank": worker.rank if hasattr(worker, "rank") else -1,
++           "kv_caches_type": type(getattr(mr, "kv_caches", None)).__name__}
++    theta, rotary_dim = _rope_cfg(worker)
++    out["rope"] = {"theta": theta, "rotary_dim": rotary_dim}
++    shapes = {}
++    for name, t in _iter_kv(mr):
++        if hasattr(t, "shape"):
++            shapes.setdefault((tuple(t.shape), str(t.dtype)), []).append(str(name))
++    out["kv_caches"] = [
++        {"shape": list(s), "dtype": d, "count": len(n), "names": n[:4]}
++        for (s, d), n in shapes.items()]
++    # 布局组织模式（v2 model runner：扁平 kv_caches，手术走层名映射垫片）
++    try:
++        kvc = getattr(mr, "kv_caches", None)
++        flat = kvc is not None and len(kvc) > 0 and hasattr(kvc[0], "shape")
++    except Exception:
++        flat = False
++    out["kv_layout_mode"] = "v2-flat" if flat else "v1-layered"
++    return json.dumps(out)
++
++
++_INV_FREQ_CACHE = {}
++
++
++def _inv_freq(worker, device):
++    """inv_freq [half] 张量（每进程缓存一次，逐行旋转复用）。"""
++    theta, rotary_dim = _rope_cfg(worker)
++    half = rotary_dim // 2
++    key = f"{device}:{half}:{theta}"
++    if key not in _INV_FREQ_CACHE:
++        inv = [1.0 / (theta ** (2.0 * i / rotary_dim)) for i in range(half)]
++        _INV_FREQ_CACHE[key] = torch.tensor(inv, dtype=torch.float32,
++                                            device=device)
++    return _INV_FREQ_CACHE[key]
++
++
++def _fa_layout(worker, fa, bs):
++    """从实际张量推导 full-attn 页布局（跨构建/跨硬件自适应）。
++
++    vllm-ascend 的 K/V 张量布局由构建/内核配置决定：
++      - 910B3/B4 pip 构建（0.23/0.25 实测）：K = [num_blocks*12, 128, 1, 256]
++        （12 个 128-token kernel 子页/块）→ page_rows=128, pages_per_block=12
++      - 910 多 KV 头（TP=2 实测）：K = [pages, 128, H, 256]，H=每 rank
++        KV 头数（TP=4→1、TP=2→2）——行向量 = 头维拼接（H×dim 整行
++        拷贝；RoPE 角度仅依赖 token 位置，各头同角，旋转按 [m*H, dim]
++        展平逐行做）
++      - 无子页展开的构建：K = [num_blocks, bs, 1, 256] → pages_per_block=1
++      - 310P3（v0.26.0rc1-310p 实测，W8A8/TP4）：K = [num_blocks*14, 16, 64, 16]
++        ——页矩阵 [tokens=64, dim=256] 的 NZ 分块形态：token 轴在 dim 2，
++        256 维拆 16×16 环在 token 轴两侧（d//16 在前、d%16 在后），逐
++        token 向量 = K[p, :, t, :].reshape(-1)（(d//16)*16 + d%16 = d，
++        自然 dim 序）→ page_rows=64, pages_per_block=bs//64
++    返回 (page_rows, pages_per_block, nz)；flat_page = 物理块 × pages_per_block
++    + off // page_rows，row = off % page_rows。布局不支持时明确报错。
++    """
++    mr = worker.model_runner
++    li0 = fa["layer_indices"][0]
++    K0 = mr.kv_caches[li0][0]
++    shape = tuple(int(x) for x in K0.shape)
++    nz = False
++    if len(shape) == 4 and shape[3] == 16 and bs % shape[2] == 0:
++        nz = True                                 # 310P NZ: [pages, dim/16, rows, 16]
++        page_rows = shape[2]
++    elif len(shape) == 4 and shape[2] >= 1 and shape[3] > 16:
++        page_rows = shape[1]          # 910 家族: [pages, rows, kv_heads, dim]
++    else:
++        raise RuntimeError(
++            f"unsupported K layout {shape} (expected 4-D "
++            "[pages, rows, kv_heads, dim] (910, heads>=1) or NZ "
++            "[pages, dim/16, rows, 16] (310P) "
++            "- probe: /v1/cache/edit/health workers")
++    if page_rows <= 0 or bs % page_rows != 0:
++        raise RuntimeError(
++            f"layout mismatch: block_size {bs} not divisible by page_rows "
++            f"{page_rows} (K {shape}) - probe: /v1/cache/edit/health workers")
++    return page_rows, max(1, bs // page_rows), nz
++
++
++def _fa_layout_of(worker, layer_indices, bs):
++    """(page_rows, pages_per_block, nz)——布局判定唯一入口（非手术路径用）。
++
++    对账/抽样等路径禁止用形状启发自判 nz（如 dim()==4 and
++    shape[2]!=1——910 多 KV 头 H>1 时 shape[2]=H≠1 会被误判成 NZ，
++    走 NZ permute 读法直接错账甚至越界）；一切以手术路径的
++    _fa_layout 同源判定为准。
++    """
++    return _fa_layout(worker, {"layer_indices": layer_indices}, bs)
++
++
++def _preflight_fa(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
++                  diag, errs):
++    """full-attn 拷贝计划预检（页/行越界 + 块映射有效性；diag 留痕）。"""
++    li0 = fa["layer_indices"][0]
++    K0, V0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
++    diag["fa_layer0"] = {"layer": li0, "shape": list(K0.shape),
++                         "dtype": str(K0.dtype),
++                         "v_shape": list(V0.shape)}
++    if pages_per_block > 1 and K0.shape[0] % pages_per_block != 0:
++        errs.append(
++            f"layout mismatch suspected: K dim0={K0.shape[0]} not "
++            f"divisible by pages_per_block={pages_per_block}")
++    mx_s = mx_d = mx_sr = mx_dr = -1
++    bad = []
++    for c in fa["copies"]:
++        db = c["dst_block"] * pages_per_block
++        if db + pages_per_block > K0.shape[0]:
++            bad.append(("dst_block", c["dst_block"]))
++        for sp, dr in zip(c["src_abs"], c["dst_rows"]):
++            cb, off = divmod(int(sp), bs)
++            if cb >= len(src_blocks):
++                bad.append(("src_chain_blk", cb))
++                continue
++            spg = src_blocks[cb] * pages_per_block + off // page_rows
++            mx_s, mx_d = max(mx_s, spg), max(mx_d, db + dr // page_rows)
++            mx_sr, mx_dr = max(mx_sr, off % page_rows), \
++                max(mx_dr, dr % page_rows)
++    diag["fa_max_src_page"], diag["fa_max_dst_page"] = mx_s, mx_d
++    if mx_s >= K0.shape[0] or mx_d >= K0.shape[0]:
++        errs.append(f"full-attn page OOB: max_src={mx_s} max_dst={mx_d}"
++                    f" >= K dim0={K0.shape[0]}")
++    row_bound = K0.shape[2] if nz else K0.shape[1]   # token 轴
++    if max(mx_sr, mx_dr) >= row_bound:
++        errs.append(f"full-attn row OOB: max_row={max(mx_sr, mx_dr)}"
++                    f" >= row bound={row_bound} (K {list(K0.shape)})")
++    if bad:
++        errs.append(f"block mapping invalid: {bad[:8]}")
++
++
++def _preflight_mamba(mr, mb, diag, errs):
++    """mamba 槽位预检（src/dst 槽均须在张量槽数内）。"""
++    g0 = mb["groups"][0]
++    li0 = g0["layer_indices"][0]
++    conv0, ssm0 = mr.kv_caches[li0][0], mr.kv_caches[li0][1]
++    diag["mamba_layer0"] = {"layer": li0, "conv_shape": list(conv0.shape),
++                            "ssm_shape": list(ssm0.shape)}
++    for g in mb["groups"]:
++        if max(g["src_slot"], g["dst_slot"]) >= conv0.shape[0]:
++            errs.append(f"mamba slot OOB: src={g['src_slot']} "
++                        f"dst={g['dst_slot']} >= slots="
++                        f"{conv0.shape[0]}")
++            break
++
++
++def _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block,
++               nz=False):
++    """CPU 侧索引/布局预检（防 vector core 崩溃）。
++
++    任何索引送上 NPU 前先在此校验边界——不匹配时抛 RuntimeError 并
++    dump 形状与越界值（可诊断），而不是 vector core 异常炸掉整个 serve。
++
++    返回 diag dict（探针/日志用）；violation 抛 RuntimeError。
++    """
++    mr = worker.model_runner
++    fa = spec.get("full_attn")
++    mb = spec.get("mamba")
++    errs, diag = [], {"page_rows": page_rows,
++                      "pages_per_block": pages_per_block,
++                      "block_size": bs, "n_src_blocks": len(src_blocks)}
++    if fa and fa.get("copies"):
++        _preflight_fa(mr, fa, src_blocks, bs, page_rows, pages_per_block,
++                      nz, diag, errs)
++    if mb and mb.get("groups"):
++        _preflight_mamba(mr, mb, diag, errs)
++    if errs:
++        raise RuntimeError(
++            "cache_edit_surgery PREFLIGHT FAILED (host-side layout/bounds "
++            f"check): {errs} | diag={json.dumps(diag)}")
++    return diag
++
++
++def _phys_page(src_abs_val, src_blocks, bs, pages_per_block, page_rows):
++    """绝对源 token 号 → (物理页, 行)。链块号经 src_blocks 映射。"""
++    chain_blk, off = divmod(int(src_abs_val), bs)
++    phys = src_blocks[chain_blk]
++    return (phys * pages_per_block + off // page_rows,
++            off % page_rows)
++
++
++def _fa_row_plan(fa, src_blocks, bs, page_rows, pages_per_block):
++    """合并本层全部 copies 的行计划，一次 gather→rotate→scatter。
++
++    新块彼此互不相交、源块只读，批量无读写冲突。
++    返回 (源页, 源行, 目标页, 目标行, 旋转量) 五个等长列表。
++    """
++    s_pages, s_rows, d_pages, d_rows, deltas = [], [], [], [], []
++    for c in fa["copies"]:
++        db = c["dst_block"] * pages_per_block
++        for sp, dr, dlt in zip(c["src_abs"], c["dst_rows"], c["deltas"]):
++            spg, srw = _phys_page(sp, src_blocks, bs, pages_per_block,
++                                  page_rows)
++            s_pages.append(spg)
++            s_rows.append(srw)
++            d_pages.append(db + dr // page_rows)
++            d_rows.append(dr % page_rows)
++            deltas.append(dlt)
++    return s_pages, s_rows, d_pages, d_rows, deltas
++
++
++def _gather_rows_nz(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
++    """310P NZ 路径 gather（K = [pages, dim/16, tokens, 16]）。
++
++    非相邻高级索引（K[p, :, t, :]）在 torch_npu 2.10（310P）上会触
++    发未注册流算子——aclrtAllocatorGetByStream 报 "stream is not
++    registered with any allocator"（EH0012，异步炸在后续 prefill 的
++    ReshapeCacheOperation）。改为展平单轴 index_select/index_copy_
++    （注册算子族，与 910 路径同族）：(p, a, t) → 平铺行
++    (p*a16 + a)*pr + t；token 的 dim 向量 = a16 行 × 16 元素，行主
++    序展开即自然 dim 序（(d//16)*16+d%16=d）。
++
++    返回 (K2 展平视图, k2d[m,dim] fp32, df 写回行号, s3, d2[m])；
++    V 通道同步整行拷贝。
++    """
++    a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
++    K2 = K.view(-1, s3)
++    V2 = V.view(-1, s3)
++    ar = torch.arange(a16, device=K.device)
++    sf = ((s_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
++          + s_row[sl].unsqueeze(1)).reshape(-1)
++    df = ((d_page[sl].unsqueeze(1) + ar.unsqueeze(0)) * pr
++          + d_row[sl].unsqueeze(1)).reshape(-1)
++    V2.index_copy_(0, df, V2.index_select(0, sf))
++    k2d = K2.index_select(0, sf).reshape(
++        -1, a16 * s3).to(torch.float32)      # [m, dim]
++    return K2, k2d, df, s3, dlt_t[sl].float()
++
++
++def _gather_rows_910(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
++    """910 家族 gather + V 行拷贝（stride 鲁棒版）。
++
++    v2 model runner 的 K/V 是 as_strided 交错视图（K/V 逐页共享大池，
++    页 stride 非物理连续）——对它做行级高级索引（K[p,r]）在部分
++    CANN/torch_npu 构建上炸 vector core（aivec timeout/trap，同
++    310P NZ 高级索引坑族）。改用页级两步法：index_select 取连续页
++    缓冲，行级读写全部落在连续小张量上；写回经 _page_rows_write 的
++    页级 index_copy_（310P 已验证的算子族）。v1 连续张量上语义
++    逐位等价（多两次页级拷贝，页数级 MB，开销可忽略）。
++
++    返回 (k2d[m*H,dim] fp32, d2[m*H])；K 写回由 _scatter_rows_910 承接。
++    """
++    H = int(K.shape[2])
++    Ks = K.index_select(0, s_page[sl])        # 源页缓冲 [m, rows, H, dim]
++    ar = torch.arange(Ks.shape[0], device=K.device)
++    k3 = Ks[ar, s_row[sl]]                    # [m, H, dim]（连续缓冲行读）
++    m2 = k3.shape[0]
++    k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
++    d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
++          .reshape(-1).float())               # [m*H]
++    Vs = V.index_select(0, s_page[sl])
++    _page_rows_write(V, Vs[ar, s_row[sl]], d_page[sl], d_row[sl])
++    return k2d, d2
++
++
++def _page_rows_write(T, vals, pages, rows_idx):
++    """页级行写回（stride 鲁棒 scatter，K/V 通道共用）。
++
++    vals[m, ...] 与 (pages[m], rows_idx[m]) 一一对应；唯一页缓冲
++    内同页多行合并（(页,行) 对唯一由手术块几何保证）。绕开对原
++    视图的行级高级索引 setitem——v2 交错视图上正是 vector core
++    崩溃点；index_select/index_copy_ 为 310P 坑已验证算子族。
++    """
++    uniq, inv = torch.unique(pages, return_inverse=True)
++    Tbuf = T.index_select(0, uniq)               # 唯一页现状 [U,...]
++    Tbuf[inv, rows_idx] = vals                   # 行级写（连续缓冲上）
++    T.index_copy_(0, uniq, Tbuf)
++
++
++def _scatter_rows_910(K, k2d, d_page, d_row, sl):
++    """K 行写回（页级两步 scatter，旋转后的行落盘）。"""
++    H = int(K.shape[2])
++    krows = k2d.to(K.dtype).reshape(-1, H, K.shape[-1])  # [m, H, dim]
++    _page_rows_write(K, krows, d_page[sl], d_row[sl])
++
++
++def _rotate_rows(k2d, d2, worker, device, rotary_dim):
++    """逐行旋转 R(−Δ)：delta=0 的前缀行角度为 0 → cos=1/sin=0，自然
++    恒等，无需 mask；多段合并的行各自带累计 Δ。"""
++    half = rotary_dim // 2
++    inv = _inv_freq(worker, device)  # [half]
++    ang = (-d2[:, None]) * inv[None, :]  # [m2, half]
++    c = torch.cos(ang)
++    s = torch.sin(ang)
++    x1, x2 = k2d[:, :half], k2d[:, half:rotary_dim]
++    x1n = x1 * c - x2 * s
++    x2n = x1 * s + x2 * c
++    return torch.cat([x1n, x2n, k2d[:, rotary_dim:]], dim=-1)
++
++
++def _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
++                worker, rotary_dim):
++    """full-attn 各层批量行手术（行计划合并 + 按 _SURGERY_BATCH 分批，
++    控制 NPU 临存峰值）。"""
++    if not fa:
++        return
++    for li in fa["layer_indices"]:
++        K, V = mr.kv_caches[li][0], mr.kv_caches[li][1]
++        s_pages, s_rows, d_pages, d_rows, deltas = _fa_row_plan(
++            fa, src_blocks, bs, page_rows, pages_per_block)
++        if not s_pages:
++            continue
++        s_page = torch.tensor(s_pages, device=K.device)
++        s_row = torch.tensor(s_rows, device=K.device)
++        d_page = torch.tensor(d_pages, device=K.device)
++        d_row = torch.tensor(d_rows, device=K.device)
++        dlt_t = torch.tensor(deltas, device=K.device)  # [n] int
++
++        n = len(s_pages)
++        chunk = _SURGERY_BATCH if _SURGERY_BATCH > 0 else n
++        for i in range(0, n, chunk):
++            sl = slice(i, i + chunk)
++            if nz:
++                K2, k2d, df, s3, d2 = _gather_rows_nz(
++                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
++            else:
++                k2d, d2 = _gather_rows_910(
++                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
++            if bool((dlt_t[sl] != 0).any()):
++                k2d = _rotate_rows(k2d, d2, worker, K.device, rotary_dim)
++            if nz:
++                K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
++            else:
++                _scatter_rows_910(K, k2d, d_page, d_row, sl)
++
++
++def _mamba_surgery(mr, mb):
++    """GDN 状态槽整槽拷贝（保留对被删段的记忆 = 残影语义）。"""
++    if not mb:
++        return
++    for g in mb["groups"]:
++        src, dst = g["src_slot"], g["dst_slot"]
++        for li in g["layer_indices"]:
++            conv, ssm = mr.kv_caches[li][0], mr.kv_caches[li][1]
++            conv[dst].copy_(conv[src])
++            ssm[dst].copy_(ssm[src])
++
++
++def _surgery_preflight(worker, spec, fa, bs, src_blocks):
++    """布局自适应（_fa_layout）+ 索引/布局预检（_preflight）：任何
++    gather/scatter 上 NPU 之前完成（CPU 侧纯形状校验，零 kernel）。
++
++    返回 (page_rows, pages_per_block, nz)。
++    """
++    if fa and fa.get("copies"):
++        page_rows, pages_per_block, nz = _fa_layout(worker, fa, bs)
++    else:
++        page_rows, pages_per_block, nz = 128, max(1, bs // 128), False
++    _preflight(worker, spec, src_blocks, bs, page_rows, pages_per_block, nz)
++    return page_rows, pages_per_block, nz
++
++
++def _verify_writeback(mr, fa, src_blocks, bs, page_rows, pages_per_block,
++                      nz):
++    """写回自检（第一层，前缀行应逐位等于源行）。"""
++    verify = {"checked": 0, "mismatch": 0}
++    if not (fa and fa["copies"]):
++        return verify
++    li0 = fa["layer_indices"][0]
++    K = mr.kv_caches[li0][0]
++    c = fa["copies"][0]
++    for sp, dr in zip(c["src_abs"], c["dst_rows"]):
++        s_pg, s_rw = _phys_page(sp, src_blocks, bs, pages_per_block,
++                                page_rows)
++        d_pg = c["dst_block"] * pages_per_block + dr // page_rows
++        d_rw = dr % page_rows
++        verify["checked"] += 1
++        if verify["checked"] <= 64:
++            if nz:
++                # 展平单轴读（同上：避开非相邻高级索引的未注册流算子）
++                a16, pr, s3 = K.shape[1], K.shape[2], K.shape[3]
++                K2 = K.view(-1, s3)
++                offs = torch.arange(a16, device=K.device) * pr
++                fs = (torch.tensor([s_pg * a16 * pr + s_rw],
++                                   device=K.device).unsqueeze(1)
++                      + offs).reshape(-1)
++                fd = (torch.tensor([d_pg * a16 * pr + d_rw],
++                                   device=K.device).unsqueeze(1)
++                      + offs).reshape(-1)
++                diff = float((K2.index_select(0, fd)
++                              - K2.index_select(0, fs)).abs().max())
++            else:
++                # 页级两步读（v2 交错视图上行级高级索引不安全，同
++                # _gather_rows_910 的坑；页缓冲单行取再作差）
++                Ks = K.index_select(0, torch.tensor([s_pg], device=K.device))
++                Kd = K.index_select(0, torch.tensor([d_pg], device=K.device))
++                diff = float((Kd[0, d_rw] - Ks[0, s_rw]).abs().max())
++            if diff > 0.01:
++                verify["mismatch"] += 1
++    if verify["checked"] == 0:
++        verify["note"] = "seam block has no prefix rows"
++    return verify
++
++
++def _collect_layer_names(spec):
++    """spec → {layer_idx: layer_name}（v2 映射用；无 names 时返回空）。"""
++    names = {}
++    fa = (spec or {}).get("full_attn") or {}
++    for li, nm in zip(fa.get("layer_indices") or [],
++                      fa.get("layer_names") or []):
++        if nm:
++            names[int(li)] = nm
++    mb = (spec or {}).get("mamba") or {}
++    for g in mb.get("groups") or []:
++        for li, nm in zip(g.get("layer_indices") or [],
++                          g.get("layer_names") or []):
++            if nm:
++                names[int(li)] = nm
++    return names
++
++
++class _LayerKV:
++    """v1 语义层索引视图：li → ctx 绑定的通道对（v2 专用）。
++
++    kv = forward_context[name].kv_cache（bind_kv_cache 绑定的
++    [K, V] / [conv, ssm]）——与 v1 的 kv_caches[li] 同构，手术
++    代码无需感知。名字缺失/未绑定时回退原生索引并留痕。
++    """
++
++    def __init__(self, shim):
++        self._shim = shim
++
++    def __getitem__(self, li):
++        name = self._shim._names.get(li)
++        ent = self._shim._ctx.get(name) if name else None
++        kv = getattr(ent, "kv_cache", None)
++        if (isinstance(kv, (list, tuple)) and len(kv) >= 2
++                and hasattr(kv[0], "shape") and hasattr(kv[1], "shape")):
++            return kv
++        logger.warning(
++            "cache_edit: v2 layer map miss (li=%s name=%r); "
++            "raw-index fallback may misaddress", li, name)
++        return self._shim._raw.kv_caches[li]
++
++
++class _MRShim:
++    """model_runner 垫片：v2 扁平 kv_caches → v1 层索引语义。
++
++    v2（VLLM_USE_V2_MODEL_RUNNER=1，GPUModelRunner 系）：kv_caches 是
++    allocate_kv_cache 的扁平 values()（每层每通道一项、项=单张量），
++    ``kv_caches[li][0]`` 会取到某层单通道的首页张量（3-D）。检测判据
++    运行时自证：v1 首项是 [K, V] 对（无 shape），v2 首项直接是张量。
++    判定失败或 spec 未随行层名时透传原生（v1 零行为变化）。
++    """
++
++    def __init__(self, worker, spec):
++        self._raw = worker.model_runner
++        names = _collect_layer_names(spec)
++        kvc = getattr(self._raw, "kv_caches", None)
++        try:
++            flat = kvc is not None and len(kvc) > 0 \
++                and hasattr(kvc[0], "shape")
++        except Exception:
++            flat = False
++        if flat and names:
++            ctx = getattr(getattr(self._raw, "compilation_config", None),
++                         "static_forward_context", None)
++            self._ctx = ctx if ctx else {}
++            self._names = names
++        else:
++            self._ctx = None
++            self._names = None
++
++    def __getattr__(self, attr):
++        return getattr(object.__getattribute__(self, "_raw"), attr)
++
++    @property
++    def kv_caches(self):
++        if self._ctx is None:
++            return object.__getattribute__(self, "_raw").kv_caches
++        return _LayerKV(self)
++
++
++class _WorkerShim:
++    """worker 垫片：model_runner 换 _MRShim，其余属性（rank 等）透传。"""
++
++    def __init__(self, worker, spec):
++        object.__setattr__(self, "_worker", worker)
++        object.__setattr__(self, "model_runner", _MRShim(worker, spec))
++
++    def __getattr__(self, attr):
++        return getattr(object.__getattribute__(self, "_worker"), attr)
++
++
++def cache_edit_surgery(worker, spec_json: str):
++    """执行手术（本 rank 分片）。spec 由 engine-core 侧 editor 构造：
++
++    {
++      "delta": int,           # 总删除量（多段合并时为 ΣΔ，仅回执用）
++      "full_attn": {
++        "layer_indices": [3,7,...,63],
++        "copies": [
++          {"dst_block": int,
++           "src_abs":   [int,...],   # 每行的绝对源 token 号（原流坐标）
++           "dst_rows":  [int,...],   # 目标块内行号 0..1535
++           "deltas":    [int,...]}   # 每行旋转量（0=前缀行，恒等）
++        ]
++      },
++      "mamba": {
++        "groups": [
++          {"layer_indices": [0,4,...], "src_slot": int, "dst_slot": int}
++        ]
++      }
++    }
++    """
++    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
++    mr = worker.model_runner
++    _, rotary_dim = _rope_cfg(worker)
++    delta = spec["delta"]
++    bs = spec.get("block_size", 1536)
++    src_blocks = spec["src_blocks"]  # 链块号 → 物理块号（分配顺序决定）
++    fa = spec.get("full_attn")
++    mb = spec.get("mamba")
++
++    # 布局自适应 + 索引/布局预检（任何 gather/scatter 上 NPU 之前完成）
++    page_rows, pages_per_block, nz = _surgery_preflight(
++        worker, spec, fa, bs, src_blocks)
++
++    _fa_surgery(mr, fa, src_blocks, bs, page_rows, pages_per_block, nz,
++                worker, rotary_dim)
++    _mamba_surgery(mr, mb)
++    torch.npu.synchronize()
++
++    # ---- 写回自检（第一层，前缀行应逐位等于源行） ----
++    verify = _verify_writeback(mr, fa, src_blocks, bs, page_rows,
++                               pages_per_block, nz)
++    return json.dumps({"status": "ok", "delta": delta,
++                       "fa_copies": len(fa["copies"]) if fa else 0,
++                       "mamba_groups": len(mb["groups"]) if mb else 0,
++                       "verify": verify})
++
++
++# ---------------- 验证辅助：K/V 快照与对账（按逻辑块号键控） ----------------
++_SNAP = {}
++
++
++def cache_edit_snapshot(worker, spec_json: str):
++    """克隆指定逻辑块的 K 与 V（attention 层）做后续对账。
++
++    spec: {"blocks": {"<逻辑块号>": 物理块id, ...}, "layer_indices": [...],
++           "layer_names": [...], "block_size": int}——layer_indices 须为
++           full-attn 层（布局推导需要其 4-D K 张量）。
++    """
++    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
++    mr = worker.model_runner
++    bs = spec.get("block_size", 1536)
++    ppb = _pages_per_block(worker, spec["layer_indices"][0], bs)
++    for li in spec["layer_indices"]:
++        KV = mr.kv_caches[li]
++        _SNAP[li] = {
++            int(j): tuple(
++                _block_pages(KV[t], int(b), ppb)
++                for t in (0, 1))
++            for j, b in spec["blocks"].items()}
++    torch.npu.synchronize()
++    return json.dumps({"status": "ok", "layers": len(_SNAP),
++                       "blocks": sum(len(v) for v in _SNAP.values())})
++
++
++def _block_pages(T, b, ppb):
++    """块的页缓冲（stride 鲁棒读）。v2 交错视图上的切片 clone/
++    单点读与行级高级索引同险（部分 CANN 构建炸 vector core），
++    页级 index_select 为 310P/910 已验证的安全路径，且其产出即
++    新张量（与 clone 语义等价）。"""
++    idx = torch.arange(b * ppb, (b + 1) * ppb, device=T.device)
++    return T.index_select(0, idx)
++
++
++def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
++    """每块的 kernel 子页数（布局自适应；fa_layer 须为 full-attn 层号）。"""
++    return _fa_layout_of(worker, [fa_layer], bs)[1]
++
++
++class _CmpCfg(NamedTuple):
++    """对账比较配置（块几何 + 容差；_compare_block/_compare_channel
++    传参收敛为单对象，形参 ≤10 规约）。"""
++    bs: int
++    ppb: int
++    page_rows: int
++    tol: float
++    nz: bool
++
++
++def _compare_channel(cur, ref, seam, tag, cfg, dim_elems, acc):
++    """单通道（K 或 V）逐行对账，累计 acc[tag+pre/suf] = [max, bad, elems]。"""
++    d = (cur - ref).abs()
++    for r in range(cfg.bs):
++        page, row = r // cfg.page_rows, r % cfg.page_rows
++        dr = d[page, row]        # 910: [1,dim]；NZ: [dim]
++        a = acc.setdefault(tag + ("pre" if r < seam else "suf"),
++                           [0.0, 0, 0])
++        a[0] = max(a[0], float(dr.max()))
++        a[1] += int((dr > cfg.tol).sum())
++        a[2] += dim_elems
++
++
++def _compare_block(KV, snap, j, b, seam, cfg, acc):
++    """单逻辑块对账：K/V 双通道 × 前缀/后缀行的 (max, bad, elems) 累计。"""
++    for t in (0, 1):
++        cur = _block_pages(KV[t], b, cfg.ppb).to(torch.float32)
++        ref = snap[j][t].to(torch.float32)
++        if cfg.nz:
++            # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
++            #（permute 后 reshape 行主序 = 自然 dim 序，与手术口径一致）
++            s1, s3 = cur.shape[1], cur.shape[3]
++            cur = cur.permute(0, 2, 1, 3).reshape(cfg.ppb, -1, s1 * s3)
++            ref = ref.permute(0, 2, 1, 3).reshape(cfg.ppb, -1, s1 * s3)
++            dim_elems = s1 * s3
++        else:
++            # 910：行向量 = 头维拼接 [H, dim]（H=1 时与旧值一致）
++            dim_elems = KV[t].shape[2] * KV[t].shape[-1]
++        _compare_channel(cur, ref, seam, "k" if t == 0 else "v",
++                         cfg, dim_elems, acc)
++
++
++def cache_edit_compare(worker, spec_json: str):
++    """对比当前逻辑块的 K/V（[0]/[1] 两通道）与快照。
++
++    spec: {"blocks": {"<逻辑块号>": 物理块id},
++           "seams": {"<逻辑块号>": 接缝行号},
++           "layer_indices": [...], "layer_names": [...], "tol": 0.5}
++    返回逐层 {k_prefix_bad, k_suffix_bad, v_prefix_bad, v_suffix_bad, ...}
++    """
++    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
++    mr = worker.model_runner
++    seams = {int(k): v for k, v in spec.get("seams", {}).items()}
++    tol = spec.get("tol", 0.5)
++    bs = spec.get("block_size", 1536)
++    li0 = spec["layer_indices"][0]
++    page_rows, ppb, nz = _fa_layout_of(worker, [li0], bs)
++    cfg = _CmpCfg(bs=bs, ppb=ppb, page_rows=page_rows, tol=tol, nz=nz)
++    out, n_cmp = {}, 0
++    for li in spec["layer_indices"]:
++        KV = mr.kv_caches[li]
++        snap = _SNAP.get(li)
++        if snap is None:
++            continue
++        acc = {}
++        for j, b in spec["blocks"].items():
++            j, b = int(j), int(b)
++            if j not in snap:
++                continue
++            n_cmp += 1
++            _compare_block(KV, snap, j, b, seams.get(j, 0), cfg, acc)
++        out[li] = {k: {"max": round(v[0], 4),
++                       "bad_frac": round(v[1] / v[2], 6) if v[2] else None}
++                   for k, v in acc.items()}
++    first = next(iter(_SNAP), None)
++    return json.dumps({"compared": n_cmp, "tol": tol, "per_layer": out,
++                       "debug": {"snap_layers": len(_SNAP),
++                                 "snap_blocks_l0": len(_SNAP[first])
++                                 if first is not None else 0,
++                                 "req_blocks": spec["blocks"],
++                                 "seams": spec.get("seams")}})
++
++
++def cache_edit_sample(worker, spec_json: str):
++    """抽样 dump：当前块与快照对应行的若干维（诊断差异结构）。
++
++    spec: {"blocks": {"<逻辑块号>": 物理块id}, "rows": [...块内行号...],
++           "layer": int, "layer_names": [...]}
++    """
++    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
++    mr = worker.model_runner
++    li = spec["layer"]
++    KV = mr.kv_caches[li]
++    snap = _SNAP.get(li, {})
++    bs = spec.get("block_size", 1536)
++    page_rows, ppb, nz = _fa_layout_of(worker, [li], bs)
++
++    def _dims(t, page, row):
++        """布局无关：读取该 (页, token) 的向量（页级缓冲单点读——
++        v2 交错视图上的直接单点索引与高级索引同险）。"""
++        pg = t.index_select(
++            0, torch.tensor([page], device=t.device))[0]
++        if nz:
++            return pg[:, row, :].reshape(-1)
++        return pg[row, 0]
++
++    out = {"layer": li, "rows": {}}
++    for j, b in spec["blocks"].items():
++        j, b = int(j), int(b)
++        ref = snap.get(j)
++        for r in spec["rows"]:
++            page, row = r // page_rows, r % page_rows
++            cur0 = [round(float(_dims(KV[0], b * ppb + page, row)[i]), 3)
++                    for i in (0, 31, 32, 63, 200)]
++            ent = {"curK": cur0}
++            if ref is not None:
++                rv = [round(float(_dims(ref[0], page, row)[i]), 3)
++                      for i in (0, 31, 32, 63, 200)]
++                ent["snapK"] = rv
++                cur1 = [round(float(_dims(KV[1], b * ppb + page, row)[i]), 3)
++                        for i in (0, 200)]
++                ent["curV"] = cur1
++                ent["snapV"] = [round(float(_dims(ref[1], page, row)[i]), 3)
++                                for i in (0, 200)]
++            out["rows"][f"blk{j}_r{r}"] = ent
++    return json.dumps(out)
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index 670a0ba..04eb6f4 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -1343,6 +1343,32 @@ class NPUWorker(WorkerBase):
+             logger.error("query NPU card %s fail: %s", self.local_rank, e)
+         return
+ 
++    # ------------------------------------------------------------------
++    # Cache edit surgery（cache-edit-invasive；经 EngineCore 侧
++    # vllm/v1/core/kv_cache_editor.py 的 collective_rpc 触达各 TP rank）。
++    # 实现见 cache_edit_ops.py——硬件耦合面收敛在该模块（布局运行时推导，
++    # 910B3/B4 通吃）。JSON 字符串协议与引擎侧 kv_cache_editor 对齐。
++    # ------------------------------------------------------------------
++    def cache_edit_probe(self) -> str:
++        from vllm_ascend.worker import cache_edit_ops
++        return cache_edit_ops.cache_edit_probe(self)
++
++    def cache_edit_surgery(self, spec_json: str) -> str:
++        from vllm_ascend.worker import cache_edit_ops
++        return cache_edit_ops.cache_edit_surgery(self, spec_json)
++
++    def cache_edit_snapshot(self, spec_json: str) -> str:
++        from vllm_ascend.worker import cache_edit_ops
++        return cache_edit_ops.cache_edit_snapshot(self, spec_json)
++
++    def cache_edit_compare(self, spec_json: str) -> str:
++        from vllm_ascend.worker import cache_edit_ops
++        return cache_edit_ops.cache_edit_compare(self, spec_json)
++
++    def cache_edit_sample(self, spec_json: str) -> str:
++        from vllm_ascend.worker import cache_edit_ops
++        return cache_edit_ops.cache_edit_sample(self, spec_json)
++
+ 
+ def parse_text_output(output) -> None:
+     lines = output.strip().split("\n")

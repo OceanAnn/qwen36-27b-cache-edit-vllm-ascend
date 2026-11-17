@@ -223,6 +223,28 @@ invasive-cache-edit/
     46/1 唯一 FAIL = 测试 S0b 硬编码 1536——测试文件动态对账 health
     block_size 修复后全绿，服务端零修改）+ edit_blocks **5/5** +
     并发 C1-C8 **24/24**；本地 lint 零违例 + 38/13/33 全绿；
+  - **910B4 交叉验证 + model runner v2 适配 ✓（2026-11-16，20002
+    B4 ×8 32GB TP=4 卡 0-3，131072 + qwen3_xml）**：
+    - B4 官方 v0.30.0 镜像（与 -openeuler 源码树相同）：**76/76
+      全绿**（47/47 + 5/5 + 24/24）——FA K [5166,128,1,256]（TP=4
+      → H=1），`_fa_layout` 现有分支直接命中，ops 零改动；
+    - **v2 runner（VLLM_USE_V2_MODEL_RUNNER=1）适配**：用户 B4 环境
+      报 `unsupported K layout (128,1,256)`——v2（继承上游
+      GPUModelRunner）kv_caches 扁平化（128 项单张量，层号索引失效，
+      `[li][0]` 取到首页 3-D）。适配：editor spec 随行 layer_names +
+      worker 垫片（forward_context 按名映射重建 v1 语义，运行时自证
+      v1/v2，v1 零行为变化）；手术核心代码零改动；**v2 下 76/76
+      全绿**（复现→适配→恢复全程 20002 实证，见 findings/port-030.md
+      §9）；patch 导出 030 口径入库（diffs/vllm-cache-edit-030.patch
+      12 文件 +2398 / ascend +793；export_patches.py 支持 025|030
+      双套件，025 patch 重导出含垫片增量）；
+    - v1 零回归实证：10007（B3 TP=2）同文件重启冒烟 47/47；
+      kv_cache_editor.py + cache_edit_ops.py **三树同步**
+      （overlay/ overlay-026/ overlay-030/ 一致）；
+    - 镜像变体取证：a2 CI（0.30.0rc2.dev304）布局同官方；
+      v0.30.0rc2-openeuler **镜像自身损坏**（vllm 树引用
+      register_ascend_fla_customop，rc2 的 vllm-ascend 无此符号，
+      原版起不来）；nightly-main=vllm 0.33.0（非 030 系）；
 - [x] **修复：cache-edit 非托管直通渲染丢 tools（tool-call 为空）** ✓
       （2026-11-16，用户报告；10007 卡 6-7 复现/修复/复验，
       0.25 栈 TP=2 qwen3_xml，档案 `findings/tool-call-empty.md`）：

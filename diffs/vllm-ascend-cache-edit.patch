@@ -1,9 +1,9 @@
 diff --git a/vllm_ascend/worker/cache_edit_ops.py b/vllm_ascend/worker/cache_edit_ops.py
 new file mode 100755
-index 0000000..b681a4e
+index 0000000..b0dec41
 --- /dev/null
 +++ b/vllm_ascend/worker/cache_edit_ops.py
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,811 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Ascend worker-side cache edit surgery (runs in each TP-rank worker).
 +
@@ -126,6 +126,13 @@ index 0000000..b681a4e
 +    out["kv_caches"] = [
 +        {"shape": list(s), "dtype": d, "count": len(n), "names": n[:4]}
 +        for (s, d), n in shapes.items()]
++    # 布局组织模式（v2 model runner：扁平 kv_caches，手术走层名映射垫片）
++    try:
++        kvc = getattr(mr, "kv_caches", None)
++        flat = kvc is not None and len(kvc) > 0 and hasattr(kvc[0], "shape")
++    except Exception:
++        flat = False
++    out["kv_layout_mode"] = "v2-flat" if flat else "v1-layered"
 +    return json.dumps(out)
 +
 +
@@ -335,20 +342,50 @@ index 0000000..b681a4e
 +
 +
 +def _gather_rows_910(K, V, s_page, s_row, d_page, d_row, dlt_t, sl):
-+    """910 家族 gather（含多 KV 头：TP=4 → H=1、TP=2 → H=2）。
++    """910 家族 gather + V 行拷贝（stride 鲁棒版）。
 +
-+    行向量 = 头维拼接，[p, r] 切片取整行（H=1 时与旧 [p, r, 0] 索引
-+    等价）；旋转角仅依赖 token 位置 → 各头同角，按 [m*H, dim] 展平
-+    逐行旋转。返回 (k2d[m*H,dim] fp32, d2[m*H], m2, H)；V 同步拷贝。
++    v2 model runner 的 K/V 是 as_strided 交错视图（K/V 逐页共享大池，
++    页 stride 非物理连续）——对它做行级高级索引（K[p,r]）在部分
++    CANN/torch_npu 构建上炸 vector core（aivec timeout/trap，同
++    310P NZ 高级索引坑族）。改用页级两步法：index_select 取连续页
++    缓冲，行级读写全部落在连续小张量上；写回经 _page_rows_write 的
++    页级 index_copy_（310P 已验证的算子族）。v1 连续张量上语义
++    逐位等价（多两次页级拷贝，页数级 MB，开销可忽略）。
++
++    返回 (k2d[m*H,dim] fp32, d2[m*H])；K 写回由 _scatter_rows_910 承接。
 +    """
 +    H = int(K.shape[2])
-+    V[d_page[sl], d_row[sl]] = V[s_page[sl], s_row[sl]]
-+    k3 = K[s_page[sl], s_row[sl]]             # [m, H, dim]
++    Ks = K.index_select(0, s_page[sl])        # 源页缓冲 [m, rows, H, dim]
++    ar = torch.arange(Ks.shape[0], device=K.device)
++    k3 = Ks[ar, s_row[sl]]                    # [m, H, dim]（连续缓冲行读）
 +    m2 = k3.shape[0]
 +    k2d = k3.reshape(m2 * H, -1).to(torch.float32)  # [m*H, dim]
 +    d2 = (dlt_t[sl].unsqueeze(1).expand(m2, H)
 +          .reshape(-1).float())               # [m*H]
-+    return k2d, d2, m2, H
++    Vs = V.index_select(0, s_page[sl])
++    _page_rows_write(V, Vs[ar, s_row[sl]], d_page[sl], d_row[sl])
++    return k2d, d2
++
++
++def _page_rows_write(T, vals, pages, rows_idx):
++    """页级行写回（stride 鲁棒 scatter，K/V 通道共用）。
++
++    vals[m, ...] 与 (pages[m], rows_idx[m]) 一一对应；唯一页缓冲
++    内同页多行合并（(页,行) 对唯一由手术块几何保证）。绕开对原
++    视图的行级高级索引 setitem——v2 交错视图上正是 vector core
++    崩溃点；index_select/index_copy_ 为 310P 坑已验证算子族。
++    """
++    uniq, inv = torch.unique(pages, return_inverse=True)
++    Tbuf = T.index_select(0, uniq)               # 唯一页现状 [U,...]
++    Tbuf[inv, rows_idx] = vals                   # 行级写（连续缓冲上）
++    T.index_copy_(0, uniq, Tbuf)
++
++
++def _scatter_rows_910(K, k2d, d_page, d_row, sl):
++    """K 行写回（页级两步 scatter，旋转后的行落盘）。"""
++    H = int(K.shape[2])
++    krows = k2d.to(K.dtype).reshape(-1, H, K.shape[-1])  # [m, H, dim]
++    _page_rows_write(K, krows, d_page[sl], d_row[sl])
 +
 +
 +def _rotate_rows(k2d, d2, worker, device, rotary_dim):
@@ -391,15 +428,14 @@ index 0000000..b681a4e
 +                K2, k2d, df, s3, d2 = _gather_rows_nz(
 +                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
 +            else:
-+                k2d, d2, m2, H = _gather_rows_910(
++                k2d, d2 = _gather_rows_910(
 +                    K, V, s_page, s_row, d_page, d_row, dlt_t, sl)
 +            if bool((dlt_t[sl] != 0).any()):
 +                k2d = _rotate_rows(k2d, d2, worker, K.device, rotary_dim)
 +            if nz:
 +                K2.index_copy_(0, df, k2d.to(K.dtype).reshape(-1, s3))
 +            else:
-+                K[d_page[sl], d_row[sl]] = \
-+                    k2d.to(K.dtype).reshape(m2, H, -1)
++                _scatter_rows_910(K, k2d, d_page, d_row, sl)
 +
 +
 +def _mamba_surgery(mr, mb):
@@ -458,13 +494,106 @@ index 0000000..b681a4e
 +                diff = float((K2.index_select(0, fd)
 +                              - K2.index_select(0, fs)).abs().max())
 +            else:
-+                diff = float((K[d_pg, d_rw] - K[s_pg, s_rw])
-+                             .abs().max())
++                # 页级两步读（v2 交错视图上行级高级索引不安全，同
++                # _gather_rows_910 的坑；页缓冲单行取再作差）
++                Ks = K.index_select(0, torch.tensor([s_pg], device=K.device))
++                Kd = K.index_select(0, torch.tensor([d_pg], device=K.device))
++                diff = float((Kd[0, d_rw] - Ks[0, s_rw]).abs().max())
 +            if diff > 0.01:
 +                verify["mismatch"] += 1
 +    if verify["checked"] == 0:
 +        verify["note"] = "seam block has no prefix rows"
 +    return verify
++
++
++def _collect_layer_names(spec):
++    """spec → {layer_idx: layer_name}（v2 映射用；无 names 时返回空）。"""
++    names = {}
++    fa = (spec or {}).get("full_attn") or {}
++    for li, nm in zip(fa.get("layer_indices") or [],
++                      fa.get("layer_names") or []):
++        if nm:
++            names[int(li)] = nm
++    mb = (spec or {}).get("mamba") or {}
++    for g in mb.get("groups") or []:
++        for li, nm in zip(g.get("layer_indices") or [],
++                          g.get("layer_names") or []):
++            if nm:
++                names[int(li)] = nm
++    return names
++
++
++class _LayerKV:
++    """v1 语义层索引视图：li → ctx 绑定的通道对（v2 专用）。
++
++    kv = forward_context[name].kv_cache（bind_kv_cache 绑定的
++    [K, V] / [conv, ssm]）——与 v1 的 kv_caches[li] 同构，手术
++    代码无需感知。名字缺失/未绑定时回退原生索引并留痕。
++    """
++
++    def __init__(self, shim):
++        self._shim = shim
++
++    def __getitem__(self, li):
++        name = self._shim._names.get(li)
++        ent = self._shim._ctx.get(name) if name else None
++        kv = getattr(ent, "kv_cache", None)
++        if (isinstance(kv, (list, tuple)) and len(kv) >= 2
++                and hasattr(kv[0], "shape") and hasattr(kv[1], "shape")):
++            return kv
++        logger.warning(
++            "cache_edit: v2 layer map miss (li=%s name=%r); "
++            "raw-index fallback may misaddress", li, name)
++        return self._shim._raw.kv_caches[li]
++
++
++class _MRShim:
++    """model_runner 垫片：v2 扁平 kv_caches → v1 层索引语义。
++
++    v2（VLLM_USE_V2_MODEL_RUNNER=1，GPUModelRunner 系）：kv_caches 是
++    allocate_kv_cache 的扁平 values()（每层每通道一项、项=单张量），
++    ``kv_caches[li][0]`` 会取到某层单通道的首页张量（3-D）。检测判据
++    运行时自证：v1 首项是 [K, V] 对（无 shape），v2 首项直接是张量。
++    判定失败或 spec 未随行层名时透传原生（v1 零行为变化）。
++    """
++
++    def __init__(self, worker, spec):
++        self._raw = worker.model_runner
++        names = _collect_layer_names(spec)
++        kvc = getattr(self._raw, "kv_caches", None)
++        try:
++            flat = kvc is not None and len(kvc) > 0 \
++                and hasattr(kvc[0], "shape")
++        except Exception:
++            flat = False
++        if flat and names:
++            ctx = getattr(getattr(self._raw, "compilation_config", None),
++                         "static_forward_context", None)
++            self._ctx = ctx if ctx else {}
++            self._names = names
++        else:
++            self._ctx = None
++            self._names = None
++
++    def __getattr__(self, attr):
++        return getattr(object.__getattribute__(self, "_raw"), attr)
++
++    @property
++    def kv_caches(self):
++        if self._ctx is None:
++            return object.__getattribute__(self, "_raw").kv_caches
++        return _LayerKV(self)
++
++
++class _WorkerShim:
++    """worker 垫片：model_runner 换 _MRShim，其余属性（rank 等）透传。"""
++
++    def __init__(self, worker, spec):
++        object.__setattr__(self, "_worker", worker)
++        object.__setattr__(self, "model_runner", _MRShim(worker, spec))
++
++    def __getattr__(self, attr):
++        return getattr(object.__getattribute__(self, "_worker"), attr)
 +
 +
 +def cache_edit_surgery(worker, spec_json: str):
@@ -489,6 +618,7 @@ index 0000000..b681a4e
 +    }
 +    """
 +    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
 +    mr = worker.model_runner
 +    _, rotary_dim = _rope_cfg(worker)
 +    delta = spec["delta"]
@@ -523,10 +653,11 @@ index 0000000..b681a4e
 +    """克隆指定逻辑块的 K 与 V（attention 层）做后续对账。
 +
 +    spec: {"blocks": {"<逻辑块号>": 物理块id, ...}, "layer_indices": [...],
-+           "block_size": int}——layer_indices 须为 full-attn 层
-+           （布局推导需要其 4-D K 张量）。
++           "layer_names": [...], "block_size": int}——layer_indices 须为
++           full-attn 层（布局推导需要其 4-D K 张量）。
 +    """
 +    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
 +    mr = worker.model_runner
 +    bs = spec.get("block_size", 1536)
 +    ppb = _pages_per_block(worker, spec["layer_indices"][0], bs)
@@ -534,12 +665,21 @@ index 0000000..b681a4e
 +        KV = mr.kv_caches[li]
 +        _SNAP[li] = {
 +            int(j): tuple(
-+                KV[t][int(b) * ppb:(int(b) + 1) * ppb].clone()
++                _block_pages(KV[t], int(b), ppb)
 +                for t in (0, 1))
 +            for j, b in spec["blocks"].items()}
 +    torch.npu.synchronize()
 +    return json.dumps({"status": "ok", "layers": len(_SNAP),
 +                       "blocks": sum(len(v) for v in _SNAP.values())})
++
++
++def _block_pages(T, b, ppb):
++    """块的页缓冲（stride 鲁棒读）。v2 交错视图上的切片 clone/
++    单点读与行级高级索引同险（部分 CANN 构建炸 vector core），
++    页级 index_select 为 310P/910 已验证的安全路径，且其产出即
++    新张量（与 clone 语义等价）。"""
++    idx = torch.arange(b * ppb, (b + 1) * ppb, device=T.device)
++    return T.index_select(0, idx)
 +
 +
 +def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
@@ -573,7 +713,7 @@ index 0000000..b681a4e
 +def _compare_block(KV, snap, j, b, seam, cfg, acc):
 +    """单逻辑块对账：K/V 双通道 × 前缀/后缀行的 (max, bad, elems) 累计。"""
 +    for t in (0, 1):
-+        cur = KV[t][b * cfg.ppb:(b + 1) * cfg.ppb].to(torch.float32)
++        cur = _block_pages(KV[t], b, cfg.ppb).to(torch.float32)
 +        ref = snap[j][t].to(torch.float32)
 +        if cfg.nz:
 +            # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
@@ -594,10 +734,11 @@ index 0000000..b681a4e
 +
 +    spec: {"blocks": {"<逻辑块号>": 物理块id},
 +           "seams": {"<逻辑块号>": 接缝行号},
-+           "layer_indices": [...], "tol": 0.5}
++           "layer_indices": [...], "layer_names": [...], "tol": 0.5}
 +    返回逐层 {k_prefix_bad, k_suffix_bad, v_prefix_bad, v_suffix_bad, ...}
 +    """
 +    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
 +    mr = worker.model_runner
 +    seams = {int(k): v for k, v in spec.get("seams", {}).items()}
 +    tol = spec.get("tol", 0.5)
@@ -634,9 +775,10 @@ index 0000000..b681a4e
 +    """抽样 dump：当前块与快照对应行的若干维（诊断差异结构）。
 +
 +    spec: {"blocks": {"<逻辑块号>": 物理块id}, "rows": [...块内行号...],
-+           "layer": int}
++           "layer": int, "layer_names": [...]}
 +    """
 +    spec = json.loads(spec_json)
++    worker = _WorkerShim(worker, spec)  # v2 垫片（v1 透传）
 +    mr = worker.model_runner
 +    li = spec["layer"]
 +    KV = mr.kv_caches[li]
@@ -645,10 +787,13 @@ index 0000000..b681a4e
 +    page_rows, ppb, nz = _fa_layout_of(worker, [li], bs)
 +
 +    def _dims(t, page, row):
-+        """布局无关：读取该 (页, token) 的向量（910 与 NZ 同口径）。"""
++        """布局无关：读取该 (页, token) 的向量（页级缓冲单点读——
++        v2 交错视图上的直接单点索引与高级索引同险）。"""
++        pg = t.index_select(
++            0, torch.tensor([page], device=t.device))[0]
 +        if nz:
-+            return t[page, :, row, :].reshape(-1)
-+        return t[page, row, 0]
++            return pg[:, row, :].reshape(-1)
++        return pg[row, 0]
 +
 +    out = {"layer": li, "rows": {}}
 +    for j, b in spec["blocks"].items():

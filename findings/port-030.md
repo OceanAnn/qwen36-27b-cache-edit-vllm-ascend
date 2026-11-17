@@ -166,3 +166,72 @@ kv_caches 组织是**分页/嵌套结构**（list of per-page tensors），与�
 | docker | root dir `/home/docker-data` |
 | 容器 | `cache-edit-030-b4`（卡 0-3，端口 8915，**保持运行**）；同款配方：`--privileged --shm-size 16g` |
 | 同步 | rsync 不可用（banner），tar-over-stdin；Phase 11 遗留目录 /home/cache-edit-invasive（0.25，勿混用） |
+
+## 9. model runner v2 适配（VLLM_USE_V2_MODEL_RUNNER=1）
+
+> 触发：用户 B4 自有环境开 v2 后报
+> `unsupported K layout (128,1,256)`。20002 复现实证 + 适配 + 回归。
+
+### 9.1 根因（20002 实证链）
+
+v2 runner（`vllm_ascend/worker/v2/model_runner.py`，**直接继承 vllm 上游
+GPUModelRunner**）的 `kv_caches` 组织与 v1 完全不同：
+
+| | v1（model_runner_v1） | **v2（GPUModelRunner 系）** |
+|---|---|---|
+| 结构 | `kv_caches[层号] = [K, V] / [conv, ssm]` 对 | **allocate_kv_cache 的 values() 扁平 list**（128 项 = 16 FA 层×2 + 48 GDN 层×2，项=单张量） |
+| 取张量 | `kv_caches[3][0]` = 层 3 的 K | `kv_caches[3][0]` = 扁平项 3 的**首页** → **(128,1,256) 3-D** → 报错 |
+| probe names | `'3[0]','3[1]'` | `'0','1','2',...`（扁平索引） |
+
+**权威映射**：`runner.compilation_config.static_forward_context[layer_name]
+.kv_cache` = 该层 bind_kv_cache 绑定的 `[K, V]`/`[conv, ssm]`（worker 内
+data_ptr 实证与扁平项逐一吻合）。FA 段扁平顺序为
+`[层3K,层3V,层7K,层7V,...]`、K/V 物理逐页交错（page stride=2 页）——
+但 view 的 stride 已编码，**经 view 手术无需关心物理交错**。
+
+### 9.2 适配设计（改动 2 文件、三树同步）
+
+- **kv_cache_editor.py（引擎侧）**：ctor 保存层名
+  （`fa_layer_names`/`mamba_layer_names`），surgery spec 随行
+  `layer_names`（full_attn + mamba groups 各加一字段）；
+- **cache_edit_ops.py（worker 侧）**：新增垫片三件套
+  （`_WorkerShim`→`_MRShim`→`_LayerKV`）——**运行时自证检测**：
+  v1 首项是 [K,V] 对（无 shape）、v2 首项直接是张量；v2 时按
+  forward_context 层名映射重建 v1 语义视图，**手术核心代码零改动**
+  （`mr.kv_caches[li][0]` 经垫片自动取到正确的 K）；v1（或 spec 无
+  names）时透传原生，**v1 零行为变化**。surgery/snapshot/compare/
+  sample 四入口各垫一行；probe 输出 `kv_layout_mode: v1-layered|
+  v2-flat` 便于诊断。
+
+### 9.3 验证（20002 B4 TP=4 卡 0-3，131072 + qwen3_xml）
+
+- 复现：v2 + 旧 ops → S2 手术报用户同款错误、S3 命中连坐（S2b
+  receipt=0）；
+- 适配后：`kv_layout_mode: v2-flat` 正确检测，**76/76 全绿**（冒烟
+  47/47 + edit_blocks 5/5 + 并发 C1-C8 24/24——S2 手术/S3 首轮
+  命中/S6/S2b 删除量对账全部恢复）；
+- v1 零回归：20002 切 v1 模式（同容器同卡）冒烟 **47/47**
+  （`kv_layout_mode: v1-layered`）——含页级两步法路径等价性；
+- **310P 交叉回归 ✓（2026-11-17，20003 W8A8 + float16 + eager）**：
+  新文件（垫片 + 页级两步法 + snapshot/compare/sample 页级化）
+  在 0.26/NZ 分支下 **冒烟 47/47 + edit_blocks 5/5**（kv_layout_mode
+  =v1-layered 透传正确，`_gather_rows_nz` 零改动）；
+- 0.25（910B）：代码层确认兼容（v1 层对结构 → 垫片透传；连续张量
+  → 页级两步法逐位等价）；实测待 10007 卡释放（当前被两组外部
+  vllm 服务占满）；
+- **用户环境反馈闭环**：vector core 崩溃（v2 交错视图上行级高级
+  索引，netrsn_turbo 内部构建）→ 页级两步法修复（c651e52）→
+  后续加固诊断端点（snapshot/compare/sample 页级化，_block_pages
+  helper）——910 路径与 NZ 路径同防御等级，全树不再有对原视图的
+  高级索引/裸切片拷贝。
+
+### 9.4 v2 残余风险审查记录（问题驱动全量复查）
+
+| 访问点 | 判定 | 依据 |
+|---|---|---|
+| FA gather/scatter/写回/自检 | 已页级化 | c651e52 |
+| mamba 槽拷贝（conv/ssm copy_） | 安全 | 标量索引后为连续小张量（stride 分析）+ v2 76/76 mamba 注入实证 |
+| _fa_layout/_preflight_* | 安全 | 纯 shape 读取（零 kernel） |
+| _rotate_rows/_inv_freq | 安全 | 纯连续张量数学 |
+| K/V 通道身份 | 正确 | S3 命中 + S9c 语义断言（弄反则生成乱码）实证 |
+| snapshot/compare/sample | 已页级化 | _block_pages helper（index_select 页级读） |

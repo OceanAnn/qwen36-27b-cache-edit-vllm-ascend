@@ -322,3 +322,11 @@ ssh -p 10007 root@121.37.53.41 docker exec \
 与 Phase 11 双机复验（76/76）完全一致。block_size 896、FA K 双 KV 头
 （[6027,128,2,256]）由 `_fa_layout` 运行时推导自动适配，`cache_edit_ops.py`
 零改动。移植档案：`findings/port-030.md`。
+
+## model runner v2（VLLM_USE_V2_MODEL_RUNNER=1）
+
+0.30 起 v2 runner（继承上游 GPUModelRunner）会把 `kv_caches` 扁平化
+（每层每通道一项），层号索引失效。**overlay 的 cache_edit_ops 已内置
+v2 垫片**（spec 随行 layer_names + forward_context 按名映射），v1/v2
+运行时自动检测、无需配置；health 端点 `kv_layout_mode` 字段可确认
+（`v1-layered` / `v2-flat`）。适配详情：`findings/port-030.md` §9。
