@@ -659,12 +659,21 @@ def cache_edit_snapshot(worker, spec_json: str):
         KV = mr.kv_caches[li]
         _SNAP[li] = {
             int(j): tuple(
-                KV[t][int(b) * ppb:(int(b) + 1) * ppb].clone()
+                _block_pages(KV[t], int(b), ppb)
                 for t in (0, 1))
             for j, b in spec["blocks"].items()}
     torch.npu.synchronize()
     return json.dumps({"status": "ok", "layers": len(_SNAP),
                        "blocks": sum(len(v) for v in _SNAP.values())})
+
+
+def _block_pages(T, b, ppb):
+    """块的页缓冲（stride 鲁棒读）。v2 交错视图上的切片 clone/
+    单点读与行级高级索引同险（部分 CANN 构建炸 vector core），
+    页级 index_select 为 310P/910 已验证的安全路径，且其产出即
+    新张量（与 clone 语义等价）。"""
+    idx = torch.arange(b * ppb, (b + 1) * ppb, device=T.device)
+    return T.index_select(0, idx)
 
 
 def _pages_per_block(worker, fa_layer: int, bs: int) -> int:
@@ -698,7 +707,7 @@ def _compare_channel(cur, ref, seam, tag, cfg, dim_elems, acc):
 def _compare_block(KV, snap, j, b, seam, cfg, acc):
     """单逻辑块对账：K/V 双通道 × 前缀/后缀行的 (max, bad, elems) 累计。"""
     for t in (0, 1):
-        cur = KV[t][b * cfg.ppb:(b + 1) * cfg.ppb].to(torch.float32)
+        cur = _block_pages(KV[t], b, cfg.ppb).to(torch.float32)
         ref = snap[j][t].to(torch.float32)
         if cfg.nz:
             # NZ [ppb, dim/16, rows, 16] → [ppb, rows, dim]
@@ -772,10 +781,13 @@ def cache_edit_sample(worker, spec_json: str):
     page_rows, ppb, nz = _fa_layout_of(worker, [li], bs)
 
     def _dims(t, page, row):
-        """布局无关：读取该 (页, token) 的向量（910 与 NZ 同口径）。"""
+        """布局无关：读取该 (页, token) 的向量（页级缓冲单点读——
+        v2 交错视图上的直接单点索引与高级索引同险）。"""
+        pg = t.index_select(
+            0, torch.tensor([page], device=t.device))[0]
         if nz:
-            return t[page, :, row, :].reshape(-1)
-        return t[page, row, 0]
+            return pg[:, row, :].reshape(-1)
+        return pg[row, 0]
 
     out = {"layer": li, "rows": {}}
     for j, b in spec["blocks"].items():
