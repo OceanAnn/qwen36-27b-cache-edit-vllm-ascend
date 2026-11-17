@@ -820,6 +820,53 @@ def _resolve_lenient(mr, li):
     return mr.kv_caches[li]
 
 
+def _probe_resolution(mr, li, kind):
+    """解析探测（只读，不抛）：(来源标签, 形状签名)——层错位排查的
+    取证原语。来源：ctx=按名命中 / raw=位置兜底命中 /
+    unresolved=全部失败（附最后候选签名）。"""
+    last = "none"
+    for tag, kv in (("ctx", _ctx_pair(mr, li)),
+                    ("raw", _raw_pair(mr, li))):
+        if kv is None:
+            continue
+        if _pair_kind_ok(kv, kind):
+            return tag, _pair_sig(kv)
+        last = f"{tag}:{_pair_sig(kv)}"
+    return "unresolved", last
+
+
+def _surgery_resolution_log(mr, fa, mb):
+    """手术层解析计划留痕——远程环境无 health 端点时的主取证通道。
+
+    每次手术一条 warning 日志（用户侧日志流必达）：ctx 可用性 +
+    首末层解析样本（错位排列在此现形）+ 全层解析统计。统计同时
+    进手术回执（resolve 字段），供 API 响应侧核对。
+    """
+    stats = {"fa_ctx": 0, "fa_raw": 0, "fa_bad": 0,
+             "mb_ctx": 0, "mb_raw": 0, "mb_bad": 0}
+    samples = []
+    if fa and fa.get("layer_indices"):
+        lis = list(fa["layer_indices"])
+        for li in lis:
+            tag, sig = _probe_resolution(mr, li, "fa")
+            stats[f"fa_{tag}" if f"fa_{tag}" in stats else "fa_bad"] += 1
+            if li in (lis[0], lis[min(1, len(lis) - 1)], lis[-1]):
+                samples.append(f"fa[{li}]={tag}:{sig}")
+    if mb and mb.get("groups"):
+        g0 = mb["groups"][0]
+        li0 = g0["layer_indices"][0]
+        tag, sig = _probe_resolution(mr, li0, "mamba")
+        stats[f"mb_{tag}" if f"mb_{tag}" in stats else "mb_bad"] += 1
+        samples.append(f"mb[{li0}]={tag}:{sig}")
+    ctx = getattr(mr, "_ctx", None)
+    names = getattr(mr, "_names", None) or {}
+    logger.warning(
+        "cache_edit surgery plan: ctx_present=%s names=%d "
+        "samples=[%s] stats=%s", bool(ctx), len(names),
+        "; ".join(samples), json.dumps(stats))
+    return stats
+
+
 class _MRShim:
     """model_runner 垫片：层名/ctx 解析信息承载 + 其余属性透传。
 
@@ -888,6 +935,10 @@ def cache_edit_surgery(worker, spec_json: str):
     fa = spec.get("full_attn")
     mb = spec.get("mamba")
 
+    # 层解析取证（一条 plan 日志 + 回执 resolve 字段——远程无
+    # health 端点环境靠它定位层错位；纯 CPU 元数据操作，零 kernel）
+    resolve_stats = _surgery_resolution_log(mr, fa, mb)
+
     # 布局自适应 + 索引/布局预检（任何 gather/scatter 上 NPU 之前完成）
     page_rows, pages_per_block, nz = _surgery_preflight(
         worker, spec, fa, bs, src_blocks)
@@ -903,6 +954,7 @@ def cache_edit_surgery(worker, spec_json: str):
     return json.dumps({"status": "ok", "delta": delta,
                        "fa_copies": len(fa["copies"]) if fa else 0,
                        "mamba_groups": len(mb["groups"]) if mb else 0,
+                       "resolve": resolve_stats,
                        "verify": verify})
 
 
