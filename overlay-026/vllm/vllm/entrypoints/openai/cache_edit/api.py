@@ -9,6 +9,10 @@
   GET  /v1/cache/inspect                    本实例链账本 + 引擎块级审计（实例局部视图）
   GET  /v1/cache/refs?session_id=           本地记录 + 共享账本对账（debug）
   POST /v1/cache/verify                     自包含 A/B 命中验证（debug）
+  POST /v1/cache/uncache                    定向弹出会话链注册键（debug，
+                                            gids=fa/mamba；逐出发散态注入）
+  POST /v1/cache/surgery                    会话链直调 delete_spans（debug，
+                                            跳过 chat/prefill 自愈窗口）
   GET  /v1/cache/edit/health                健康检查 + 账本后端发布
 
 命令通道：app.state.engine_client.cache_edit_async（UTILITY）。
@@ -139,6 +143,63 @@ async def cache_verify(request: Request):
             break
         match += 1
     return {"A": a, "B": b, "char_match": match}
+
+
+@router.post("/v1/cache/uncache")
+async def cache_uncache(request: Request):
+    """弹出会话链的注册键（debug，取证/确定性注入）。
+
+    body：{"session_id": sid, "gids": "mamba"|"fa"|null(=全部)}。
+    gids="mamba" 定向弹出 mamba 组键，构造"FA 存活而 mamba 快照
+    全失"的逐出发散态（混合模型块压力下上游承认的发散态），用于
+    删除手术降级路径的确定性验证与现场诊断；张量保留（块回普通
+    free 态）。按 session_id 取本实例注册链，键空间与手术目标恒
+    对齐。
+    """
+    body = await request.json()
+    sid = body.get("session_id") or "default"
+    chain = flow._REGISTRY.chain(sid)
+    if not chain:
+        return JSONResponse(status_code=404,
+                            content={"error": f"session {sid!r} not "
+                                    "registered locally"})
+    rec = await _rpc_async(
+        _eng(request), {"op": "uncache", "ids": list(chain),
+                        "gids": body.get("gids")})
+    return {"session_id": sid, "chain_tokens": len(chain), **rec}
+
+
+@router.post("/v1/cache/surgery")
+async def cache_surgery(request: Request):
+    """对会话链直调 delete_spans 手术（debug，跳过 chat/prefill）。
+
+    body：{"session_id": sid, "spans": [[A, B], ...]}。纯手术通道：
+    无 prefill 自愈窗口，用于逐出发散态的确定性验证（uncache
+    gids="mamba" 注入后原版应 500 "mamba state block missing"、
+    修复版应 200 + mamba_groups_degraded 留痕）与手术回执取证。
+    注意：不更新注册表/账本（链账本以 flow 正常路径为准）。
+    """
+    body = await request.json()
+    sid = body.get("session_id") or "default"
+    chain = flow._REGISTRY.chain(sid)
+    if not chain:
+        return JSONResponse(status_code=404,
+                            content={"error": f"session {sid!r} not "
+                                    "registered locally"})
+    spans = body.get("spans")
+    if not isinstance(spans, list) or not spans:
+        return JSONResponse(status_code=400, content={
+            "error": "spans must be a non-empty list of [start, end]"})
+    try:
+        rec = await _rpc_async(
+            _eng(request), {"op": "delete_spans", "ids": list(chain),
+                            "spans": [tuple(s) for s in spans]})
+    except Exception as e:
+        return JSONResponse(status_code=500,
+                            content={"error": repr(e), "session_id": sid})
+    if rec.get("status") != "ok":
+        return JSONResponse(status_code=500, content=rec)
+    return {"session_id": sid, **rec}
 
 
 @router.get("/v1/cache/edit/health")

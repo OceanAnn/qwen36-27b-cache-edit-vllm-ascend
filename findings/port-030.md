@@ -257,3 +257,83 @@ data_ptr 实证与扁平项逐一吻合）。FA 段扁平顺序为
 
 20002 双模式冒烟（v2 76 项口径）与 310P 回归以本版重跑；910B
 0.25 实测仍待 10007 卡释放。
+
+## 10. mamba state block missing (g1)：32 并发删除中断（2026-11-23）
+
+> 触发：用户内部构建 32 并发报
+> `RuntimeError: mamba state block missing (g1)`
+> （traceback：core.py cache_edit → kv_cache_editor.py handle →
+> delete_spans → _do_surgery → _plan_mamba_injection raise；打包路径
+> 显示 version_0250 但代码为 030 版）。
+
+### 10.1 根因链（上游 0.30 源码取证，20002 v2 容器）
+
+1. **raise 条件** = FA 注入非空（源链 FA 块存活）且 h_orig 全链
+   无任何 mamba 组快照——即"FA 活 + mamba 全死"的**逐出发散态**。
+2. 该态为**上游官方承认的混合模型块压力行为**：
+   `kv_cache_manager.py get_computed_blocks_for_connector` docstring
+   原文 "the full-attention tail may be evicted while a deeper Mamba
+   state survives, **or vice versa**"。
+3. **官方释放语义放大不对称**：`pop_blocks_for_free` 按逆序释放
+   （docstring："freeing them in reverse order (so that **tail blocks
+   are evicted first**)"）→ 同一请求的 mamba 组块先于 FA 组块入
+   free 队列 → 同等老化下**同会话 mamba 快照先死**。
+4. **mamba 快照注册天然稀疏**：prefix caching 下 hybrid 走
+   `mamba_cache_mode="align"`，`prefix_cache_retention_interval`
+   默认 **0**（只保 replay 边界/共享前缀交点，非逐块注册）；且
+   32 路并发分摊 chunked prefill 预算 → 多段非对齐 prefill 使
+   `is_mamba_prefill_checkpoint_valid` 恒 False（query_start %
+   hash_block_size != 0）→ **重算全程零新快照注册**。
+5. 官方构建波次压测（32 宽 × 8 波 × 7K 链，738 块池全程滚动逐出，
+   `test_repro_mamba.py --delete-delay 2`，448 请求 0 错误）**不自然
+   触发**——delete 轮自身 prefill 的 replay-boundary tail 注册
+   （reachable_boundaries 含 prompt 尾）提供了强自愈。用户内部构建
+   真实触发与其 mamba 注册行为差异一致（前科：分页 KV 布局、FA 组
+   GDN 伪影——见 §8.2/§9）。
+
+### 10.2 确定性复现（新增注入通道）
+
+工具（亦为用户现场诊断通道）：
+- editor `uncache` op 新增 `gids` 参数（None=全部组，向后兼容；
+  "fa"/"mamba"=定向弹键）
+- api.py 新增 `POST /v1/cache/uncache`（按 session_id 取注册链，
+  定向弹出组键，张量保留）与 `POST /v1/cache/surgery`（直调
+  delete_spans，跳过 chat/prefill 自愈窗口；不更新注册表/账本）
+
+两阶段（20002 v2 容器，官方 v0.30.0 镜像 + 910B4 TP=4 +
+v2 model runner + Qwen3.6-27B，block 896 / 池 738 块）：
+- **阶段 1（HEAD+gids，无修复）**：register → uncache gids=mamba
+  （弹光该链 12 个 mamba 快照键，FA 键保留）→ surgery 直调 →
+  **HTTP 500 "mamba state block missing (g1)" 与用户报错一字不差**
+- **阶段 2（修复版）**：同注入 → **HTTP 200 + 回执
+  mamba_groups_degraded=3 留痕 + 手术照做完成**
+  （blocks_injected=1、删 3600 tokens）+ 后续 chat 200 无
+  edit_errors
+
+注：Qwen3.6-27B 在 TP=4 v2 runner 下 **mamba 组数 = 3**（g0/g1/g2）；
+用户报错的 (g1) 为其中之一。
+
+### 10.3 修复（editor + flow，worker 零改动）
+
+- `_plan_mamba_injection`：源快照全失 + `plan.copies` 非空时由
+  raise 改为 `plan.mamba_degraded` 留痕 + 跳过注入。语义：此态
+  **中断手术会使该会话删除永久失败**（源快照不会回来，重试必然
+  同态）；跳过注入只令下一请求回退一次全量 prefill（hybrid 命中
+  被 mamba 门控收回，**正确性无损**），其后引擎在 C' 链上重存
+  快照自愈——与上游调度哲学对齐（发散态正常调度）。
+- 回执新增 `mamba_groups_degraded`（幂等 already_cached 分支恒 0）；
+  flow `deleted[]` 透传 `mamba_degraded` + catchup 日志留痕。
+
+### 10.4 验证矩阵
+
+| 项 | 结果 |
+|---|---|
+| 阶段 1 注入复现（原版） | raised：500 "mamba state block missing (g1)" ✓ |
+| 阶段 2 同注入（修复版） | degraded：200 + degraded=3 + 手术完成 + 自愈 ✓ |
+| 官方构建回归 | 冒烟 47/47 + edit_blocks 5/5 + 并发 C1-C8 24/24 = **76/76** ✓ |
+| 三树同步 | editor `2bfaa883` / api `42a80ee3` / flow `030bd3fd` |
+| patch 重导出 | vllm 13 files（-106/+2626）/ vllm-ascend 2 files（+1195） |
+
+新增测试资产：`deploy/test_repro_mamba.py`（32 并发波次压测，
+--delete-delay 跨波老化）、`deploy/test_mamba_degrade.py`
+（确定性注入两阶段验证，--expect raised|degraded）。

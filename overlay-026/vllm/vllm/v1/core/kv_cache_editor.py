@@ -44,6 +44,7 @@ class _ReceiptStats(NamedTuple):
     depth: int
     n_blocks: int
     n_mamba: int
+    n_mamba_degraded: int
     verify: object
     deleted_tokens: int
 
@@ -75,6 +76,7 @@ class _Plan:
         self.new_blocks = []   # 已分配块（finally 统一释放）
         self.injected_j = []   # C' 侧已注入 full-attn 块号
         self.mamba_specs = []  # mamba 槽整槽拷贝计划
+        self.mamba_degraded = []  # 源快照全失被跳过的 mamba 组（降级留痕）
 
 
 def _compact_map(orig_len, spans):
@@ -250,7 +252,7 @@ class KVCacheEditor:
                     orig_ids, ctx.C, ctx.spans,
                     _ReceiptStats(ctx.avail, ctx.F_C,
                                   self._chain_depth(ctx.h_C, ctx.F_C),
-                                  0, 0, None, ctx.deleted_tokens),
+                                  0, 0, 0, None, ctx.deleted_tokens),
                     already_cached=True)
 
             # ---- worker 张量手术 → 哈希注册（释放统一走 finally）----
@@ -268,7 +270,8 @@ class KVCacheEditor:
             orig_ids, ctx.C, ctx.spans,
             _ReceiptStats(ctx.avail, ctx.F_C,
                           self._chain_depth(ctx.h_C, ctx.F_C),
-                          len(plan.copies), len(plan.mamba_specs), verify,
+                          len(plan.copies), len(plan.mamba_specs),
+                          len(plan.mamba_degraded), verify,
                           ctx.deleted_tokens))
 
     def _blk_cached(self, h_C, j):
@@ -362,8 +365,17 @@ class KVCacheEditor:
                     break
             if src_blk is None:
                 if plan.copies:
-                    raise RuntimeError(f"mamba state block missing (g{gid})")
-                continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
+                    # 块压力下"FA 块存活而 mamba 快照全被逐出"是上游承认
+                    # 的逐出发散态（kv_cache_manager.py
+                    # get_computed_blocks_for_connector docstring），32 路
+                    # 并发的多段非对齐 prefill 亦无法在重算时重建快照
+                    # （is_mamba_prefill_checkpoint_valid 恒 False）。此态
+                    # 中断手术会使该会话删除永久失败（源快照不会回来），
+                    # 跳过注入只令下一请求回退一次全量 prefill（hybrid 命中
+                    # 被 mamba 门控收回，正确性无损），其后引擎在 C' 链上
+                    # 重存快照自愈。降级留痕不报错。
+                    plan.mamba_degraded.append(gid)
+                continue  # 无源可拷则放弃注册（降级不报错）
             dst = self.bp.get_new_blocks(1)[0]
             plan.mamba_specs.append({"layer_indices": layer_idxs,
                                      "layer_names": self.mamba_layer_names.get(gid),
@@ -420,6 +432,7 @@ class KVCacheEditor:
             "src_blocks_available": st.avail,
             "blocks_injected": st.n_blocks,
             "mamba_groups_injected": st.n_mamba,
+            "mamba_groups_degraded": st.n_mamba_degraded,
             "verify": st.verify,
             "compact_ids": C,
             "spans": spans,
@@ -450,12 +463,25 @@ class KVCacheEditor:
             ids.append(blk.block_id if blk else None)
         return ids
 
-    def uncache(self, token_ids):
-        """把 token 流注册的哈希全部弹出（块回普通 free 态，张量保留）。"""
+    def uncache(self, token_ids, gids=None):
+        """把 token 流注册的哈希弹出（块回普通 free 态，张量保留）。
+
+        gids：None=全部组（缺省，向后兼容）；"fa"/"mamba"=定向组名。
+        取证/确定性注入用——"mamba" 构造"FA 存活而 mamba 快照全失"
+        的逐出发散态（混合模型块压力下的官方承认态，见
+        kv_cache_manager.py get_computed_blocks_for_connector）。
+        """
+        if gids is None:
+            sel = [self.fa_group_id] + [g for g, _ in self.mamba_groups]
+        elif gids == "fa":
+            sel = [self.fa_group_id]
+        elif gids == "mamba":
+            sel = [g for g, _ in self.mamba_groups]
+        else:
+            raise ValueError(f"bad gids {gids!r}: expected fa/mamba/None")
         hashes = self.chain_hashes(token_ids)
-        gids = [self.fa_group_id] + [g for g, _ in self.mamba_groups]
         n = 0
-        for gid in gids:
+        for gid in sel:
             for h in hashes:
                 blk = self.cached_block(h, gid)
                 if blk is None:
@@ -504,7 +530,8 @@ class KVCacheEditor:
                     "free_blocks": self.bp.free_block_queue.num_free_blocks}
         if op == "uncache":
             return {"status": "ok",
-                    "uncached_entries": self.uncache(msg["ids"])}
+                    "uncached_entries": self.uncache(
+                        msg["ids"], msg.get("gids"))}
         if op == "reset_cache":
             if not self.bp.reset_prefix_cache():
                 # 失败必须上报：此前恒返回 ok → 端点照常清注册表，

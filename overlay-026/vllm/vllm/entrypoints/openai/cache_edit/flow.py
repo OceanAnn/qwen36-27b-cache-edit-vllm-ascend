@@ -315,7 +315,8 @@ async def _catchup(eng, tok, sid, request, messages, chain, local,
     _REGISTRY.record(sid, compact, set(local) | set(catchup))
     _log(f"catchup session={sid}: spans={sorted(catchup)} "
          f"chain {len(chain)} -> {len(compact)} tokens, "
-         f"surgery {rec.get('surgery_ms', 0):.1f}ms")
+         f"surgery {rec.get('surgery_ms', 0):.1f}ms "
+         f"mamba_degraded={rec.get('mamba_groups_degraded') or 0}")
     return True
 
 
@@ -342,10 +343,12 @@ async def _execute_fresh(eng, ids, fresh_spans, segments):
         if rec.get("status") != "ok":
             raise RuntimeError(f"surgery failed: {rec.get('error')}")
         compact = rec.get("compact_ids") or []
+        degraded = rec.get("mamba_groups_degraded") or 0
         deleted = [{"ref": refs.get(p, p),
                     "tokens": B - A,
                     "surgery_ms": rec.get("surgery_ms", 0.0),
-                    "blocks_injected": rec.get("blocks_injected", 0)}
+                    "blocks_injected": rec.get("blocks_injected", 0),
+                    "mamba_degraded": degraded}
                    for p, (A, B) in sorted(fresh_spans.items())]
         return deleted, [], compact
     except Exception as e:

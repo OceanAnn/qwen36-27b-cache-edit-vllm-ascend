@@ -81,10 +81,10 @@ index 0000000..d5877a0
 +API_ENABLED = os.environ.get("CACHE_EDIT_API", "0") == "1"
 diff --git a/vllm/entrypoints/openai/cache_edit/api.py b/vllm/entrypoints/openai/cache_edit/api.py
 new file mode 100755
-index 0000000..c3d9eb5
+index 0000000..f276af0
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/api.py
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,224 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— 运维/调试端点（契约 v2：purge-legacy-contract）。
 +
@@ -96,6 +96,10 @@ index 0000000..c3d9eb5
 +  GET  /v1/cache/inspect                    本实例链账本 + 引擎块级审计（实例局部视图）
 +  GET  /v1/cache/refs?session_id=           本地记录 + 共享账本对账（debug）
 +  POST /v1/cache/verify                     自包含 A/B 命中验证（debug）
++  POST /v1/cache/uncache                    定向弹出会话链注册键（debug，
++                                            gids=fa/mamba；逐出发散态注入）
++  POST /v1/cache/surgery                    会话链直调 delete_spans（debug，
++                                            跳过 chat/prefill 自愈窗口）
 +  GET  /v1/cache/edit/health                健康检查 + 账本后端发布
 +
 +命令通道：app.state.engine_client.cache_edit_async（UTILITY）。
@@ -228,6 +232,63 @@ index 0000000..c3d9eb5
 +    return {"A": a, "B": b, "char_match": match}
 +
 +
++@router.post("/v1/cache/uncache")
++async def cache_uncache(request: Request):
++    """弹出会话链的注册键（debug，取证/确定性注入）。
++
++    body：{"session_id": sid, "gids": "mamba"|"fa"|null(=全部)}。
++    gids="mamba" 定向弹出 mamba 组键，构造"FA 存活而 mamba 快照
++    全失"的逐出发散态（混合模型块压力下上游承认的发散态），用于
++    删除手术降级路径的确定性验证与现场诊断；张量保留（块回普通
++    free 态）。按 session_id 取本实例注册链，键空间与手术目标恒
++    对齐。
++    """
++    body = await request.json()
++    sid = body.get("session_id") or "default"
++    chain = flow._REGISTRY.chain(sid)
++    if not chain:
++        return JSONResponse(status_code=404,
++                            content={"error": f"session {sid!r} not "
++                                    "registered locally"})
++    rec = await _rpc_async(
++        _eng(request), {"op": "uncache", "ids": list(chain),
++                        "gids": body.get("gids")})
++    return {"session_id": sid, "chain_tokens": len(chain), **rec}
++
++
++@router.post("/v1/cache/surgery")
++async def cache_surgery(request: Request):
++    """对会话链直调 delete_spans 手术（debug，跳过 chat/prefill）。
++
++    body：{"session_id": sid, "spans": [[A, B], ...]}。纯手术通道：
++    无 prefill 自愈窗口，用于逐出发散态的确定性验证（uncache
++    gids="mamba" 注入后原版应 500 "mamba state block missing"、
++    修复版应 200 + mamba_groups_degraded 留痕）与手术回执取证。
++    注意：不更新注册表/账本（链账本以 flow 正常路径为准）。
++    """
++    body = await request.json()
++    sid = body.get("session_id") or "default"
++    chain = flow._REGISTRY.chain(sid)
++    if not chain:
++        return JSONResponse(status_code=404,
++                            content={"error": f"session {sid!r} not "
++                                    "registered locally"})
++    spans = body.get("spans")
++    if not isinstance(spans, list) or not spans:
++        return JSONResponse(status_code=400, content={
++            "error": "spans must be a non-empty list of [start, end]"})
++    try:
++        rec = await _rpc_async(
++            _eng(request), {"op": "delete_spans", "ids": list(chain),
++                            "spans": [tuple(s) for s in spans]})
++    except Exception as e:
++        return JSONResponse(status_code=500,
++                            content={"error": repr(e), "session_id": sid})
++    if rec.get("status") != "ok":
++        return JSONResponse(status_code=500, content=rec)
++    return {"session_id": sid, **rec}
++
++
 +@router.get("/v1/cache/edit/health")
 +async def health(request: Request):
 +    try:
@@ -250,10 +311,10 @@ index 0000000..c3d9eb5
 +    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/cache_edit/flow.py b/vllm/entrypoints/openai/cache_edit/flow.py
 new file mode 100755
-index 0000000..5559ad7
+index 0000000..ba0ff48
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/flow.py
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,870 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— chat 托管流程（契约 v2：purge-legacy-contract）。
 +
@@ -571,7 +632,8 @@ index 0000000..5559ad7
 +    _REGISTRY.record(sid, compact, set(local) | set(catchup))
 +    _log(f"catchup session={sid}: spans={sorted(catchup)} "
 +         f"chain {len(chain)} -> {len(compact)} tokens, "
-+         f"surgery {rec.get('surgery_ms', 0):.1f}ms")
++         f"surgery {rec.get('surgery_ms', 0):.1f}ms "
++         f"mamba_degraded={rec.get('mamba_groups_degraded') or 0}")
 +    return True
 +
 +
@@ -598,10 +660,12 @@ index 0000000..5559ad7
 +        if rec.get("status") != "ok":
 +            raise RuntimeError(f"surgery failed: {rec.get('error')}")
 +        compact = rec.get("compact_ids") or []
++        degraded = rec.get("mamba_groups_degraded") or 0
 +        deleted = [{"ref": refs.get(p, p),
 +                    "tokens": B - A,
 +                    "surgery_ms": rec.get("surgery_ms", 0.0),
-+                    "blocks_injected": rec.get("blocks_injected", 0)}
++                    "blocks_injected": rec.get("blocks_injected", 0),
++                    "mamba_degraded": degraded}
 +                   for p, (A, B) in sorted(fresh_spans.items())]
 +        return deleted, [], compact
 +    except Exception as e:
@@ -1903,10 +1967,10 @@ index aecf5bb..b6ca623 100644
      if isinstance(generator, ErrorResponse):
 diff --git a/vllm/v1/core/kv_cache_editor.py b/vllm/v1/core/kv_cache_editor.py
 new file mode 100755
-index 0000000..12ed080
+index 0000000..9df06ad
 --- /dev/null
 +++ b/vllm/v1/core/kv_cache_editor.py
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,546 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""In-place prefix-cache surgery for hybrid models (cache edit).
 +
@@ -1953,6 +2017,7 @@ index 0000000..12ed080
 +    depth: int
 +    n_blocks: int
 +    n_mamba: int
++    n_mamba_degraded: int
 +    verify: object
 +    deleted_tokens: int
 +
@@ -1984,6 +2049,7 @@ index 0000000..12ed080
 +        self.new_blocks = []   # 已分配块（finally 统一释放）
 +        self.injected_j = []   # C' 侧已注入 full-attn 块号
 +        self.mamba_specs = []  # mamba 槽整槽拷贝计划
++        self.mamba_degraded = []  # 源快照全失被跳过的 mamba 组（降级留痕）
 +
 +
 +def _compact_map(orig_len, spans):
@@ -2159,7 +2225,7 @@ index 0000000..12ed080
 +                    orig_ids, ctx.C, ctx.spans,
 +                    _ReceiptStats(ctx.avail, ctx.F_C,
 +                                  self._chain_depth(ctx.h_C, ctx.F_C),
-+                                  0, 0, None, ctx.deleted_tokens),
++                                  0, 0, 0, None, ctx.deleted_tokens),
 +                    already_cached=True)
 +
 +            # ---- worker 张量手术 → 哈希注册（释放统一走 finally）----
@@ -2177,7 +2243,8 @@ index 0000000..12ed080
 +            orig_ids, ctx.C, ctx.spans,
 +            _ReceiptStats(ctx.avail, ctx.F_C,
 +                          self._chain_depth(ctx.h_C, ctx.F_C),
-+                          len(plan.copies), len(plan.mamba_specs), verify,
++                          len(plan.copies), len(plan.mamba_specs),
++                          len(plan.mamba_degraded), verify,
 +                          ctx.deleted_tokens))
 +
 +    def _blk_cached(self, h_C, j):
@@ -2271,8 +2338,17 @@ index 0000000..12ed080
 +                    break
 +            if src_blk is None:
 +                if plan.copies:
-+                    raise RuntimeError(f"mamba state block missing (g{gid})")
-+                continue  # 纯前缀兜底路径：无源可拷则放弃注册（降级不报错）
++                    # 块压力下"FA 块存活而 mamba 快照全被逐出"是上游承认
++                    # 的逐出发散态（kv_cache_manager.py
++                    # get_computed_blocks_for_connector docstring），32 路
++                    # 并发的多段非对齐 prefill 亦无法在重算时重建快照
++                    # （is_mamba_prefill_checkpoint_valid 恒 False）。此态
++                    # 中断手术会使该会话删除永久失败（源快照不会回来），
++                    # 跳过注入只令下一请求回退一次全量 prefill（hybrid 命中
++                    # 被 mamba 门控收回，正确性无损），其后引擎在 C' 链上
++                    # 重存快照自愈。降级留痕不报错。
++                    plan.mamba_degraded.append(gid)
++                continue  # 无源可拷则放弃注册（降级不报错）
 +            dst = self.bp.get_new_blocks(1)[0]
 +            plan.mamba_specs.append({"layer_indices": layer_idxs,
 +                                     "layer_names": self.mamba_layer_names.get(gid),
@@ -2329,6 +2405,7 @@ index 0000000..12ed080
 +            "src_blocks_available": st.avail,
 +            "blocks_injected": st.n_blocks,
 +            "mamba_groups_injected": st.n_mamba,
++            "mamba_groups_degraded": st.n_mamba_degraded,
 +            "verify": st.verify,
 +            "compact_ids": C,
 +            "spans": spans,
@@ -2359,12 +2436,25 @@ index 0000000..12ed080
 +            ids.append(blk.block_id if blk else None)
 +        return ids
 +
-+    def uncache(self, token_ids):
-+        """把 token 流注册的哈希全部弹出（块回普通 free 态，张量保留）。"""
++    def uncache(self, token_ids, gids=None):
++        """把 token 流注册的哈希弹出（块回普通 free 态，张量保留）。
++
++        gids：None=全部组（缺省，向后兼容）；"fa"/"mamba"=定向组名。
++        取证/确定性注入用——"mamba" 构造"FA 存活而 mamba 快照全失"
++        的逐出发散态（混合模型块压力下的官方承认态，见
++        kv_cache_manager.py get_computed_blocks_for_connector）。
++        """
++        if gids is None:
++            sel = [self.fa_group_id] + [g for g, _ in self.mamba_groups]
++        elif gids == "fa":
++            sel = [self.fa_group_id]
++        elif gids == "mamba":
++            sel = [g for g, _ in self.mamba_groups]
++        else:
++            raise ValueError(f"bad gids {gids!r}: expected fa/mamba/None")
 +        hashes = self.chain_hashes(token_ids)
-+        gids = [self.fa_group_id] + [g for g, _ in self.mamba_groups]
 +        n = 0
-+        for gid in gids:
++        for gid in sel:
 +            for h in hashes:
 +                blk = self.cached_block(h, gid)
 +                if blk is None:
@@ -2413,7 +2503,8 @@ index 0000000..12ed080
 +                    "free_blocks": self.bp.free_block_queue.num_free_blocks}
 +        if op == "uncache":
 +            return {"status": "ok",
-+                    "uncached_entries": self.uncache(msg["ids"])}
++                    "uncached_entries": self.uncache(
++                        msg["ids"], msg.get("gids"))}
 +        if op == "reset_cache":
 +            if not self.bp.reset_prefix_cache():
 +                # 失败必须上报：此前恒返回 ok → 端点照常清注册表，
