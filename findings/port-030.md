@@ -337,3 +337,71 @@ v2 model runner + Qwen3.6-27B，block 896 / 池 738 块）：
 新增测试资产：`deploy/test_repro_mamba.py`（32 并发波次压测，
 --delete-delay 跨波老化）、`deploy/test_mamba_degrade.py`
 （确定性注入两阶段验证，--expect raised|degraded）。
+
+## 11. bad span ValueError：多副本陈旧视图追平越界（2026-11-24）
+
+> 触发：用户多副本生产环境高并发报
+> `ValueError: bad span (5926, 5939): expected 0 < start < end <= 5887`
+> （traceback：core.py cache_edit → kv_cache_editor handle →
+> delete_spans → _surgery_ctx → _validate_spans）。
+
+### 11.1 根因
+
+与 §10 的 mamba 问题不同类：这是 **API 侧（flow）追平手术的载荷
+坐标系分裂**，引擎侧 `_validate_spans` 的拒绝是正确行为。
+
+- `_catchup` 的设计假设（docstring"坐标同源"）：本地注册链
+  append-only 为当前请求渲染的前缀 → span 在"当前渲染"里定位、
+  套用到"本地链"坐标同源。前缀守卫只认证 `[0, hist_len)`
+  （hist_len = 链长 − 生成脚手架长）。
+- **多副本/多 API 进程下假设破产**：负载均衡把同会话请求打散，
+  本实例本地链落后于共享态（他实例已服务的新轮内容不在本地链）；
+  客户端全量携带的标记（账本有、本地无 → catchup 候选）定位在
+  渲染坐标的链外区域 → span 越出链尾被引擎拒绝。
+- **连带隐性洞**：标记若恰好落在 `[hist_len, len(chain))`（守卫区
+  外、链长之内），span 会在链内**静默删错内容**（该位置在本地链
+  是旧脚手架/别的 token）——不报错但错删。越界 ValueError 反而
+  是把这个洞照出来的探照灯。
+- 单实例不可能触发（已核对）：注册表 get/record 全程拷贝无别名；
+  单实例"标记进账本"必然同时进本地记录（record 先于 ledger
+  append）→ catchup 候选恒空。触发面 = 跨进程/跨实例视图滞后，
+  高并发使负载均衡打散同会话请求成为常态。
+- **影响评估**：正确性无损——引擎拒绝后 flow 走 catchup failed →
+  full prefill 降级，请求照常 200、删除语义在 prompt 层仍生效
+  （strip）；代价 = 该请求丢失追平 KV 收益 + 引擎日志噪音。
+
+### 11.2 修复（仅 flow.py，引擎/worker 零改动）
+
+`_catchup` 定位出的 spans 按 **`sp[1] <= hist_len`** 过滤：只信
+守卫认证区内的 span；链外标记跳过 + 留痕日志（"beyond guard
+region ... stale local view"），全空则退全量（守卫不过同语义）；
+注册表瞬时记录只含已应用标记（local ∪ in_chain），阶段 7 record
+以 strip_all 全量追平本地视图。同时堵住越界拒绝与静默错删两洞。
+
+### 11.3 确定性复现（单实例 + 账本注入，无需双实例）
+
+`deploy/test_catchup_stale.py`：serve 以 http 账本启动 →
+T0 注册基链（max_tokens=64 拉长答案制造越界余量）→ **手工向账本
+append 标记键 "6"**（= 精确模拟"他实例已删除过该消息"，状态与
+真实多副本逐位一致）→ T2 携完整历史 + scratch（idx 6）标记 +
+新问句 → 陈旧视图 catchup 触发。
+
+### 11.4 验证矩阵（20002 v2 容器，官方 v0.30.0 + 910B4 TP=4）
+
+| 项 | 结果 |
+|---|---|
+| 阶段 1（原版 flow） | 引擎 `bad span` ×3 + `catchup failed` ×1；请求仍 200 ✓ 复现 |
+| 阶段 2（修复 flow c566d09a） | `bad span` = 0；`beyond guard region ['6'] ... skipped` 留痕 ×1；T2 200 prompt=7080 与原版一致 ✓ |
+| 回归 | 冒烟 47/47 + edit_blocks 5/5 + 并发 C1-C8 24/24 = **76/76** ✓ |
+| 三树同步 | flow.py `c566d09a` 三树一致 + 双口径 patch 重导出 |
+
+### 11.5 环境运维插曲（记录备查）
+
+- 双实例 TP=2×2 并发加载 27B 失败：共享盘 I/O 撑不住，A 卡引擎
+  就绪超时（VLLM_ENGINE_READY_TIMEOUT_S 默认 600s）、B 初始化
+  失败——复现改走单实例 + 账本注入（状态等价，更稳）。
+- 多轮 SIGKILL 崩溃后**驱动显存回收极慢**（npu-smi 已回基线但
+  torch mem_get_info 仍报近满），连续 5 次启动撞残留失败；
+  `docker restart` 容器 + 等待驱动回收 + **前台执行启动脚本**
+  （-d 模式曾静默不执行）后恢复。教训：启动失败先探
+  `torch.npu.mem_get_info` 与 npu-smi 双口径，再决定等待/重启。

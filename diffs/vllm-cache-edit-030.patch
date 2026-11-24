@@ -311,10 +311,10 @@ index 0000000..f276af0
 +    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/cache_edit/flow.py b/vllm/entrypoints/openai/cache_edit/flow.py
 new file mode 100755
-index 0000000..ba0ff48
+index 0000000..ecda50d
 --- /dev/null
 +++ b/vllm/entrypoints/openai/cache_edit/flow.py
-@@ -0,0 +1,870 @@
+@@ -0,0 +1,889 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Cache Edit —— chat 托管流程（契约 v2：purge-legacy-contract）。
 +
@@ -591,8 +591,10 @@ index 0000000..ba0ff48
 +
 +    坐标同源守卫：span 在"同步前本地态"的物化里定位（append-only 下
 +    其前缀恰为旧链——共享态渲染里追平目标不存在，无从表达）。
-+    守卫不过 / 手术失败 → False（调用方退全量，注册表不动）。
-+    成功 → 注册表更新为（压缩链, local ∪ catchup），返回 True。
++    守卫不过 / 手术失败 / 标记全部越出守卫区 → False（调用方退全量，
++    注册表不动）。成功 → 注册表更新为（压缩链, local ∪ 已应用的
++    追平标记），返回 True；越出守卫区 [0, hist_len] 的标记跳过留痕
++    （多实例陈旧视图防护，见下方注释）。
 +    """
 +    ctk = getattr(request, "chat_template_kwargs", None) or {}
 +    msgs_local, segs_local = materialize.materialize(
@@ -619,7 +621,24 @@ index 0000000..ba0ff48
 +             f"(history rewritten?); skipping catchup -> full prefill")
 +        return False
 +    spans = _locate_segments(segs_local, catchup, text_local, tok)
-+    span_list = sorted(spans[p] for p in catchup)
++    # 多实例/多 API 进程陈旧视图防护：本地链可能落后于共享态（本请求
++    # 渲染含他处已服务、本地未记录的新轮内容），追平标记可能定位到
++    # [hist_len, ∞) 区——前缀守卫只认证 [0, hist_len)，该区的渲染坐
++    # 标不映射到本地链（链内对应位置是旧脚手架/不存在的内容）：越出
++    # 链尾的 span 必被引擎 _validate_spans 拒绝（ValueError: bad
++    # span），落在 [hist_len, len(chain)) 的更会静默错删。只信守卫区
++    # 内的 span；链外标记跳过留痕（其内容本就不在本链，prompt 侧仍按
++    # strip 剥离、阶段 7 record 追平本地视图），全空则退全量（与守卫
++    # 不过同语义）。
++    in_chain = {p: sp for p, sp in spans.items() if sp[1] <= hist_len}
++    oob = sorted(set(catchup) - set(in_chain))
++    if oob:
++        _log(f"catchup session={sid}: {len(oob)} mark(s) beyond guard "
++             f"region {oob} — stale local view (served elsewhere?), "
++             f"skipped (chain re-syncs at settle)")
++    if not in_chain:
++        return False
++    span_list = sorted(in_chain.values())
 +    compact_ids, src_of, delta_of = _recompact(list(chain), span_list, tok)
 +    rec = await _rpc_async(eng, {"op": "delete_spans", "ids": list(chain),
 +                                 "spans": span_list,
@@ -629,8 +648,8 @@ index 0000000..ba0ff48
 +    if rec.get("status") != "ok":
 +        raise RuntimeError(f"catchup surgery failed: {rec.get('error')}")
 +    compact = rec.get("compact_ids") or []
-+    _REGISTRY.record(sid, compact, set(local) | set(catchup))
-+    _log(f"catchup session={sid}: spans={sorted(catchup)} "
++    _REGISTRY.record(sid, compact, set(local) | set(in_chain))
++    _log(f"catchup session={sid}: spans={sorted(in_chain)} "
 +         f"chain {len(chain)} -> {len(compact)} tokens, "
 +         f"surgery {rec.get('surgery_ms', 0):.1f}ms "
 +         f"mamba_degraded={rec.get('mamba_groups_degraded') or 0}")
