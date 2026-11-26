@@ -1,0 +1,2 @@
+# shell 脚本必须 LF（CRLF 会导致 Linux bash 执行失败）
+*.sh text eol=lf

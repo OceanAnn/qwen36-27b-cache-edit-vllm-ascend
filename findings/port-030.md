@@ -405,3 +405,84 @@ append 标记键 "6"**（= 精确模拟"他实例已删除过该消息"，状态
   `docker restart` 容器 + 等待驱动回收 + **前台执行启动脚本**
   （-d 模式曾静默不执行）后恢复。教训：启动失败先探
   `torch.npu.mem_get_info` 与 npu-smi 双口径，再决定等待/重启。
+
+### 11.6 单实例触发面复核（2026-11-26，代码取证 + 实证进行中）
+
+用户生产为**单实例**却报 bad span，与 §11 "多副本陈旧视图"表述
+表面矛盾。两轮口头解释均有误，此处以代码取证为准：
+
+**误判 1**："单实例不可能触发（record 先于 ledger append → 候选
+恒空）"——只对串行请求成立，未考虑并发与持久账本。
+**误判 2**："memory 账本靠 asyncio.Lock 争用让出 → 单进程也能
+竞态"——**错**。取证：`_MemoryLedger.read/append` 临界区无
+await（ledger.py L53-67），`SessionRegistry.get/record` 全同步
+（state.py 无 async）；单线程事件循环里无让出的临界区使锁**永不
+争用**（acquire 无争用时同步返回）。故单 API 进程 + memory 时
+"读注册表 → 读账本"是**原子同步段**，并发竞态结构性不可能。
+
+**claim 路径自查**（手术失败 → compact=None → fresh 标记不进
+local 但账本写透，flow.py L570/L644）：确实造成"账本有、本地无"，
+但失败轮注册的是**全量 ids（含标记内容）**，下轮重携标记时 span
+落在链内 → 追平自愈（设计语义），**不构成 bad span 源**。
+
+**bad span 的必要条件**：span 在 T_local 定位、却作用于 chain
+（_catchup 独有）⇒ 分类时"账本有、本地无" ⇒ 账本状态必须能独立
+于本进程注册表存在 ⇒ **http/redis 后端**（与引擎实例数无关！）
+或多 API 进程 + 共享后端。单实例两条真实路径：
+
+- **路径 R（并发竞态）**：http/redis read 有真 IO 让出。R2 读
+  注册表快照后让出（GET 在途），同会话 R1 恰在间隙内完成收尾
+  （手术→record→append）→ R2 见"账本有、本地快照无"→ 追平
+  候选定位在旧链之外。单引擎 + 单 API 进程即可，32 并发放大
+  命中概率——与"高并发才出现"吻合。
+- **路径 S（重启残留，确定性）**：API 进程重启/发布/崩溃恢复
+  清空注册表，http/redis 账本保留旧标记；同 sid 重新注册基链后
+  客户端携旧标记 → 追平候选越界。**无需并发**。memory 账本随进
+  程消亡，此路径不适用。
+
+**生产推论**：用户单实例报错 ⇒ 其账本后端几乎必然非纯 memory
+（查 `CACHE_EDIT_LEDGER_BACKEND`；内部平台可能为会话管理常设
+redis，"多实例开关"未必控制账本后端），或 API 多 worker +
+共享后端。修复的几何判据（sp[1] <= hist_len）不关心滞后成因，
+两条路径同样覆盖。
+
+**实证编排**（20002，修复版 flow）：
+0. **本地 asyncio 最小仿真**（sim_memory_atomicity.py，已完成）：
+   同构"读注册表→读账本 vs 写注册表→写账本"并发对，2000 次试验：
+   memory 形态（锁+同步临界区）越界态 **0/2000**；http 形态
+   （read 带 IO 让出）**2000/2000**。原子性取证成立。
+1. memory 账本 + 错峰并发 40 路 ×3 轮 = **阴性对照**（预期零
+   跳过日志，验证原子性取证）——test_single_instance_race.py。
+   **已完成（20002 修复版，12:49 起 pid 15095）**：3 轮 ×40 路
+   全 200、零 edit_errors、`beyond guard region`=0、`bad span`=0
+   ——与仿真一致，单进程+memory 结构性免疫实证成立。
+2. http 账本（单引擎，账本服务仅状态存储非第二实例）+ 同脚本
+   = 路径 R 实证（预期 beyond guard region 冒头）。
+   **已完成（20002 修复版，serve pid 24500，http 账本）**：5 轮
+   ×40 路（0.4s/0.15s 错峰）全 200、零 edit_errors、**bad_span=0、
+   beyond_guard_region=1**——单引擎+单 API 进程+http 账本在并发下
+   **自然产生**追平越界态（200 请求命中 1 次，与"高并发偶发"吻合）：
+   `catchup session=sir-1795671069: 1 mark(s) beyond guard region
+   ['5'] — stale local view (served elsewhere?), skipped (chain
+   re-syncs at settle)`。原版 flow 在此态即 bad span；修复版跳过
+   留痕、请求正常。**用户单实例报错机制实证成立。**
+3. test_single_instance_restart.py --phase a → 重启 serve →
+   --phase c = 路径 S 确定性实证（账本标记由真实成功删除自然
+   写入，无手工注入）。**部分完成**：phase a 成功（T1 fresh 删除
+   200、marks fresh=['5']、标记自然入账），强制重启进行到一半时
+   应用户要求停测释放卡，phase c 未跑。机制已由路径 R + §11.3
+   账本注入复现（状态等价）双重覆盖，待机器空闲补跑收尾。
+
+**运维教训（本轮新增）**：
+- `npu-smi info` 忙卡行格式为 `28697/ 32768`（数字与斜杠间**无
+  空格**），空闲卡为 `2917 / 32768`（有空格）——用
+  `grep -oE "[0-9]+ / 32768"` 探显存**只会匹配到空闲卡**，曾据此
+  误判"卡 0-3 全空闲"。探显存以 `torch.npu.mem_get_info` 为准，
+  npu-smi 须看全格式。
+- `docker exec bash -c '... pkill -f /tmp/relaunch.sh ...'`：
+  pkill -f 的模式串出现在**自身命令行**里 → 把自己的 shell 杀了，
+  后续验证步骤全没执行。容器内按模式杀进程用 `pkill -f "[r]elaunch"`
+  字符类规避自匹配，且杀后必须独立验证。
+- 一次性守护脚本（等显存恢复→起 serve）nohup 放容器内可抗 SSH
+  断连，但"杀守护"与"守护已自然完成使命"难以区分——杀前先
+  `cat` 守护日志确认状态。
